@@ -56,15 +56,13 @@ void giulia_cpufreq_init(void)
     uint32_t cap_khz = (cap_mhz >= 300u && cap_mhz <= 4000u) ? (cap_mhz * 1000u) : 0u;
     uint32_t active_mask = gcf_active_cpu_mask();
 
-    printf("GIULIA CPUFREQ: mode=%d active_mask=%#x cap_mhz=%u
-", mode, active_mask, cap_mhz);
+    printf("GIULIA CPUFREQ: mode=%d active_mask=%#x cap_mhz=%u\n", mode, active_mask, cap_mhz);
 
     for (unsigned d = 0; d < GCF_DOMAIN_COUNT; d++) {
         const struct gcf_domain_desc *dom = &gcf_sm8650_domains[d];
         vm_offset_t base = ml_io_map((vm_offset_t)dom->phys, GCF_DOMAIN_SIZE);
         if (!base) {
-            printf("GIULIA CPUFREQ: domain=%u (%s) map failed phys=%#llx
-",
+            printf("GIULIA CPUFREQ: domain=%u (%s) map failed phys=%#llx\n",
                 d, dom->name, (unsigned long long)dom->phys);
             continue;
         }
@@ -72,8 +70,7 @@ void giulia_cpufreq_init(void)
         uint32_t state = gcf_rd(base, GCF_REG_DOMAIN_STATE);
         uint32_t perf = gcf_rd(base, GCF_REG_PERF_STATE);
         if (!(en & 1u)) {
-            printf("GIULIA CPUFREQ: domain=%u (%s) disabled en=%#x
-", d, dom->name, en);
+            printf("GIULIA CPUFREQ: domain=%u (%s) disabled en=%#x\n", d, dom->name, en);
             continue;
         }
         uint32_t raw[GCF_MAX_ROWS];
@@ -83,8 +80,7 @@ void giulia_cpufreq_init(void)
         }
         unsigned rows = gcf_parse_lut(raw, GCF_MAX_ROWS, khz, GCF_MAX_ROWS);
         if (rows == 0) {
-            printf("GIULIA CPUFREQ: domain=%u (%s) empty LUT raw0=%#x
-", d, dom->name, raw[0]);
+            printf("GIULIA CPUFREQ: domain=%u (%s) empty LUT raw0=%#x\n", d, dom->name, raw[0]);
             continue;
         }
         unsigned cur_row = perf < rows ? perf : (rows - 1u);
@@ -92,8 +88,7 @@ void giulia_cpufreq_init(void)
         unsigned active = (active_mask & dom->cpu_mask) != 0;
 
         printf("GIULIA CPUFREQ: domain=%u (%s) active=%u rows=%u cur=%u(%uMHz) "
-               "min=%uMHz max=%uMHz sustained=%u(%uMHz) state=%#x
-",
+               "min=%uMHz max=%uMHz sustained=%u(%uMHz) state=%#x\n",
             d, dom->name, active, rows, perf, khz[cur_row] / 1000u,
             khz[0] / 1000u, khz[rows - 1u] / 1000u,
             target_row, khz[target_row] / 1000u, state);
@@ -103,8 +98,7 @@ void giulia_cpufreq_init(void)
             delay(100);
             uint32_t after_perf = gcf_rd(base, GCF_REG_PERF_STATE);
             uint32_t after_state = gcf_rd(base, GCF_REG_DOMAIN_STATE);
-            printf("GIULIA CPUFREQ: domain=%u (%s) boosted row %u->%u (%uMHz) readback=%u state=%#x
-",
+            printf("GIULIA CPUFREQ: domain=%u (%s) boosted row %u->%u (%uMHz) readback=%u state=%#x\n",
                 d, dom->name, perf, target_row, khz[target_row] / 1000u, after_perf, after_state);
         }
     }
