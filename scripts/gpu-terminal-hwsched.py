@@ -21,7 +21,7 @@ lease=json.loads(LEASE.read_text())
 boot_path=__import__('pathlib').Path(lease['boot_log'])
 assert hashlib.sha256(boot_path.read_bytes()).hexdigest()==lease['boot_log_sha256']
 boot=boot_path.read_text(errors='replace')
-roots=set(re.findall(r'build-inactive-tables result=ok code=0 root_pa=(0x[0-9a-f]+).*table_pages=6 leaf_pages=139',boot))
+roots=set(re.findall(r'build-inactive-tables result=ok code=0 root_pa=(0x[0-9a-f]+).*table_pages=43 leaf_pages=17875',boot))
 assert len(roots)==1
 root_pa=int(roots.pop(),16)
 assert root_pa==int(lease['root_pa'],16)

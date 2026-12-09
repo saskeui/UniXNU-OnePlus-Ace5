@@ -31,35 +31,53 @@ PY
 mkdir -p "$output_dir"
 exec > >(tee "$output_dir/host-build.log") 2>&1
 cd "$port_root"
-bash scripts/test-ios16-gpu.sh "$(dirname "$gpu_pack")/gmu_gen70900.bin"
+gmu_bin="$(dirname "$gpu_pack")/gmu_gen70900.bin"
+if [ -f "$gmu_bin" ]; then
+  bash scripts/test-ios16-gpu.sh "$gmu_bin"
+else
+  bash scripts/test-ios16-gpu.sh
+fi
 python3 tests/ios16_gpu_patch.py
 python3 tests/ios16_gpu_embed.py "$gpu_pack"
 python3 scripts/embed-gpu-firmware.py --kernel "$kernel_input" --pack "$gpu_pack" --out "$output_dir/kernel.macho"
 if [ "$gpu_mode" = 3 ]; then
-  python3 scripts/prepare-ios16-gpu-power.py --adt "$adt_input" --out "$output_dir/giulia-ios16.adt"
+  python3 scripts/prepare-ios16-gpu-power.py --adt "$adt_input" --out "$output_dir/giulia-ios16-power.adt"
+  python3 scripts/prepare-ios16-gpu-gunyah.py --adt "$output_dir/giulia-ios16-power.adt" --out "$output_dir/giulia-ios16.adt"
 else
-  cp "$adt_input" "$output_dir/giulia-ios16.adt"
+  python3 scripts/prepare-ios16-gpu-gunyah.py --adt "$adt_input" --out "$output_dir/giulia-ios16.adt"
 fi
 cp -a uefi-overlay/Platforms/OnePlus/giuliaPkg/Drivers/GiuliaInitrdDxe/. "$board_driver/"
 python3 scripts/enable-touch-diagnostics.py "$driver_dir"
+python3 scripts/enable-gpu-gunyah-handoff.py "$driver_dir"
 if [ "$gpu_mode" = 3 ]; then
   python3 scripts/enable-gpu-power-diagnostics.py "$driver_dir"
 fi
+extra_payload_args=(--debug-terminal)
+if [ "${GIULIA_GPU_MMIO:-0}" = 1 ]; then extra_payload_args+=(--debug-mmio); fi
+if [ "${GIULIA_TRACE_ALL:-0}" = 1 ]; then extra_payload_args+=(--trace-all); fi
+if [ "${GIULIA_ENABLE_SLIDER:-0}" = 1 ]; then extra_payload_args+=(--enable-slider); fi
+if [ -n "${GIULIA_CPUS:-}" ]; then extra_payload_args+=(--cpus "$GIULIA_CPUS"); fi
+if [ -n "${GIULIA_MEMORY_BYTES:-}" ]; then extra_payload_args+=(--memory-bytes "$GIULIA_MEMORY_BYTES"); fi
 python3 scripts/make-ios16-payload.py --kernel "$output_dir/kernel.macho" \
   --adt "$output_dir/giulia-ios16.adt" --trust-catalog "$trust_input" \
   --out "$output_dir/payload" --root-report "$root_report" \
-  --default-root --trace-all --enable-touch --touch-gpio --gpu-mode "$gpu_mode"
+  --default-root --enable-touch --touch-gpio --gpu-mode "$gpu_mode" \
+  "${extra_payload_args[@]}"
 python3 scripts/verify-payload.py "$output_dir/payload"
 python3 tests/ios16_dram_handoff.py --driver "$driver_dir" --adt "$output_dir/giulia-ios16.adt"
 python3 - "$output_dir" "$board_driver" <<'PY'
 from pathlib import Path
-import json,sys
+import json,os,sys
 out,driver=map(Path,sys.argv[1:])
 r=json.loads((out/'payload/identity.json').read_text())
+hall_prepare=(r.get('hall_prepare_handoff') is True
+              or os.environ.get('GIULIA_HALL_PREPARE')=='1'
+              or os.environ.get('GIULIA_ENABLE_SLIDER')=='1')
 (driver/'PayloadIdentity.h').write_text(
     f"#define GIULIA_PAYLOAD_BYTES {r['payload_bytes']}U\n"
     f"#define GIULIA_PAYLOAD_CRC32 0x{r['payload_crc32']}U\n"
     '#define GIULIA_TOUCH_CLOCK 1\n#define GIULIA_TOUCH_POWER 1\n#define GIULIA_WIFI_PCIE 0\n'
+    + ('#define GIULIA_HALL_PREPARE 1\n' if hall_prepare else '')
     + ('#define GIULIA_GPU_POWER 1\n' if r.get('gpu_power_handoff') else ''))
 PY
 if [ "$gpu_mode" = 3 ]; then
@@ -93,4 +111,5 @@ for name in ('ios16_sources.py','ios16_gpu_patch.py','ios16_platform_patch.py',
     shutil.copyfile(Path('scripts')/name,target/'scripts'/name)
 PY
 cp "$board_driver/GpuPowerReport.h" "$output_dir/runtime-source/giulia_gpu_power_report.h"
+cp "$board_driver/GpuGunyahReport.h" "$output_dir/runtime-source/giulia_gpu_gunyah_report.h"
 echo 'GPU preparation candidate built and checked; hardware and acceleration remain unverified.'

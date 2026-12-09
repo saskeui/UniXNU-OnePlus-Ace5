@@ -1,4 +1,4 @@
-"""Read-only USB acceptance check for the HFI host-preparation stage.
+"""Read-only USB acceptance check for the GPU host-preparation stage.
 
 Never starts GMU, pins memory, rings a doorbell, reboots, or flashes. Passing
 proves only that the running kernel prepared the expected owned buffers.
@@ -14,24 +14,31 @@ import time
 from debug_terminal import matching_ports, wire_command
 
 
-def evaluate(text):
+def evaluate(text, mode=3):
+    if mode not in (1, 2, 3):
+        raise ValueError(f'Unsupported GPU mode: {mode}')
     status = re.findall(
-        r'command=gpu.status stage=host-memory-prepared mode=3 '
-        r'firmware_verified=1 host_prepared=1 reservations=8 table_pages=6 leaf_pages=139', text)
-    table = re.findall(
-        r'GIULIA GPU HFI: table_iova=0x60010000 log_iova=0x60030000 '
-        r'vrb_iova=0x60040000 cpu_cache=normal-nc pinned=0', text)
-    queues = re.findall(r'GIULIA GPU HFI: queue=(\d+) code=(\d+) read=(\d+) write=(\d+)', text)
-    observed = {int(q): (int(code), int(read), int(write)) for q, code, read, write in queues}
+        rf'command=gpu\.status stage=host-memory-prepared mode={mode} '
+        r'firmware_verified=1 host_prepared=1 reservations=8 table_pages=43 leaf_pages=17875', text)
+    stack = re.findall(
+        r'GIULIA GPU STACK: plan code=\S+ entered=\d+ blocked=\S+ quarantine=0 device_writes=0', text)
     checks = {
         'expected_running_service': len(status) == 1,
-        'expected_owned_buffer_layout': len(table) == 1,
-        'all_17_queues_empty_and_valid': len(queues) == 17 and
-            observed == {q: (0, 0, 0) for q in range(17)},
+        'expected_stack_plan': len(stack) == 1,
         'no_panic_in_capture': not re.search(r'panic\(cpu|Unaligned kernel data abort', text),
     }
+    if mode == 3:
+        table = re.findall(
+            r'GIULIA GPU HFI: table_iova=0x60010000 log_iova=0x60030000 '
+            r'vrb_iova=0x60040000 cpu_cache=normal-nc pinned=0', text)
+        queues = re.findall(r'GIULIA GPU HFI: queue=(\d+) code=(\d+) read=(\d+) write=(\d+)', text)
+        observed = {int(q): (int(code), int(read), int(write)) for q, code, read, write in queues}
+        checks['expected_owned_buffer_layout'] = len(table) == 1
+        checks['all_17_queues_empty_and_valid'] = (
+            len(queues) == 17 and observed == {q: (0, 0, 0) for q in range(17)}
+        )
     passed = all(checks.values())
-    return {'scope': 'hfi-host-preparation-only', 'passed': passed, 'checks': checks,
+    return {'scope': 'hfi-host-preparation-only', 'mode': mode, 'passed': passed, 'checks': checks,
             'stock_gmu_execution_verified': False, 'hfi_handshake_verified': False,
             'gpu_submission_verified': False, 'metal_verified': False}
 
@@ -39,6 +46,8 @@ def evaluate(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', help='Exact ACE5DBG001 CDC port, auto-detected by default')
+    parser.add_argument('--mode', type=int, choices=(1, 2, 3), default=3,
+                        help='Expected giulia_gpu mode (1, 2 or 3; default 3)')
     parser.add_argument('--seconds', type=float, default=8)
     parser.add_argument('--output', type=Path, required=True, help='New result directory')
     args = parser.parse_args()
@@ -56,13 +65,14 @@ def main():
     else:
         parser.error('Expected exactly one ACE5DBG001 device; use --port when ambiguous')
     args.output.mkdir(parents=True, exist_ok=False)
+    commands = ('gpu.status', 'gpu.hfi.status', 'gpu.stack') if args.mode == 3 else ('gpu.status', 'gpu.stack')
     raw = bytearray()
     error = None
     try:
         with serial.Serial(port, 115200, timeout=.05, write_timeout=2) as connection:
             # Discard buffered history before requesting fresh read-only records.
             connection.reset_input_buffer()
-            for command in ('gpu.status', 'gpu.hfi.status'):
+            for command in commands:
                 wire = wire_command(command)
                 if connection.write(wire) != len(wire):
                     raise OSError('Incomplete diagnostic command write')
@@ -75,7 +85,7 @@ def main():
                     raise RuntimeError('Capture exceeded 4 MiB bound')
     except (OSError, RuntimeError) as exception:
         error = str(exception)
-    report = evaluate(raw.decode('utf-8', errors='replace'))
+    report = evaluate(raw.decode('utf-8', errors='replace'), mode=args.mode)
     report.update(port=port, captured_at=datetime.now(timezone.utc).isoformat(),
                   log_sha256=hashlib.sha256(raw).hexdigest(), error=error)
     if error:
