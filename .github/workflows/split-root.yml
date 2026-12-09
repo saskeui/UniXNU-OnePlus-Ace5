@@ -24,10 +24,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${{ runner.temp }}/parts"
-          cp "${{ runner.temp }}/root-artifact/root.json" "${{ runner.temp }}/root-artifact/source.json" "${{ runner.temp }}/parts/"
-          (cd "${{ runner.temp }}/root-artifact" && sha256sum ios16-base.cdr.gz) > "${{ runner.temp }}/parts/SHA256SUMS.txt"
-          split -b 300M -d -a 2 "${{ runner.temp }}/root-artifact/ios16-base.cdr.gz" "${{ runner.temp }}/parts/ios16-base.cdr.gz.part"
-          rm -f "${{ runner.temp }}/root-artifact/ios16-base.cdr.gz"
+          find "${{ runner.temp }}/root-artifact" -maxdepth 4 -ls
+          ROOT_GZ=$(find "${{ runner.temp }}/root-artifact" -name 'ios16-base.cdr.gz' | head -n 1)
+          ROOT_JSON=$(find "${{ runner.temp }}/root-artifact" -name 'root.json' | head -n 1)
+          SRC_JSON=$(find "${{ runner.temp }}/root-artifact" -name 'source.json' | head -n 1)
+          cp "$ROOT_JSON" "$SRC_JSON" "${{ runner.temp }}/parts/"
+          sha256sum "$ROOT_GZ" | awk '{print $1"  ios16-base.cdr.gz"}' > "${{ runner.temp }}/parts/SHA256SUMS.txt"
+          split -b 300M -d -a 2 "$ROOT_GZ" "${{ runner.temp }}/parts/ios16-base.cdr.gz.part"
+          rm -f "$ROOT_GZ"
           (cd "${{ runner.temp }}/parts" && sha256sum ios16-base.cdr.gz.part* >> SHA256SUMS.txt)
           ls -lh "${{ runner.temp }}/parts/"
           cat "${{ runner.temp }}/parts/SHA256SUMS.txt"
