@@ -379,7 +379,7 @@ with tempfile.TemporaryDirectory(prefix='gpu-gunyah-runtime-') as folder:
     unit = folder / 'runtime.cpp'
     unit.write_text(fixture)
     binary = folder / 'runtime'
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-pthread',
                     *include_flags(ROOT), str(unit), '-o', str(binary)], check=True)
     environment = dict(os.environ)

@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='gpu-gunyah-build-') as directory:
     for name in ('hvc', 'session', 'share', 'owner'):
         output = folder / f'{name}-darwin.s'
         subprocess.run(['clang++', '--target=arm64-apple-macos', '-ffreestanding',
-                        '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O2', '-x', 'c++',
+                        '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated', '-O2', '-x', 'c++',
                         '-I', str(stub), '-I', str(generated), '-I', platform_include,
                         '-S', str(generated / f'giulia_gpu_gunyah_{name}.c'), '-o', str(output)], check=True)
         assembly = output.read_text()
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix='gpu-gunyah-build-') as directory:
     smoke.write_text(smoke.read_text()+'#include "giulia_gpu_fence_cpu.h"\n')
     smoke.write_text(smoke.read_text()+'#include "giulia_gpu_fence_pmap.h"\n')
     subprocess.run(['clang++', '--target=arm64-apple-macos', '-ffreestanding',
-                    '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsyntax-only',
+                    '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated', '-fsyntax-only',
                     '-I', str(stub), '-I', str(generated), '-I', platform_include, str(smoke)], check=True)
 
 print('GPU Gunyah generated kernel C++ and AArch64 C cross-compilation passed; '

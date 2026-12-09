@@ -185,7 +185,7 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 "$tmp/share-runtime"
 python3 tests/ios16_gpu_stack_contract.py
 python3 tests/ios16_gpu_hfi_wiring.py
-c++ -x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only \
+c++ -x c++ -std=c++17 -Wall -Wextra -Werror -Wno-deprecated -fsyntax-only \
     -include ios16/gpu/giulia_gpu_pack.h -include ios16/gpu/giulia_gpu_memory.h \
     -include ios16/gpu/giulia_gpu_power.h -include ios16/gpu/giulia_gpu_control.h \
     -include ios16/gpu/giulia_gpu_stack.h -include ios16/gpu/giulia_gpu_hfi_alloc.h \

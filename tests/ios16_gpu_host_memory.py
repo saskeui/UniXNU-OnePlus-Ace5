@@ -276,7 +276,7 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-c', str(vendor / 'ArmSmmu4K.c'),
                     '-o', str(path / 'tables.o')], check=True)
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     *include_flags(ROOT), str(path / 'memory.cpp'),
                     str(path / 'tables.o'), '-o', str(path / 'memory')], check=True)

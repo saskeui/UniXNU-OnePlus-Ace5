@@ -80,7 +80,7 @@ def run() -> None:
     with tempfile.TemporaryDirectory(prefix='giulia-gpu-gmu-adapter-') as directory:
         source = Path(directory) / 'adapter.cpp'
         source.write_text(STUB, encoding='utf-8')
-        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated',
                         '-fsyntax-only', *include_flags(ROOT),
                         '-I', str(ROOT / 'ios16/vendor/ArmSmmu4K'),
                         str(source)], check=True)

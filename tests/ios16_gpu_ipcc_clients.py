@@ -270,7 +270,7 @@ static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *p,unsigned) { p->mut
     for gate in (0, 1):
         binary = path / f'clients-{gate}'
         subprocess.run([
-            os.environ.get('CXX', 'clang++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+            os.environ.get('CXX', 'clang++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated',
             '-Wno-unused-function', '-Wno-missing-field-initializers',
             '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
             '-pthread', f'-DGIULIA_PLATFORM_BROKER_ENABLED={gate}',

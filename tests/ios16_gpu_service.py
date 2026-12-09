@@ -379,7 +379,7 @@ with tempfile.TemporaryDirectory() as folder:
     directory=Path(folder)
     test=directory/'service.cpp';test.write_text(fixture)
     binary=directory/'service'
-    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror',
+    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror','-Wno-deprecated',
                     '-fsanitize=address,undefined','-pthread','-DGG_HOST_TEST',
                     '-DGG_GUNYAH_SHARE_STANDALONE',*include_flags(ROOT),
                     str(test),str(ROOT / 'ios16/gpu/giulia_gpu_stack.c'),

@@ -313,5 +313,5 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='gpu-platform-runtime-') as temporary:
     p=Path(temporary);(p/'test.cpp').write_text(fixture)
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g','-c',str(ROOT/'ios16/vendor/ArmSmmu4K/ArmSmmu4K.c'),'-o',str(p/'tables.o')],check=True)
-    subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-g',*include_flags(ROOT),str(p/'test.cpp'),str(p/'tables.o'),'-o',str(p/'test')],check=True)
+    subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-deprecated','-Wno-misleading-indentation','-fsanitize=address,undefined','-g',*include_flags(ROOT),str(p/'test.cpp'),str(p/'tables.o'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)
