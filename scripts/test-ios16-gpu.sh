@@ -62,18 +62,20 @@ for name in fence_queue gunyah_queries gunyah_rm gunyah_memory; do
         "tests/ios16_gpu_$name.c" -o "$tmp/$name"
     "$tmp/$name"
 done
+darwin_weak=()
+if [ "$(uname -s)" = Darwin ]; then darwin_weak=(-Wl,-U,_ggh_hvc_test_probe_invoke); fi
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DGG_GUNYAH_HVC_STANDALONE -DGG_GUNYAH_HVC_TEST \
     tests/ios16_gpu_gunyah_hvc.c ios16/gpu/giulia_gpu_gunyah_hvc.c -o "$tmp/gunyah-hvc"
 "$tmp/gunyah-hvc"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DGG_GUNYAH_HVC_STANDALONE -DGG_GUNYAH_HVC_TEST -DGG_GUNYAH_HVC_NO_PROBE_HOOK \
-    tests/ios16_gpu_gunyah_hvc.c ios16/gpu/giulia_gpu_gunyah_hvc.c -o "$tmp/gunyah-hvc-no-probe"
+    "${darwin_weak[@]}" tests/ios16_gpu_gunyah_hvc.c ios16/gpu/giulia_gpu_gunyah_hvc.c -o "$tmp/gunyah-hvc-no-probe"
 "$tmp/gunyah-hvc-no-probe"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DGG_GUNYAH_SESSION_STANDALONE -DGG_GUNYAH_HVC_STANDALONE -DGG_GUNYAH_HVC_TEST \
     tests/ios16_gpu_gunyah_session.c ios16/gpu/giulia_gpu_gunyah_session.c \
-    ios16/gpu/giulia_gpu_gunyah_hvc.c -o "$tmp/gunyah-session"
+    "${darwin_weak[@]}" ios16/gpu/giulia_gpu_gunyah_hvc.c -o "$tmp/gunyah-session"
 "$tmp/gunyah-session"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DGG_GUNYAH_OWNER_STANDALONE -DGG_GUNYAH_SESSION_STANDALONE -DGG_GUNYAH_HVC_STANDALONE -DGG_GUNYAH_HVC_TEST \
