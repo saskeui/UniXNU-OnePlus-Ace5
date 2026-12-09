@@ -1,0 +1,85 @@
+name: Split Ace 5 iOS16 Root
+on:
+  workflow_dispatch:
+    inputs:
+      root_run:
+        description: Successful ios16-root workflow run ID
+        required: true
+        default: '48246337376'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  split:
+    if: ${{ github.repository_owner == 'saskeui' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ace5-ios16-hfsx-base
+          path: ${{ runner.temp }}/root-artifact
+          run-id: ${{ inputs.root_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Split into 300MiB parts and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/parts"
+          cp "${{ runner.temp }}/root-artifact/root.json" "${{ runner.temp }}/root-artifact/source.json" "${{ runner.temp }}/parts/"
+          (cd "${{ runner.temp }}/root-artifact" && sha256sum ios16-base.cdr.gz) > "${{ runner.temp }}/parts/SHA256SUMS.txt"
+          split -b 300M -d -a 2 "${{ runner.temp }}/root-artifact/ios16-base.cdr.gz" "${{ runner.temp }}/parts/ios16-base.cdr.gz.part"
+          rm -f "${{ runner.temp }}/root-artifact/ios16-base.cdr.gz"
+          (cd "${{ runner.temp }}/parts" && sha256sum ios16-base.cdr.gz.part* >> SHA256SUMS.txt)
+          ls -lh "${{ runner.temp }}/parts/"
+          cat "${{ runner.temp }}/parts/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-meta
+          path: |
+            ${{ runner.temp }}/parts/root.json
+            ${{ runner.temp }}/parts/source.json
+            ${{ runner.temp }}/parts/SHA256SUMS.txt
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-00, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part00", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-01, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part01", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-02, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part02", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-03, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part03", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-04, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part04", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-05, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part05", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-06, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part06", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-07, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part07", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-08, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part08", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-09, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part09", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-10, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part10", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-11, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part11", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-12, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part12", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-13, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part13", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-14, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part14", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-15, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part15", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-16, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part16", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-17, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part17", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-18, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part18", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-19, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part19", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-20, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part20", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: root-part-21, path: "${{ runner.temp }}/parts/ios16-base.cdr.gz.part21", compression-level: 0, retention-days: 2, if-no-files-found: ignore }
