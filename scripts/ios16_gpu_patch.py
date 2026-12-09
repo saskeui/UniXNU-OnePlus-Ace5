@@ -9,7 +9,8 @@ def gpu_patch(out, root):
     # Anchor on AMFI, present in every GUI profile, regardless of Wi-Fi selection.
     units = [p.name for p in sorted((root/'ios16/gpu').glob('giulia_gpu_*.c'))]
     added = ['iokit/Kernel/arm/GiuliaGPU.cpp                                   optional iokitcpp\n']
-    added += ['iokit/Kernel/arm/'+name+' optional iokitcpp\n' for name in units]
+    def xnu_name(n): return 'giulia_gpu_fence_native.cpp' if n == 'giulia_gpu_fence_native.c' else n
+    added += ['iokit/Kernel/arm/'+xnu_name(name)+' optional iokitcpp\n' for name in units]
     patch = ('--- a/iokit/conf/files.arm64\n+++ b/iokit/conf/files.arm64\n'
              f'@@ -14,2 +14,{2+len(added)} @@\n'
              ' iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp\n'
@@ -35,5 +36,5 @@ def gpu_patch(out, root):
     for name, data in sources.items():
         data = kernel_source(data)
         patch += ''.join(difflib.unified_diff([], data.splitlines(True),
-                         fromfile='/dev/null', tofile='b/iokit/Kernel/arm/'+name))
+                         fromfile='/dev/null', tofile='b/iokit/Kernel/arm/'+xnu_name(name)))
     (out/'0077-giulia-gpu-runtime.patch').write_text(patch, encoding='utf-8', newline='\n')

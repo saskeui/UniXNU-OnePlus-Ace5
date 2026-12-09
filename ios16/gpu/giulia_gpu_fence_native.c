@@ -186,7 +186,6 @@ ggfn_status(const struct ggfn_state *s, struct ggfn_status *out)
 #if defined(ARM64_BOARD_CONFIG_SWEET) && !defined(GG_FENCE_NATIVE_STANDALONE)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
-#include <IOKit/IOMemoryMap.h>
 
 /* The carveout is device memory below the physical aperture, so
  * kIOMapInhibitCache selects the arm pmap's attr index 1 (Normal NC) instead of
@@ -220,7 +219,7 @@ giulia_gpu_fence_native_map(void *cookie, const struct ggfc_envelope *envelope,
 		return 0;
 	}
 	map->retain();
-	base = (void *)map->getVirtualAddress();
+	base = (void *)(uintptr_t)map->getVirtualAddress();
 	if (!base || ((uintptr_t)base & (envelope->local_page_bytes - 1u))) {
 		return 0;
 	}
