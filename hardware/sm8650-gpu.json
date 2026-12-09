@@ -224,7 +224,7 @@
     {
       "name": "gen70900_zap.mbn",
       "size": 12088,
-      "sha256": "a32349cc15ede062686a3c5c19c2de5f9a74c7a805b0ca4ae7d3ccf6982c4c87",
+      "sha256": "a3c1e68f823d2b3693adb577672a180f169ec660cae4908763a187f7e54e2365",
       "source": "vendor.img:/firmware/gen70900_zap.mbn"
     },
     {
@@ -241,7 +241,7 @@
     "sha256": "07883b03a47ef34bd7092c9abbec1a4ae1d67a328d2de4c97339470a39a0bef0",
     "package_checksum_match": true
   },
-  "rom_version": "PKG110 16.0.3.500(CN01)",
+  "rom_version": "PKG110 16.0.2.400(CN01)",
   "upstream": {
     "drivers/NativeAdreno": "5cf11357a1b35ca8424baa2721e4578df1890bde",
     "drivers/NativeMetal": "ff0c70d7249a04ee381d9854c214069324a34d5c",
