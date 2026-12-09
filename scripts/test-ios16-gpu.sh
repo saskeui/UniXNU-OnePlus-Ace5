@@ -123,6 +123,9 @@ fi
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     tests/ios16_gpu_hfi.c -o "$tmp/hfi"
 "$tmp/hfi"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    tests/ios16_gpu_a750_legacy_hfi.c -o "$tmp/a750-legacy-hfi"
+"$tmp/a750-legacy-hfi"
 for name in prepare consumer; do
     cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         "tests/ios16_gpu_power_$name.c" -o "$tmp/power-$name"
@@ -191,7 +194,8 @@ c++ -x c++ -std=c++17 -Wall -Wextra -Werror -Wno-deprecated -fsyntax-only \
     -include ios16/gpu/giulia_gpu_pack.h -include ios16/gpu/giulia_gpu_memory.h \
     -include ios16/gpu/giulia_gpu_power.h -include ios16/gpu/giulia_gpu_control.h \
     -include ios16/gpu/giulia_gpu_stack.h -include ios16/gpu/giulia_gpu_hfi_alloc.h \
-    -include ios16/gpu/giulia_gpu_hfi_alloc_pool.h -include ios16/gpu/giulia_gpu_hfi_pump.h /dev/null
+    -include ios16/gpu/giulia_gpu_hfi_alloc_pool.h -include ios16/gpu/giulia_gpu_hfi_pump.h \
+    -include ios16/gpu/giulia_gpu_cmd_db.h -include ios16/gpu/giulia_gpu_a750_legacy_hfi.h /dev/null
 python3 -m unittest discover -s tests -p 'test_gpu.py' -v
 
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/ios16_gpu_dev.c -o "$tmp/dev"
