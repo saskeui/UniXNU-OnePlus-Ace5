@@ -38,7 +38,7 @@ env:
   MACHINE_CONFIG: SWEET
 jobs:
   build:
-    if: ${{ github.repository_owner == 'tycykp' }}
+    if: ${{ github.repository_owner == 'saskeui' }}
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -248,7 +248,7 @@ jobs:
             reports/modem-system*.log
           retention-days: 14
   boot-image:
-    if: ${{ github.repository_owner == 'tycykp' && (inputs.profile != 'gui') }}
+    if: ${{ github.repository_owner == 'saskeui' && (inputs.profile != 'gui') }}
     needs: build
     runs-on: ubuntu-24.04
     env:
