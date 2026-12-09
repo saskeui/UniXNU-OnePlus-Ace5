@@ -143,6 +143,185 @@ ReadAddress (IN CONST VOID *Property, IN INT32 Length)
   return Fdt32ToCpu (ReadUnaligned32 ((CONST UINT32 *)Property));
 }
 
+STATIC
+BOOLEAN
+IsReadableRamRange (
+  IN UINT64  RangeStart,
+  IN UINT64  RangeEnd
+  )
+{
+  EFI_MEMORY_DESCRIPTOR  *Map;
+  EFI_MEMORY_DESCRIPTOR  *Entry;
+  UINTN                  Size;
+  UINTN                  Key;
+  UINTN                  DescSize;
+  UINTN                  At;
+  UINTN                  Pass;
+  UINT32                 Version;
+  EFI_STATUS             Status;
+  UINT64                 Covered;
+  UINT64                 Prev;
+  UINT64                 Start;
+  UINT64                 Bytes;
+
+  if (RangeEnd <= RangeStart) {
+    return FALSE;
+  }
+
+  Map = NULL;
+  Size = 0;
+  Status = gBS->GetMemoryMap (&Size, NULL, &Key, &DescSize, &Version);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    return FALSE;
+  }
+
+  Size += 8 * DescSize;
+  Map = AllocatePool (Size);
+  if (Map == NULL) {
+    return FALSE;
+  }
+
+  Status = gBS->GetMemoryMap (&Size, Map, &Key, &DescSize, &Version);
+  if (EFI_ERROR (Status) || (DescSize < sizeof (EFI_MEMORY_DESCRIPTOR))) {
+    FreePool (Map);
+    return FALSE;
+  }
+
+  // Allow contiguous coverage across non-MMIO/non-runtime RAM descriptors (including Kernel reservation).
+  Covered = RangeStart;
+  for (Pass = 0; (Pass < 32) && (Covered < RangeEnd); Pass++) {
+    Prev = Covered;
+    for (At = 0; At + DescSize <= Size; At += DescSize) {
+      Entry = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + At);
+      if ((Entry->Type != EfiConventionalMemory) &&
+          (Entry->Type != EfiLoaderData) &&
+          (Entry->Type != EfiBootServicesData) &&
+          (Entry->Type != EfiReservedMemoryType)) {
+        continue;
+      }
+
+      if ((Entry->Attribute & (EFI_MEMORY_RUNTIME | EFI_MEMORY_RP | EFI_MEMORY_UC)) != 0) {
+        continue;
+      }
+
+      Start = Entry->PhysicalStart;
+      if (Entry->NumberOfPages > (MAX_UINT64 - Start) / EFI_PAGE_SIZE) {
+        continue;
+      }
+
+      Bytes = Entry->NumberOfPages * EFI_PAGE_SIZE;
+      if ((Start <= Covered) && (Start + Bytes > Covered)) {
+        Covered = MIN (Start + Bytes, RangeEnd);
+      }
+    }
+
+    if (Covered == Prev) {
+      break;
+    }
+  }
+
+  FreePool (Map);
+  return Covered >= RangeEnd;
+}
+
+STATIC
+EFI_STATUS
+ScanInitrdUnaligned (
+  IN UINT64  Start,
+  IN UINT64  End,
+  IN UINTN   Stage
+  )
+{
+  UINT64                At;
+  UINT64                LastBase;
+  UINT64                Bytes;
+  UINT8                 *Sector;
+  UINT32                Crc;
+  EFI_STATUS            Status;
+  EFI_HANDLE            Handle;
+  EFI_PHYSICAL_ADDRESS  Owned;
+  UINTN                 Pages;
+
+  // Stock vendor_boot_b has vendor_ramdisk_size=18,059,217 (mod 512 == 465), so ABL
+  // concatenates boot_b's GIULIAESP ramdisk at a non-512-byte-aligned offset.
+  // Scan byte-wise for "GIULIAESP  " at boot-sector offset +71, verify exact size and
+  // CRC32, and copy to a clean page-aligned AllocatePages buffer before publishing BlockIo.
+  if ((End <= Start) || (End - Start < GIULIA_PAYLOAD_BYTES) ||
+      (GIULIA_PAYLOAD_BYTES < RAM_BLOCK_SIZE)) {
+    return EFI_NOT_FOUND;
+  }
+
+  Pages = EFI_SIZE_TO_PAGES (GIULIA_PAYLOAD_BYTES);
+  LastBase = End - GIULIA_PAYLOAD_BYTES;
+  for (At = Start; At <= LastBase; At++) {
+    Sector = (UINT8 *)(UINTN)At;
+    if ((Sector[71] != 'G') || (Sector[72] != 'I')) {
+      continue;
+    }
+
+    if ((Sector[510] != 0x55) || (Sector[511] != 0xAA) ||
+        (ReadUnaligned16 ((CONST UINT16 *)(Sector + 11)) != RAM_BLOCK_SIZE) ||
+        (CompareMem (Sector + 82, "FAT32   ", 8) != 0) ||
+        (CompareMem (Sector + 71, "GIULIAESP  ", 11) != 0)) {
+      continue;
+    }
+
+    Bytes = (UINT64)ReadUnaligned32 ((CONST UINT32 *)(Sector + 32)) * RAM_BLOCK_SIZE;
+    if (Bytes != GIULIA_PAYLOAD_BYTES) {
+      continue;
+    }
+
+    Crc = 0;
+    Status = gBS->CalculateCrc32 (Sector, (UINTN)Bytes, &Crc);
+    if (EFI_ERROR (Status) || (Crc != GIULIA_PAYLOAD_CRC32)) {
+      continue;
+    }
+
+    Owned = 0;
+    Status = gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, Pages, &Owned);
+    if (EFI_ERROR (Status)) {
+      Report (15, At, End, Status);
+      return Status;
+    }
+
+    CopyMem ((VOID *)(UINTN)Owned, Sector, (UINTN)Bytes);
+    Crc = 0;
+    Status = gBS->CalculateCrc32 ((VOID *)(UINTN)Owned, (UINTN)Bytes, &Crc);
+    if (EFI_ERROR (Status) || (Crc != GIULIA_PAYLOAD_CRC32)) {
+      gBS->FreePages (Owned, Pages);
+      Report (16, At, End, EFI_COMPROMISED_DATA);
+      return EFI_COMPROMISED_DATA;
+    }
+
+    mRamBase = (UINT8 *)(UINTN)Owned;
+    mMedia.MediaId = 1;
+    mMedia.MediaPresent = TRUE;
+    mMedia.ReadOnly = TRUE;
+    mMedia.BlockSize = RAM_BLOCK_SIZE;
+    mMedia.IoAlign = 1;
+    mMedia.LastBlock = Bytes / RAM_BLOCK_SIZE - 1;
+    Handle = NULL;
+    Status = gBS->InstallMultipleProtocolInterfaces (
+                    &Handle,
+                    &gEfiDevicePathProtocolGuid,
+                    &mDevicePath,
+                    &gEfiBlockIoProtocolGuid,
+                    &mBlockIo,
+                    NULL
+                    );
+    if (EFI_ERROR (Status)) {
+      gBS->FreePages (Owned, Pages);
+    }
+
+    DEBUG ((DEBUG_ERROR, "GIULIAINITRD: unaligned FAT at 0x%lx -> 0x%lx size 0x%lx: %r\n",
+            At, (UINT64)Owned, Bytes, Status));
+    Report (Stage, At, At + Bytes, Status);
+    return Status;
+  }
+
+  return EFI_NOT_FOUND;
+}
+
 STATIC EFI_STATUS ScanRamRange (UINT64 Start, UINT64 End, BOOLEAN Copy, UINTN Stage)
 {
   UINT64 At;
@@ -297,6 +476,15 @@ GiuliaInitrdDxeEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTabl
   }
   Start = ReadAddress (StartProp, StartLength);
   End = ReadAddress (EndProp, EndLength);
+  // First try exact initrd range from ABL (supporting unaligned vendor_ramdisk
+  // prefix on boot_b UFS boot and any readable non-MMIO/non-runtime RAM region).
+  if ((End > Start) && ((End - Start) >= GIULIA_PAYLOAD_BYTES) &&
+      IsReadableRamRange (Start, End)) {
+    Status = ScanInitrdUnaligned (Start, End, 8);
+    if (!EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
   // Restrict reads to giulia's already-reserved Kernel region. Do not guess
   // about an initrd outside it or add arbitrary physical memory to the GCD.
   if ((Start < 0xA8000000ULL) || (End > 0xB8000000ULL) ||
