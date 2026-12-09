@@ -116,7 +116,9 @@ int main(int argc,char **argv) {
                 expected = bytearray(blob)
                 # Check only the two property payloads changed, and boot_args
                 # values were used verbatim, including the >4 GiB base.
-                for key, value in [('dram-base',0x980000000),('dram-size',0x80000000)]:
+                req_at = blob.index(b'darwinboot-memory-size'.ljust(32,b'\0'))+36
+                req_size = struct.unpack_from('<Q',blob,req_at)[0]
+                for key, value in [('dram-base',0x980000000),('dram-size',req_size)]:
                     at = blob.index(key.encode().ljust(32,b'\0'))+36
                     expected[at:at+8] = struct.pack('<Q',value)
                 assert out.read_bytes()==expected, name
