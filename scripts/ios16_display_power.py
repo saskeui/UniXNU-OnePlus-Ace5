@@ -33,12 +33,12 @@ def display_power_patch(profile, repository):
                 '\tIOReturn setDisplayPower(uint64_t requested);\n\tbool          fDirty;')
     new=replace(new,'#include "giulia_screen_framebuffer.inc"',
                 '#include "giulia_screen_framebuffer.inc"\n#include "giulia_display_power.inc"')
-    new=replace(new,'\tfVsync->setTimeoutUS(SWEET_FB_VSYNC_US);\n',
+    new=replace(new,'\tfVsync->setTimeoutUS(fVsyncUS);\n',
                 '\tfDisplayPowerLock=IOLockAlloc();\n'
                 '\tif(!fDisplayPowerLock)return false;\n'
                 '\tfDisplayRegisters=0;fDisplayPowerOff=false;\n'
                 '\tbzero(&fDisplayPower,sizeof(fDisplayPower));\n'
-                '\tfVsync->setTimeoutUS(SWEET_FB_VSYNC_US);\n')
+                '\tfVsync->setTimeoutUS(fVsyncUS);\n')
     new=replace(new,'\tIOLockLock(fCaptureLock);\n\tuint32_t mask',
                 '\tIOLockLock(fCaptureLock);\n'
                 '\tif(fDisplayPowerOff){IOLockUnlock(fCaptureLock);return;}\n\tuint32_t mask')

@@ -155,24 +155,45 @@
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -7413,7 +7437,7 @@
+@@ -7413,7 +7437,17 @@
  			}
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  			/* SWEET runs every iOS binary this way: one short line per exec. */
 -			printf("exec %s\n", p->p_name);
-+			printf("EXEC pid=%d ppid=%d name=%s\n", proc_getpid(p), p->p_ppid, p->p_name);
++			static int giulia_exec_log = -1;
++			int exec_log = __atomic_load_n(&giulia_exec_log, __ATOMIC_RELAXED);
++			if (exec_log < 0) {
++				int v = 0;
++				PE_parse_boot_argn("giulia_bootlog", &v, sizeof(v));
++				exec_log = (v == 1);
++				__atomic_store_n(&giulia_exec_log, exec_log, __ATOMIC_RELAXED);
++			}
++			if (exec_log) {
++				printf("EXEC pid=%d ppid=%d name=%s\n", proc_getpid(p), p->p_ppid, p->p_name);
++			}
  #else
  			printf("Allowing spawn of iOS binary %s since it has "
  			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1845,6 +1845,20 @@
+@@ -1845,6 +1845,31 @@
  	int kr = 0;
  	int create_corpse = FALSE;
  
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
-+	printf("EXIT pid=%d ppid=%d name=%s status=0x%x\n", proc_getpid(p), p->p_ppid, p->p_name, rv);
-+	if (PROC_HAS_EXITREASON(p)) {
++	static int giulia_exit_log = -1;
++	int exit_log = __atomic_load_n(&giulia_exit_log, __ATOMIC_RELAXED);
++	if (exit_log < 0) {
++		int v = 0;
++		PE_parse_boot_argn("giulia_bootlog", &v, sizeof(v));
++		exit_log = (v == 1);
++		__atomic_store_n(&giulia_exit_log, exit_log, __ATOMIC_RELAXED);
++	}
++	if (exit_log) {
++		printf("EXIT pid=%d ppid=%d name=%s status=0x%x\n", proc_getpid(p), p->p_ppid, p->p_name, rv);
++	}
++	if (PROC_HAS_EXITREASON(p) &&
++	    (exit_log || p->p_exit_reason->osr_namespace != 0 || p->p_exit_reason->osr_code != 0)) {
 +		char *description = exit_reason_get_string_desc(p->p_exit_reason);
 +		printf("EXIT_REASON pid=%d namespace=%u code=0x%llx\n", proc_getpid(p),
 +		    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code);

@@ -60,14 +60,18 @@ def compatible(props):
 def check_platform(adt, kernel):
     nodes = read_nodes(adt)
     root = nodes['/device-tree']
-    cpus = [props for path, props in nodes.items() if path.startswith('/device-tree/cpus/')]
-    if len(cpus) != 1:
-        raise ValueError('This kernel supports one boot CPU')
+    cpus = [props for path, props in sorted(nodes.items()) if path.startswith('/device-tree/cpus/')]
+    if not 1 <= len(cpus) <= 8:
+        raise ValueError(f'Unexpected CPU count in ADT: {len(cpus)}')
+    if len(cpus) > 1:
+        states = [p.get('state') for p in cpus]
+        if states[0] != b'running\0' or any(s != b'stopped\0' for s in states[1:]):
+            raise ValueError('SMP ADT requires cpu0 state=running and secondary CPUs state=stopped')
     platform = personality(kernel, 'SweetPlatformExpert', 'IOPlatformExpertDevice')
     cpu = personality(kernel, 'SweetCPU', 'IOPlatformDevice')
     if platform not in compatible(root):
         raise ValueError(f'ADT does not match built-in platform driver: {platform.decode()}')
-    if cpu not in compatible(cpus[0]):
+    if any(cpu not in compatible(c) for c in cpus):
         raise ValueError(f'ADT does not match built-in CPU driver: {cpu.decode()}')
     ids=compatible(root)
     native=ids[0]==b'oneplus,giulia' and root.get('model')==b'OnePlus Ace 5\0'

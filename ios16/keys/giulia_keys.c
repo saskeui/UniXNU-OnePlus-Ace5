@@ -49,7 +49,7 @@ static void gkeys_delay(void *ctx,unsigned us){(void)ctx;delay(us);}
 static const struct gk_io gkeys_io={NULL,gkeys_read,gkeys_write,gkeys_delay};
 static void gkeys_wait(void)
 {
-    uint64_t deadline;clock_interval_to_deadline(10,NSEC_PER_MSEC,&deadline);
+    uint64_t deadline;clock_interval_to_deadline(20,NSEC_PER_MSEC,&deadline);
     assert_wait_deadline((event_t)&gkeys,THREAD_UNINT,deadline);
     thread_block(THREAD_CONTINUE_NULL);
 }
