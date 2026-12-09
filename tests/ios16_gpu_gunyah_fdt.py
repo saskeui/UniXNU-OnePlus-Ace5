@@ -46,5 +46,5 @@ with tempfile.TemporaryDirectory(prefix='gpu-gunyah-fdt-') as folder:
         subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-o', str(board), str(args.dts)], check=True)
     environment = dict(os.environ)
     environment['UBSAN_OPTIONS'] = 'halt_on_error=1:print_stacktrace=1'
-    environment['ASAN_OPTIONS'] = 'detect_leaks=1'
+    environment['ASAN_OPTIONS'] = ('detect_leaks=0' if __import__('sys').platform=='darwin' else 'detect_leaks=1')
     subprocess.run([str(binary), *([str(board)] if board else [])], check=True, env=environment)
