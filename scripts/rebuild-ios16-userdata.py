@@ -50,7 +50,7 @@ def volume_header(path):
 
 def prepare_root(root, build, *, startup_compat=False, migration_baseline=False,
                  full_boot_log=False, skip_setup=False, cellular_policy=None,
-                 modem_runtime=None, modem_adt=None):
+                 modem_runtime=None, modem_adt=None, perf_compat=False):
     if full_boot_log and not migration_baseline:
         raise ValueError('--full-boot-log requires --migration-baseline')
     if cellular_policy == 'managed':
@@ -72,6 +72,9 @@ def prepare_root(root, build, *, startup_compat=False, migration_baseline=False,
         result.update(prepare_baseline(root, full_boot_log))
     from ios16_setup import prepare_setup
     result.update(prepare_setup(root, skip_setup))
+    if perf_compat:
+        from ios16_perf_compat import prepare_perf_compat
+        result.update(prepare_perf_compat(root, enabled=True))
     if skip_setup:
         result['scope'] = ('fresh-root migration baseline with Setup UI skipped' if migration_baseline
                            else 'normal first-boot migration with Setup UI skipped')
@@ -90,6 +93,8 @@ def main():
     parser.add_argument('--modem-adt', type=Path, help='Actual packaged ADT for managed cellular')
     parser.add_argument('--migration-baseline', action='store_true', help='User-selected upstream clean-root 20H392 migration baseline')
     parser.add_argument('--full-boot-log', action='store_true', help='Enable normal and failure logs for every launch daemon; requires baseline')
+    parser.add_argument('--perf-compat', action='store_true', help='Throttle absent-hardware crash-loops and heavy offline daemons, enable Reduce Motion/Transparency, and tune Jetsam for >=4 GiB RAM')
+    parser.add_argument('--target-partition', default='userdata', choices=('userdata', 'ios_root'), help='Target UFS LUN 0 GPT partition name recorded in root.json')
     parser.add_argument('--skip-setup', action=argparse.BooleanOptionalAction, default=False,
                         help='Skip the first-boot Setup UI in the new userdata image (default: disabled)')
     parser.add_argument('--native-python', type=Path,
@@ -136,7 +141,7 @@ def main():
                               migration_baseline=args.migration_baseline,
                               full_boot_log=args.full_boot_log, skip_setup=args.skip_setup,
                               cellular_policy=args.cellular_policy, modem_runtime=modem_runtime,
-                              modem_adt=modem_adt)
+                              modem_adt=modem_adt, perf_compat=args.perf_compat)
         for name, uid in DIRECTORIES:
             st = guest.statns(name)
             if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (uid, uid, 0o755):
@@ -151,6 +156,11 @@ def main():
             st = guest.statns(change['path'])
             if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (501, 501, 0o600):
                 raise ValueError('Setup preference ownership mismatch: ' + change['path'])
+        if args.perf_compat:
+            from ios16_perf_compat import ACCESSIBILITY
+            st = guest.statns(ACCESSIBILITY)
+            if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (501, 501, 0o600):
+                raise ValueError('Accessibility preference ownership mismatch')
         guest.sync()
         guest.umount_all()
         guest.shutdown()
@@ -180,7 +190,7 @@ def main():
                   hfs_finder_id=after[104:112].hex(), raw_file=raw.name,
                   partition_table=False, filesystem_check_passed=True,
                   filesystem_check_mode='full fsck with stable verification SHA256',
-                  numeric_ownership_verified=True, target_partition='userdata',
+                  numeric_ownership_verified=True, target_partition=args.target_partition,
                   flashed=False)
     (out/'root.json').write_text(json.dumps(result, indent=2)+'\n')
     overlay.unlink()
