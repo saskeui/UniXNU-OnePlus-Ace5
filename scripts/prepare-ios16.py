@@ -71,7 +71,7 @@ def main():
          'return vusb_route_identity(route,cbar,sctlr)!=0 &&\n        (((route>>16)&3)==1 || (read_reg(s,0x1800+4*cb)&1));')
     edit(probe, '0x90000', '0x100000')
     edit(probe, '61842431U', '61321215U')
-    edit(probe, '0x45fbee46U', '0xc319db94U')
+    edit(probe, '0x45fbee46U', '0x3ce69154U')
     # Embed a C-compatible guarded context handoff; the generated source patch
     # then carries the entire implementation with correct hunk lengths.
     guard = (Path(__file__).resolve().parents[1]/'ios16/storage/giulia_smmu.h').read_text()
