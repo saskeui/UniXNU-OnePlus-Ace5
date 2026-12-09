@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as directory:
         if report.get('launchd_job_cache_compat'):
             expected+=' launchd_unsecure_cache=1'
         if report.get('platform_match',{}).get('gui'):
-            expected+=' sweetfb_hz=30 sweetfb_noconsole=1'
+            expected+=f" sweetfb_hz={report.get('fb_hz',30)} sweetfb_noconsole=1"
         if report.get('trace_services'):
             if not report.get('platform_match',{}).get('gui') or b'sweetsample\0' not in (temporary/'kernel.macho').read_bytes():
                 raise SystemExit('Service sampler is not present in the GUI kernel')
@@ -156,6 +156,9 @@ with tempfile.TemporaryDirectory() as directory:
                     or b'GIULIA LOG: launchd full activity/stderr logging enabled;' not in (temporary/'kernel.macho').read_bytes()):
                 raise SystemExit('Complete log profile/kernel mismatch')
             expected+=' giulia_bootlog=1'
+        if report.get('quiet_tracers'):
+            if report.get('trace_services'):raise SystemExit('quiet_tracers conflicts with trace_services')
+            expected+=' sweetiolog=- sweetnull=- sweetsample=-'
         if report.get('physical_touch_worker'):
             if not report.get('platform_match',{}).get('gui') or b'GIULIA TOUCH: controller result=' not in (temporary/'kernel.macho').read_bytes():
                 raise SystemExit('Ace 5 touch worker missing from the GUI kernel')

@@ -32,6 +32,12 @@ def native_display_patch(profile: Path, repository: Path):
     fb = replace(fb, '\tIOLock       *fLock;            /* swaps and client list */\n',
                  '\tIOLock       *fLock;            /* swaps and client list */\n'
                  '\tIOLock       *fCaptureLock;     /* panel writes and USB snapshots */\n')
+    fb = replace(fb, '\tuint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */\n',
+                 '\tuint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */\n'
+                 '\tuint8_t       fPresenting[SWEET_FB_SWAP_REC_SIZE];  /* pre-allocated workloop present buffer */\n')
+    fb = replace(fb, '\tuint32_t      fFlushTicks;    /* vsync ticks between panel copies */\n',
+                 '\tuint32_t      fFlushTicks;    /* vsync ticks between panel copies */\n'
+                 '\tuint32_t      fVsyncUS;       /* vsync timer interval in microseconds */\n')
     fb = replace(fb, 'OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);\n',
                  'OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);\n\n'
                  '#include "giulia_screen_framebuffer.inc"\n')
@@ -45,12 +51,44 @@ def native_display_patch(profile: Path, repository: Path):
                  'native panel 1264x2780 full coverage; UIKit canvas 1125x2436')
     fb = replace(fb, '/* Clear the border once; all writes stay inside the guarded reservation. */',
                  '/* Clear stale console pixels before the first full-panel frame. */')
-    fb = replace(fb, '\tfVsync->setTimeoutUS(SWEET_FB_VSYNC_US);\n',
+    fb = replace(fb, '\tuint32_t hz = 10;\n'
+                 '\tPE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));\n'
+                 '\tfFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;\n'
+                 '\tfVsync->setTimeoutUS(SWEET_FB_VSYNC_US);\n',
+                 '\tuint32_t hz = 10;\n'
+                 '\tPE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));\n'
+                 '\tfVsyncUS = (hz >= 15 && hz <= 60) ? (1000000u / hz) : SWEET_FB_VSYNC_US;\n'
+                 '\tfFlushTicks = (hz == 0 || hz >= 15) ? 1 : 60 / hz;\n'
                  '\tfCaptureLock = IOLockAlloc();\n'
                  '\tif (fCaptureLock == NULL) {\n'
                  '\t\tIOLog("GIULIA SCREEN: panel capture lock unavailable\\n");\n'
                  '\t\treturn false;\n\t}\n'
-                 '\tfVsync->setTimeoutUS(SWEET_FB_VSYNC_US);\n')
+                 '\tfVsync->setTimeoutUS(fVsyncUS);\n')
+    fb = replace(fb, '\tbool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;\n'
+                 '\tuint8_t *rec = NULL;\n'
+                 '\tif (flush) {\n'
+                 '\t\trec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);\n'
+                 '\t\tif (rec != NULL) {\n'
+                 '\t\t\tmemcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);\n'
+                 '\t\t\tfb->fDirty = false;\n'
+                 '\t\t}\n'
+                 '\t}\n'
+                 '\tIOLockUnlock(fb->fLock);\n'
+                 '\tif (rec != NULL) {\n'
+                 '\t\tfb->present(rec);\n'
+                 '\t\tIOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);\n'
+                 '\t}\n'
+                 '\tsender->setTimeoutUS(SWEET_FB_VSYNC_US);\n',
+                 '\tbool flush = fb->fDirty && (fb->fFlushTicks <= 1 || (count % fb->fFlushTicks) == 0);\n'
+                 '\tif (flush) {\n'
+                 '\t\tmemcpy(fb->fPresenting, fb->fPending, SWEET_FB_SWAP_REC_SIZE);\n'
+                 '\t\tfb->fDirty = false;\n'
+                 '\t}\n'
+                 '\tIOLockUnlock(fb->fLock);\n'
+                 '\tsender->setTimeoutUS(fb->fVsyncUS);\n'
+                 '\tif (flush) {\n'
+                 '\t\tfb->present(fb->fPresenting);\n'
+                 '\t}\n')
     fb = replace(fb, '\tregisterService();\n',
                  '\tgiulia_screen_register(this);\n\tregisterService();\n')
     fb = replace(fb, 'AppleCLCD::present(const uint8_t *rec)\n{\n',
@@ -91,14 +129,61 @@ def native_display_patch(profile: Path, repository: Path):
     marker = 'class SweetHIDTouch'
     pos = hid.index(marker)
     hid = hid[:pos] + '#include "../giulia_display.h"\n\n' + hid[pos:]
-    hid = replace(hid, '#define SWEET_TOUCH_FINGERS 10', '#define SWEET_TOUCH_FINGERS 11')
+    hid = replace(hid, '#define SWEET_TOUCH_FINGERS 10',
+                  '#define SWEET_TOUCH_FINGERS 11\n'
+                  '/*\n'
+                  ' * Contacts starting within panel-edge margins (~3.4mm sides/top, ~4.0mm\n'
+                  ' * bottom Home bar at 453 PPI) carry kIOHIDDigitizerEventFromEdgeTip for\n'
+                  ' * their lifetime so UIKit recognizes Home-bar and edge gestures.\n'
+                  ' */\n'
+                  '#define GIULIA_TOUCH_EDGE_PX 60\n'
+                  '#define GIULIA_TOUCH_BOTTOM_EDGE_PX 72')
+    hid = replace(hid, '\tbool fDown[SWEET_TOUCH_FINGERS];\n',
+                  '\tbool fDown[SWEET_TOUCH_FINGERS];\n'
+                  '\tbool fEdge[SWEET_TOUCH_FINGERS];\n'
+                  '\tbool fLogTouch;\n')
+    hid = replace(hid,
+                  '\t/* The digitizer covers the main display (backboardd maps it 1:1). */\n'
+                  '\tsetProperty("DisplayIntegrated", kOSBooleanTrue);\n'
+                  '\tsetProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);\t/* mm, 16.16 */\n'
+                  '\tsetProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);',
+                  '\tbzero(fDown, sizeof(fDown));\n'
+                  '\tbzero(fEdge, sizeof(fEdge));\n'
+                  '\tint touch_log = 0;\n'
+                  '\tPE_parse_boot_argn("giulia_touch_log", &touch_log, sizeof(touch_log));\n'
+                  '\tfLogTouch = (touch_log == 1);\n'
+                  '\t/* The digitizer covers the main display (backboardd maps it 1:1). */\n'
+                  '\tsetProperty("DisplayIntegrated", kOSBooleanTrue);\n'
+                  '\tsetProperty("SurfaceWidth", (unsigned long long)(71 << 16), 32);\t/* mm, 16.16 */\n'
+                  '\tsetProperty("SurfaceHeight", (unsigned long long)(156 << 16), 32);')
+    hid = replace(hid, '\tcollection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);\n',
+                  '\tcollection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);\n'
+                  '\tif (!was && down) {\n'
+                  '\t\tfEdge[finger] = x < GIULIA_TOUCH_EDGE_PX || x > (int)GD_WIDTH - 1 - GIULIA_TOUCH_EDGE_PX ||\n'
+                  '\t\t    y < GIULIA_TOUCH_EDGE_PX || y > (int)GD_HEIGHT - 1 - GIULIA_TOUCH_BOTTOM_EDGE_PX;\n'
+                  '\t}\n')
+    hid = replace(hid, '\t\tUInt32 mask = 0;\n',
+                  '\t\tUInt32 mask = fEdge[i] ? kIOHIDDigitizerEventFromEdgeTip : 0;\n')
     # The USB and physical-input workers can now call touch concurrently.
-    # Publish each collection in the same order as its fDown/fX/fY update.
-    hid = replace(hid, '\tIOLockUnlock(fLock);\n\n\tif (was != down) {',
+    # Publish each collection in the same order as its fDown/fEdge/fX/fY update.
+    hid = replace(hid,
+                  '\tIOLockUnlock(fLock);\n\n'
+                  '\tif (was != down) {\n'
+                  '\t\tIOLog("SWEET HID: touch %d %s at %d,%d\\n", finger, down ? "down" : "up", x, y);\n'
+                  '\t}\n'
+                  '\tdispatchEvent(collection);\n'
+                  '\tcollection->release();',
                   '\t/* Keep physical and remote collections in state-update order. */\n'
-                  '\tif (was != down) {')
-    hid = replace(hid, '\tdispatchEvent(collection);\n\tcollection->release();',
-                  '\tdispatchEvent(collection);\n\tcollection->release();\n\tIOLockUnlock(fLock);')
+                  '\tif (was != down && fLogTouch) {\n'
+                  '\t\tIOLog("SWEET HID: touch %d %s at %d,%d%s\\n", finger, down ? "down" : "up", x, y,\n'
+                  '\t\t    fEdge[finger] ? " edge" : "");\n'
+                  '\t}\n'
+                  '\tif (!down) {\n'
+                  '\t\tfEdge[finger] = false;\n'
+                  '\t}\n'
+                  '\tdispatchEvent(collection);\n'
+                  '\tcollection->release();\n'
+                  '\tIOLockUnlock(fLock);')
     hid = replace(hid, '#include <IOKit/IOLib.h>',
                   '#include <IOKit/IOLib.h>\n#include <machine/atomic.h>')
     hid = replace(hid, '\tvoid key(UInt32 usage, bool down);',

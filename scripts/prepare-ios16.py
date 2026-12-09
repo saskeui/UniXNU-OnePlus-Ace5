@@ -8,6 +8,7 @@ import runpy
 import re
 import json
 import difflib
+import tempfile
 from pathlib import Path
 from ios16_display import native_display_patch
 from ios16_terminal import terminal_sources, debug_trust_source
@@ -17,6 +18,187 @@ def edit(path, old, new, count=1):
     if text.count(old) != count:
         raise RuntimeError(f'Source drift: {path.name}: {old!r}: {text.count(old)} != {count}')
     path.write_text(text.replace(old, new), errors='surrogateescape')
+
+
+def emit_aks_quiet_patch(profile: Path):
+    target = 'iokit/Kernel/arm/SweetKeyStore.cpp'
+    with tempfile.TemporaryDirectory(prefix='giulia-aks-') as temp:
+        work = Path(temp)
+        subprocess.run(['git', '-C', temp, 'init', '-q'], check=True)
+        for patch in sorted(profile.glob('*.patch')):
+            if int(patch.name[:4]) >= 79:
+                continue
+            subprocess.run(['git', '-C', temp, 'apply', '--whitespace=nowarn',
+                            '--include=' + target, str(patch.resolve())],
+                           check=True, capture_output=True)
+        old = (work / target).read_text(errors='surrogateescape')
+    new = old
+    def rep_aks(s, before, after):
+        if s.count(before) != 1:
+            raise RuntimeError(f'SweetKeyStore drift: {before!r}')
+        return s.replace(before, after)
+    new = rep_aks(new, '#include <sys/proc.h>\n',
+                  '#include <sys/proc.h>\n#include <pexpert/pexpert.h>\n\n'
+                  'static bool sweet_aks_verbose;\nstatic uint32_t sweet_aks_err_logged;\n')
+    new = rep_aks(new, '\tsetProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");\n',
+                  '\tint aks_log = 0;\n'
+                  '\tPE_parse_boot_argn("sweet_aks_log", &aks_log, sizeof(aks_log));\n'
+                  '\tsweet_aks_verbose = (aks_log == 1);\n'
+                  '\tsetProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");\n')
+    new = rep_aks(new,
+                  '\tchar name[32];\n'
+                  '\tproc_selfname(name, sizeof(name));\n'
+                  '\tIOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\\n", name, selector,\n'
+                  '\t    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);\n',
+                  '\tif (sweet_aks_verbose ||\n'
+                  '\t    (ret != kIOReturnSuccess && __atomic_fetch_add(&sweet_aks_err_logged, 1, __ATOMIC_RELAXED) < 32)) {\n'
+                  '\t\tchar name[32];\n'
+                  '\t\tproc_selfname(name, sizeof(name));\n'
+                  '\t\tIOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\\n", name, selector,\n'
+                  '\t\t    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);\n'
+                  '\t}\n')
+    diff = ''.join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                        fromfile='a/' + target, tofile='b/' + target))
+    (profile / '0079-giulia-aks-quiet-log.patch').write_text(diff, errors='surrogateescape')
+
+
+def emit_smp_poc_patch(profile: Path, repo: Path, has_gpu: bool):
+    src = (repo / 'ios16/0087-giulia-smp-gicv4-poc.patch').read_text(errors='surrogateescape')
+    if not has_gpu:
+        # Adapt pe_fiq.c hunks when 0085-giulia-gunyah-irq.patch is not included.
+        old_h1 = (
+            '@@ -82,16 +85,17 @@ find_gicr_pe_base()\n'
+            ' void\n'
+            ' pe_init_fiq()\n'
+            ' {\n'
+            '-#if defined(ARM64_BOARD_CONFIG_SWEET) && HAS_GIC_V3\n'
+            '-\tgiulia_gpu_gunyah_irq_controller_changed();\n'
+            '-#endif\n'
+            ' \tint error;\n'
+            ' \tDTEntry entry;\n'
+            '+\tint boot_init = (gicd_base == 0);\n'
+            ' \n'
+            ' \t// gicd_base is 0x0 only before it\'s initialized by the boot processor.\n'
+            ' \t// Avoid calling SecureDT* routines on secondary processors to avoid\n'
+            ' \t// race conditions because they are not thread-safe.\n'
+            '-\tif (!gicd_base) {\n'
+            '+\tif (boot_init) {\n'
+            '+#if defined(ARM64_BOARD_CONFIG_SWEET) && HAS_GIC_V3\n'
+            '+\t\tgiulia_gpu_gunyah_irq_controller_changed();\n'
+            '+#endif\n'
+            ' \t\t// Find GIC DT node\n'
+            ' \t\terror = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);\n'
+            ' \t\tif (error != kSuccess) {\n'
+        )
+        new_h1 = (
+            '@@ -76,13 +79,14 @@ find_gicr_pe_base()\n'
+            ' void\n'
+            ' pe_init_fiq()\n'
+            ' {\n'
+            ' \tint error;\n'
+            ' \tDTEntry entry;\n'
+            '+\tint boot_init = (gicd_base == 0);\n'
+            ' \n'
+            ' \t// gicd_base is 0x0 only before it\'s initialized by the boot processor.\n'
+            ' \t// Avoid calling SecureDT* routines on secondary processors to avoid\n'
+            ' \t// race conditions because they are not thread-safe.\n'
+            '-\tif (!gicd_base) {\n'
+            '+\tif (boot_init) {\n'
+            ' \t\t// Find GIC DT node\n'
+            ' \t\terror = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);\n'
+            ' \t\tif (error != kSuccess) {\n'
+        )
+        old_h2 = (
+            '@@ -216,16 +220,20 @@ pe_init_fiq()\n'
+            ' \t__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);\n'
+            ' \n'
+            ' #if defined(SWEET)\n'
+            '-\t// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1\n'
+            '-\tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
+            '-\tgicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;\n'
+            '-\tgicd_write32(GICD_CTLR, gicd_ctlr);\n'
+            '-\twhile (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {\n'
+            '-\t\t;\n'
+            '+\tif (boot_init) {\n'
+            '+\t\t// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1\n'
+            '+\t\tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
+            '+\t\tgicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;\n'
+            '+\t\tgicd_write32(GICD_CTLR, gicd_ctlr);\n'
+            '+\t\twhile (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {\n'
+            '+\t\t\t;\n'
+            '+\t\t}\n'
+            ' \t}\n'
+            ' \t__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);\n'
+            ' \t__builtin_arm_isb(ISB_SY);\n'
+            '-\tgiulia_gunyah_gic_initialized = 1;\n'
+            '+\tif (boot_init) {\n'
+            '+\t\tgiulia_gunyah_gic_initialized = 1;\n'
+            '+\t}\n'
+            ' #else\n'
+            ' \t// Enable the forwarding of the vtimer interrupt\n'
+            ' \tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
+        )
+        new_h2 = (
+            '@@ -207,15 +210,17 @@ pe_init_fiq()\n'
+            ' \t__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);\n'
+            ' \n'
+            ' #if defined(SWEET)\n'
+            '-\t// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1\n'
+            '-\tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
+            '-\tgicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;\n'
+            '-\tgicd_write32(GICD_CTLR, gicd_ctlr);\n'
+            '-\twhile (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {\n'
+            '-\t\t;\n'
+            '+\tif (boot_init) {\n'
+            '+\t\t// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1\n'
+            '+\t\tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
+            '+\t\tgicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;\n'
+            '+\t\tgicd_write32(GICD_CTLR, gicd_ctlr);\n'
+            '+\t\twhile (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {\n'
+            '+\t\t\t;\n'
+            '+\t\t}\n'
+            ' \t}\n'
+            ' \t__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);\n'
+            ' \t__builtin_arm_isb(ISB_SY);\n'
+            ' #else\n'
+            ' \t// Enable the forwarding of the vtimer interrupt\n'
+            ' \tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
+        )
+        if src.count(old_h1) != 1 or src.count(old_h2) != 1:
+            raise RuntimeError('0087 pe_fiq.c non-gpu adaptation drift')
+        src = src.replace(old_h1, new_h1).replace(old_h2, new_h2)
+    (profile / '0087-giulia-smp-gicv4-poc.patch').write_text(src, errors='surrogateescape')
+
+
+def emit_cpufreq_patch(profile: Path, repo: Path):
+    from ios16_sources import kernel_source
+    patch = (
+        '--- a/bsd/conf/files\n+++ b/bsd/conf/files\n'
+        '@@ -104,6 +104,7 @@\n'
+        ' bsd/dev/random/randomdev.c\t\tstandard\n'
+        ' \n'
+        ' bsd/dev/vermeer_ufs_ios.c\t\t\tstandard\n'
+        '+bsd/dev/giulia_platform_cpufreq.c\t\tstandard\n'
+        ' bsd/dev/vermeer_ios_bootstrap.c\t\tstandard\n'
+        ' bsd/dev/vermeer_debug.c\t\t\tstandard\n'
+        ' bsd/dev/vermeer_usb_debug.c\t\tstandard\n'
+        '--- a/bsd/kern/bsd_init.c\n+++ b/bsd/kern/bsd_init.c\n'
+        '@@ -1107,5 +1107,9 @@\n'
+        ' #endif\n'
+        ' \n'
+        '+#if defined(ARM64_BOARD_CONFIG_SWEET)\n'
+        '+\textern void giulia_cpufreq_init(void);\n'
+        '+\tgiulia_cpufreq_init();\n'
+        '+#endif\n'
+        ' \tload_init_program(p);\n'
+        ' \tlock_trace = 1;\n'
+        ' }\n'
+    )
+    for name in ('giulia_platform_cpufreq.h', 'giulia_platform_cpufreq.c'):
+        data = kernel_source((repo / 'ios16/platform' / name).read_text())
+        patch += ''.join(difflib.unified_diff([], data.splitlines(True),
+                                              fromfile='/dev/null', tofile='b/bsd/dev/' + name))
+    (profile / '0092-giulia-cpufreq.patch').write_text(patch, encoding='utf-8', newline='\n')
 
 def main():
     p = argparse.ArgumentParser()
@@ -92,6 +274,101 @@ def main():
     edit(v/'vermeer_media_policy.h','2570304ULL','3920350ULL')
     edit(v/'vermeer_media_policy.h','59272123ULL','57400861ULL')
     edit(block,'g.first != 2570304 || g.blocks != 59272123','g.first != 3920350 || g.blocks != 57400861')
+    # C6: Fast 128 KiB non-spinning UFS transport (ported from 0069-sweet-ufs-faster.patch).
+    edit(v/'vermeer_ufs_dma.h', '#define VU_DMA_SIZE 0x8000U', '#define VU_DMA_SIZE 0x24000U')
+    edit(v/'vermeer_media_policy.h', 'count && count <= 2 &&', 'count && count <= 32 &&')
+    edit(probe, '#include <kern/clock.h>', '#include <kern/clock.h>\n#include <kern/sched_prim.h>')
+    edit(probe, 'extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);',
+         'extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);\n'
+         'extern int get_preemption_level(void);')
+    edit(probe, 'static int high_dma_enabled;',
+         'static int high_dma_enabled;\nstatic bool ufs_sleep_ready;\nstatic int ufs_wait_chan;')
+    edit(probe, '#define DMA_END (DATA + 8192)',
+         '#define VU_DATA_MAX 131072U\n#define DMA_END (DATA + VU_DATA_MAX)')
+    edit(probe,
+         'static void dma_sync(void)\n{\n    flush_dcache64((addr64_t)dma_pa, DMA_SIZE, TRUE);\n}',
+         'static void dma_sync_range(unsigned off, unsigned len)\n{\n'
+         '    flush_dcache64((addr64_t)(dma_pa + off), len, TRUE);\n}\n'
+         'static void dma_clean_range(unsigned off, unsigned len)\n{\n'
+         '    clean_dcache64((addr64_t)(dma_pa + off), len, TRUE);\n}\n'
+         'static void dma_sync(void)\n{\n    flush_dcache64((addr64_t)dma_pa, DMA_SIZE, TRUE);\n}')
+    edit(probe,
+         'static int wait_register(unsigned off, uint32_t mask, uint32_t expected, unsigned seconds)\n'
+         '{\n'
+         '    uint64_t end = ticks() + seconds * R("cntfrq_el0");\n'
+         '    do {\n'
+         '        if ((rd(UFS + off) & mask) == expected) return 0;\n'
+         '        __asm__ volatile("yield");\n'
+         '    } while (ticks() < end);\n'
+         '    return 1;\n'
+         '}\n'
+         'static void zero(uintptr_t p, unsigned n)\n'
+         '{\n'
+         '    for (unsigned i = 0; i < n; i++) *(volatile uint8_t *)(p + i) = 0;\n'
+         '}',
+         'static int wait_register(unsigned off, uint32_t mask, uint32_t expected, unsigned seconds)\n'
+         '{\n'
+         '    uint64_t freq = R("cntfrq_el0");\n'
+         '    uint64_t start = ticks();\n'
+         '    uint64_t end = start + (uint64_t)seconds * freq;\n'
+         '    bool sleepable = off == 0x58 && ufs_sleep_ready && ml_get_interrupts_enabled() &&\n'
+         '        !ml_at_interrupt_context() && get_preemption_level() == 0;\n'
+         '    uint64_t spin_end = start + (freq / 20000ULL);\n'
+         '    uint64_t sleep_interval = 0;\n'
+         '    if (sleepable) nanoseconds_to_absolutetime(200ULL * NSEC_PER_USEC, &sleep_interval);\n'
+         '    for (;;) {\n'
+         '        if ((rd(UFS + off) & mask) == expected) return 0;\n'
+         '        uint64_t now = ticks();\n'
+         '        if (now >= end) return 1;\n'
+         '        if (sleepable && now >= spin_end) {\n'
+         '            uint64_t abs_now = mach_absolute_time();\n'
+         '            if (assert_wait_deadline_with_leeway((event_t)&ufs_wait_chan, THREAD_UNINT,\n'
+         '                TIMEOUT_URGENCY_SYS_CRITICAL, abs_now + sleep_interval, 0) == THREAD_WAITING) {\n'
+         '                thread_block(THREAD_CONTINUE_NULL);\n'
+         '            }\n'
+         '        } else {\n'
+         '            __asm__ volatile("yield");\n'
+         '        }\n'
+         '    }\n'
+         '}')
+    edit(probe, 'write = opcode == 0x2a && length && length <= 8192',
+         'write = opcode == 0x2a && length && length <= VU_DATA_MAX')
+    edit(probe, 'length && length <= 8192 && !(length % 4096)',
+         'length && length <= VU_DATA_MAX && !(length % 4096)')
+    edit(probe,
+         '    zero(DMA, 32);\n    zero(COMMAND, 1040);\n    if (!write) zero(DATA, 8192);',
+         '    bzero((void *)DMA, 32);\n    bzero((void *)COMMAND, 32);\n'
+         '    bzero((void *)(COMMAND + 512), 512);\n    if (length) bzero((void *)(COMMAND + 1024), 16);')
+    edit(probe,
+         '    dma_sync();\n'
+         '    __asm__ volatile("dsb sy" ::: "memory");\n'
+         '    wr(0x58, 1);\n'
+         '    if (wait_register(0x58, 1, 0, opcode == 0x1b || write || sync ? 10 : 1)) return 1;\n'
+         '    __asm__ volatile("dsb sy" ::: "memory");\n'
+         '    dma_sync();',
+         '    dma_clean_range(0, 32);\n'
+         '    dma_clean_range(0x1000, 32);\n'
+         '    dma_sync_range(0x1200, 512);\n'
+         '    if (length) {\n'
+         '        dma_clean_range(0x1400, 16);\n'
+         '        if (write) dma_clean_range(0x4000, length);\n'
+         '        else dma_sync_range(0x4000, length);\n'
+         '    }\n'
+         '    __asm__ volatile("dsb sy" ::: "memory");\n'
+         '    wr(0x58, 1);\n'
+         '    if (wait_register(0x58, 1, 0, opcode == 0x1b || write || sync ? 10 : 1)) return 1;\n'
+         '    __asm__ volatile("dsb sy" ::: "memory");\n'
+         '    dma_sync_range(0, 32);\n'
+         '    dma_sync_range(0x1200, 512);\n'
+         '    if (length && !write) dma_sync_range(0x4000, length);')
+    edit(probe, '    zero(DMA, DMA_END - DMA);', '    bzero((void *)DMA, DMA_END - DMA);\n    dma_sync();')
+    edit(block, '    zero(DMA, DMA_SIZE);', '    bzero((void *)DMA, DMA_SIZE);')
+    edit(block, '    if (!vb.owned) return;', '    ufs_sleep_ready = false;\n    if (!vb.owned) return;')
+    edit(block, 'if (!count || count > 2 || lba > EXPECTED_LAST_LBA',
+         'if (!count || count > 32 || lba > EXPECTED_LAST_LBA')
+    edit(block, '8192 - skip', 'VU_DATA_MAX - skip', 3)
+    edit(block, '8192 / vb.secsize', 'VU_DATA_MAX / vb.secsize', 2)
+    edit(block, '    vb.ready = true;', '    vb.ready = true;\n    ufs_sleep_ready = true;')
     # Start the scheduler-based CDC worker at root selection, BEFORE UFS I/O.
     hook=v/'0021-vermeer-ios-root-hook.patch'
     edit(hook,'+766,22','+766,33')
@@ -112,8 +389,26 @@ def main():
         edit(usb,'help/status/ping/replay','help/status/ping/replay/sample')
         edit(usb,'commands help status ping replay;','commands help status ping replay sample;')
     terminal_sources(usb, block, edit, wifi=a.wifi, gui=a.gui, gpu=a.gpu, audio=a.audio, modem=a.modem)
+    # C7: Adaptive USB debug poll backoff (1 ms active, 8 ms after 50 ms idle).
+    edit(usb, '    gs_register();\n    while (!u.failed) {\n        unsigned count=rd(GEVNTCOUNT)&0xffff;',
+         '    gs_register();\n    unsigned idle_ms=0;\n    while (!u.failed) {\n'
+         '        uint64_t tx_before=u.tx_bytes;\n        unsigned count=rd(GEVNTCOUNT)&0xffff;')
+    edit(usb, '        uint64_t deadline;clock_interval_to_deadline(1,NSEC_PER_MSEC,&deadline);',
+         '        if (count || u.tx_bytes!=tx_before || u.busy[3]) idle_ms=0;\n'
+         '        else if (idle_ms<50) idle_ms++;\n'
+         '        uint64_t deadline;clock_interval_to_deadline(idle_ms>=50?8:1,NSEC_PER_MSEC,&deadline);')
+    # Keep KernelConfigTables.cpp CPU IONameMatch from 0020, drop stale Vermeer SweetCPU.cpp logs
+    # so upstream 0065-sweet-smp-psci.patch and 0078-sweet-smp-8-cores.patch apply unmodified.
+    cpu_match = v / '0020-vermeer-boot-cpu-match.patch'
+    cpu_match_text = cpu_match.read_text(errors='surrogateescape')
+    marker = 'diff --git a/iokit/Kernel/arm/SweetCPU.cpp'
+    if cpu_match_text.count(marker) != 1:
+        raise RuntimeError('Source drift: 0020-vermeer-boot-cpu-match.patch')
+    cpu_match.write_text(cpu_match_text.split(marker, 1)[0], errors='surrogateescape')
     sys.argv = [str(a.reference/'tools/prepare_vermeer.py'),str(a.work/'patches'),str(a.out),'--ios-gui' if a.gui else '--ios']
     runpy.run_path(sys.argv[0], run_name='__main__')
+    for smp_name in ('0065-sweet-smp-psci.patch', '0078-sweet-smp-8-cores.patch'):
+        shutil.copyfile(a.reference / 'xnu/patches' / smp_name, a.out / smp_name)
     for path in a.out.glob('*.patch'):
         text=path.read_text(errors='surrogateescape')
         for old,new in [('0xb8000000','0xd5100000'),('1440u','1264u'),('3200u','2780u'),
@@ -186,6 +481,9 @@ def main():
         selected = [name for name in ("wifi", "gpu", "audio", "modem") if getattr(a, name)]
         emit_optional_modules(a.out, Path(__file__).resolve().parents[1], selected)
         capture=capture.replace("[ValidateSet('help','status','ping','replay')]","[ValidateSet('help','status','ping','replay','sample')]")
+    emit_aks_quiet_patch(a.out)
+    emit_smp_poc_patch(a.out, Path(__file__).resolve().parents[1], has_gpu=a.gpu)
+    emit_cpufreq_patch(a.out, Path(__file__).resolve().parents[1])
     (a.out/'capture-debug.ps1').write_text(capture)
     for name in ('debug-terminal.cmd', 'debug_terminal.py', 'ios16_screen.py', 'ios16_screen_viewer.html', 'terminal-requirements.txt'):
         shutil.copyfile(Path(__file__).resolve().parents[1]/'scripts'/name, a.out/name)

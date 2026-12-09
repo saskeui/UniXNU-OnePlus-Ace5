@@ -44,6 +44,10 @@ def main():
     p.add_argument('--gpu-mode',type=int,choices=(1,2,3),help='1: host preparation; 2: gated observation; 3: explicit UEFI CX/clock preparation with a fixed ADT report')
     p.add_argument('--audio-prepare',action='store_true',help='Validate local audio pack and start coordinator; does not establish native platform ownership')
     p.add_argument('--modem-mode',choices=('diagnostic','managed'),help='Enable the unified modem service; managed requires native provider and matching cellular root policy')
+    p.add_argument('--cpus',type=int,choices=range(1,9),default=1,help='SM8650 CPU count to boot (1..8, default 1)')
+    p.add_argument('--fb-hz',type=int,choices=range(15,61),metavar='15..60',default=30,help='Framebuffer VSync/present rate in Hz (15..60, default 30)')
+    p.add_argument('--cpufreq',type=int,choices=(0,1,2),default=0,help='Opt-in SM8650 EPSS CPUFreq mode (0=off, 1=audit, 2=sustained boost)')
+    p.add_argument('--quiet-tracers',action='store_true',help='Silence default-on kernel tracers (sweetiolog=- sweetnull=- sweetsample=-)')
     a=p.parse_args()
     if a.trace_launch_services:a.trace_services=True
     if a.trace_all:a.trace_services=True
@@ -51,6 +55,8 @@ def main():
     if a.debug_mmio and not a.debug_terminal:p.error('--debug-mmio requires --debug-terminal')
     if a.wifi_terminal_wait and (not a.debug_terminal or not a.wifi_pcie):
         p.error('--wifi-terminal-wait requires --debug-terminal and --wifi-pcie')
+    if a.quiet_tracers and a.trace_services:
+        p.error('--quiet-tracers cannot be combined with --trace-*')
     if a.out.exists():raise ValueError('Refusing to overwrite output')
     report=json.loads(a.kernel.with_suffix('.json').read_text())
     if report['output_sha256']!=sha(a.kernel) or report['boot_args_bytes']!=736:
@@ -95,7 +101,12 @@ def main():
         raise ValueError('Touch requires a GUI kernel containing the Ace 5 hardware driver')
     if a.touch_gpio and (not a.enable_touch or b'GIULIA TOUCH: GPIO SPI mode 0 active;' not in a.kernel.read_bytes()):
         raise ValueError('GPIO SPI requires the corresponding kernel driver and --enable-touch')
-    args='-v serial=3 debug=0x14e cpus=1 rd=vermeerufs0 vermeer_usb=1 vermeer_ufs_highdma=1'
+    if a.cpus>1 and b'SWEET CPU: only single-CPU bring-up is supported' in a.kernel.read_bytes():
+        raise ValueError('Multi-core --cpus requires an SMP-enabled kernel')
+    if a.cpufreq and b'GIULIA CPUFREQ:' not in a.kernel.read_bytes():
+        raise ValueError('--cpufreq requires a kernel compiled with SM8650 EPSS support')
+    args=f'-v serial=3 debug=0x14e cpus={a.cpus} rd=vermeerufs0 vermeer_usb=1 vermeer_ufs_highdma=1'
+    if a.cpufreq:args+=f' giulia_cpufreq={a.cpufreq}'
     if a.debug_terminal:
         if b'GIULIA SHELL: /dev/giulia-debug ready;' not in a.kernel.read_bytes():
             raise ValueError('Debug terminal requires protocol 2 kernel')
@@ -126,7 +137,7 @@ def main():
         if platform_match.get('gui'):
             # The GUI driver mutes only ordinary screen text after its first
             # presentation. USB logging and panic text remain available.
-            root_args+=' sweetfb_hz=30 sweetfb_noconsole=1'
+            root_args+=f' sweetfb_hz={a.fb_hz} sweetfb_noconsole=1'
         if a.trace_services:
             if b'sweetsample\0' not in a.kernel.read_bytes():
                 raise ValueError('Kernel lacks the process sampler')
@@ -148,6 +159,7 @@ def main():
             if a.trace_all:stderr_names='*'
             root_args+=' sweetnull='+stderr_names
             if a.trace_all:root_args+=' giulia_bootlog=1'
+        if a.quiet_tracers:root_args+=' sweetiolog=- sweetnull=- sweetsample=-'
         if a.enable_touch:root_args+=' giulia_touch=1'
         if a.touch_gpio:root_args+=' giulia_touch_gpio=1'
         if a.gpu_mode:root_args+=' giulia_gpu='+str(a.gpu_mode)
@@ -197,6 +209,10 @@ def main():
         if a.enable_slider:
             result['physical_slider_worker']=True
             result['hall_prepare_handoff']=True
+        if a.fb_hz!=30:result['fb_hz']=a.fb_hz
+        if a.quiet_tracers:result['quiet_tracers']=True
+    if a.cpus!=1:result['cpus']=a.cpus
+    if a.cpufreq:result['cpufreq']=a.cpufreq
     if catalog:
         result['trust_catalog']={k:catalog[k] for k in ('sha256','bytes','build','source_ipsw_sha256','unique_hashes')}
     if wifi:result['wifi_bringup']=wifi

@@ -42,18 +42,33 @@ static inline int gd_present(void *panel,size_t panel_bytes,const void *source,
     if(left>=right || top>=bottom)return 1;
     unsigned x0=(unsigned)gd_ceil(left,GD_WIDTH,GD_CANVAS_W),x1=(unsigned)gd_ceil(right,GD_WIDTH,GD_CANVAS_W);
     unsigned y0=(unsigned)gd_ceil(top,GD_HEIGHT,GD_CANVAS_H),y1=(unsigned)gd_ceil(bottom,GD_HEIGHT,GD_CANVAS_H);
+    if(x0>=x1 || y0>=y1)return 1;
     uint16_t columns[GD_WIDTH];
     for(unsigned x=x0;x<x1;x++) {
         int64_t logical=(uint64_t)x*GD_CANVAS_W/GD_WIDTH;
         columns[x]=(uint16_t)(src.x+(logical-dst.x)*src.w/dst.w);
     }
     const uint8_t *base=(const uint8_t *)source+offset;
+    uint32_t line[GD_WIDTH];
+    unsigned prev_sy=~0u;
+    size_t row_bytes=(size_t)(x1-x0)*4;
     for(unsigned y=y0;y<y1;y++) {
         int64_t logical=(uint64_t)y*GD_CANVAS_H/GD_HEIGHT;
         unsigned sy=(unsigned)(src.y+(logical-dst.y)*src.h/dst.h);
-        const uint32_t *row=(const uint32_t *)(base+(uint64_t)sy*stride);
+        if(sy!=prev_sy) {
+            const uint32_t *row=(const uint32_t *)(base+(uint64_t)sy*stride);
+            unsigned x=x0;
+            for(;x+4<=x1;x+=4) {
+                line[x]=row[columns[x]];
+                line[x+1]=row[columns[x+1]];
+                line[x+2]=row[columns[x+2]];
+                line[x+3]=row[columns[x+3]];
+            }
+            for(;x<x1;x++)line[x]=row[columns[x]];
+            prev_sy=sy;
+        }
         uint32_t *out=(uint32_t *)((uint8_t *)panel+(size_t)y*GD_STRIDE);
-        for(unsigned x=x0;x<x1;x++)out[x]=row[columns[x]];
+        __builtin_memcpy(out+x0,line+x0,row_bytes);
     }
     return 1;
 }

@@ -77,7 +77,28 @@ def main():
     if a.wifi_bringup:
         add_wifi_platform(tree, reference['node'])
     cpus=next(n for n in tree.children if n.name=='cpus')
-    props(cpus.children[0],{'compatible':b'qcom,kryo\0ARM,v8\0'})
+    u32=reference['u32']; string=reference['string']; make_node=reference['node']
+    sm8650_cpus=[
+        (0,0x000,'running',2265600000),
+        (1,0x100,'stopped',2265600000),
+        (2,0x200,'stopped',2956800000),
+        (3,0x300,'stopped',2956800000),
+        (4,0x400,'stopped',2956800000),
+        (5,0x500,'stopped',3148800000),
+        (6,0x600,'stopped',3148800000),
+        (7,0x700,'stopped',3302400000),
+    ]
+    cpus.children=[make_node(f'cpu{idx}',[
+        ('device_type',string('cpu')),
+        ('compatible',b'qcom,kryo\0ARM,v8\0'),
+        ('reg',u32(mpidr)),('cpu-id',u32(idx)),('cluster-id',u32(0)),
+        ('cluster-type',u32(0)),('die-cluster-id',u32(0)),
+        ('cluster-core-id',u32(idx)),('l2-cache-id',u32(0)),('l3-cache-id',u32(0)),
+        ('state',string(state)),('timebase-frequency',u32(19200000)),
+        ('clock-frequency',u32(freq)),('bus-frequency',u32(100000000)),
+        ('memory-frequency',u32(100000000)),('peripheral-frequency',u32(19200000)),
+        ('fixed-frequency',u32(19200000)),
+    ]) for idx,mpidr,state,freq in sm8650_cpus]
     fb=next(n for n in tree.children if n.name=='sweet-fbcon')
     props(fb,{'reg':struct.pack('<QQ',0xd5100000,5056*2780),
               'width':struct.pack('<I',1264),'height':struct.pack('<I',2780),'stride':struct.pack('<I',5056)})
@@ -86,6 +107,6 @@ def main():
     assert used==len(blob) and check.name=='device-tree'
     a.out.parent.mkdir(parents=True,exist_ok=True)
     a.out.write_bytes(blob)
-    print(f'Ace 5 ADT: {len(blob)} bytes, one CPU; UEFI must allocate {a.memory:#x} contiguous bytes')
+    print(f'Ace 5 ADT: {len(blob)} bytes, {len(cpus.children)} SM8650 CPUs; UEFI must allocate {a.memory:#x} contiguous bytes')
 
 if __name__=='__main__': main()

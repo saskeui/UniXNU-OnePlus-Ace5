@@ -18,7 +18,11 @@ int main(void) {
  assert(!vusb_dma_allowed(UINT64_MAX-0x3fff,0x4000,64));
  assert(vi_write_allowed(1,3920350,57400861,3920350,2));
  assert(!vi_write_allowed(1,2570304,59272123,2570304,2));
+ assert(VU_DMA_SIZE==0x24000U);
+ assert(vi_write_allowed(1,3920350,57400861,3920350,32));
+ assert(!vi_write_allowed(1,3920350,57400861,3920350,33));
  assert(!vi_write_allowed(1,3920350,57400861,3920350+4194304-1,2));
+ assert(!vu_dma_allowed(gPhysBase+gPhysSize-0x20000,1,0x01000000,0x5111));
  gPhysSize=1;
  assert(!vusb_dma_allowed(gPhysBase,0x4000,36));
  assert(!vu_dma_allowed(gPhysBase,1,0x01000000,0x5111));

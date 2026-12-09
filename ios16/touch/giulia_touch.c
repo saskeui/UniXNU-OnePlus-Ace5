@@ -30,7 +30,8 @@ static struct {
     vm_offset_t se,gcc,pin[7];
     unsigned depth,rxdepth,last_irq;
     bool started,dead,gpio_mode,gpio_changed;
-    uint32_t old_cfg[7],old_io[7];
+    uint32_t old_cfg[7],old_io[7],out_io[7];
+    bool out_valid[7];
     struct gt_state state;
 } gt;
 static int gt_wait_chan;
@@ -64,8 +65,13 @@ static void gt_abort(void)
 }
 static void gt_gpio_set(unsigned pin,unsigned value)
 {
-    uint32_t io=gr(gt.pin[pin],4);
-    gw(gt.pin[pin],4,(io&~2u)|(value?2u:0));
+    uint32_t io=gt.out_valid[pin]?gt.out_io[pin]:gr(gt.pin[pin],4);
+    uint32_t next=(io&~2u)|(value?2u:0);
+    if(!gt.out_valid[pin] || next!=io) {
+        gw(gt.pin[pin],4,next);
+        gt.out_io[pin]=next;
+        gt.out_valid[pin]=true;
+    }
 }
 static unsigned gt_gpio_sample(void){return gr(gt.pin[0],4)&1;}
 static void gt_gpio_pause(void){delay(1);}
@@ -77,6 +83,7 @@ static void gt_gpio_restore(void)
     gt_gpio_set(3,1);gt_gpio_set(2,0);
     for(unsigned i=0;i<7;i++) {
         gw(gt.pin[i],4,gt.old_io[i]);gw(gt.pin[i],0,gt.old_cfg[i]);
+        gt.out_valid[i]=false;
     }
     gt.gpio_changed=false;
 }
@@ -96,6 +103,7 @@ static int gt_gpio_prepare(void)
     }
     for(unsigned i=0;i<7;i++) {
         gt.old_cfg[i]=gr(gt.pin[i],0);gt.old_io[i]=gr(gt.pin[i],4);
+        gt.out_io[i]=gt.old_io[i];gt.out_valid[i]=false;
         if(!gg_pin_owned(gt.old_cfg[i]))return 22;
     }
     gt.gpio_changed=true;
@@ -265,7 +273,7 @@ static void gt_thread(__unused void *arg,__unused wait_result_t result)
     printf("GIULIA TOUCH: report configuration verified; physical polling active\n");
     unsigned errors=0,frames=0;
     for(;;) {
-        gt_wait(10);
+        gt_wait(gt.state.active ? 4 : 12);
         if(gr(gt.pin[6],4)&1)continue;
         err=gw_read(&bus,&msg);
         if(!err && msg.code==0x10){err=17;break;}
