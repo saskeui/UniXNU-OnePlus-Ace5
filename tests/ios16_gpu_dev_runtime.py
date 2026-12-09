@@ -542,7 +542,7 @@ with tempfile.TemporaryDirectory(prefix="gpu-dev-runtime-") as folder:
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-c", str(ROOT / "ios16/vendor/ArmSmmu4K/ArmSmmu4K.c"),
                     "-o", str(path / "tables.o")], check=True)
-    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated",
                     "-Wno-misleading-indentation", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     *include_flags(ROOT), str(path / "commands.cpp"), str(path / "tables.o"),
                     "-o", str(path / "commands")], check=True)

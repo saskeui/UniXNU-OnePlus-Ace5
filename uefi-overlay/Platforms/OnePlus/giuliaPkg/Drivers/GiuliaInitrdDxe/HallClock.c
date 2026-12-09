@@ -38,7 +38,7 @@ STATIC GHP_U64 HallClockResolve (VOID *Context)
   UINTN Index;
   (VOID)Context;
   if (mHallClock->Version!=0x1000a || !mHallClock->GetClockID || !mHallClock->SetClockFreqHz ||
-      !mHallClock->GetClockFreqHz || !mHallClock->EnableClock || !mHallClock->IsClockOn) { return EFI_UNSUPPORTED; }
+      !mHallClock->GetClockFreqHz || !mHallClock->EnableClock || !mHallClock->IsClockEnabled || !mHallClock->IsClockOn) { return EFI_UNSUPPORTED; }
   for (Index=0;Index<3;Index++) {
     mHallClockResult.address=(UINT32)Index;
     Status=mHallClock->GetClockID(mHallClock,mHallClockNames[Index],&mHallClockId[Index]);
@@ -71,6 +71,13 @@ STATIC GHP_U64 HallClockOn (VOID *Context, unsigned Index, GHP_U32 *On)
   BOOLEAN IsOn=FALSE;
   (VOID)Context;
   Status=mHallClock->IsClockOn(mHallClock,mHallClockId[Index],&IsOn);
+  if (!EFI_ERROR(Status) && !IsOn && Index == 1) {
+    /* gcc_qupv3_i2c_s_ahb_clk (CBCR 0x23000) has HWCG bit 1 on SM8650: CLK_OFF
+     * remains set while the AHB branch is idle. Fall back to IsClockEnabled. */
+    BOOLEAN IsEnabled = FALSE;
+    Status = mHallClock->IsClockEnabled(mHallClock, mHallClockId[Index], &IsEnabled);
+    IsOn = IsEnabled;
+  }
   *On=IsOn ? 1 : 0;
   DEBUG ((DEBUG_ERROR,"GIULIA HALL CLOCK: enable %a on=%u status=%r\n",mHallClockNames[Index],*On,Status));
   return Status;

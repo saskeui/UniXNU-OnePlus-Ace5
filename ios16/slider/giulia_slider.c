@@ -61,8 +61,11 @@ static void gsl_wait(void)
 static int gsl_preflight(void)
 {
     gsl.gcc=ml_io_map(0x00100000,0x54000);if(!gsl.gcc)return 20;
-    const unsigned clocks[]={0x23000,0x23004,0x170e4};
-    for(unsigned i=0;i<3;i++) {
+    uint32_t sahb=gsl_read32(gsl.gcc,0x23000),vote=gsl_read32(gsl.gcc,0x52008);
+    if(sahb==0xffffffff || vote==0xffffffff ||
+       ((sahb&0x80000000u) && !((sahb&2u) && (vote&(1u<<7)))))return 21;
+    const unsigned clocks[]={0x23004,0x170e4};
+    for(unsigned i=0;i<2;i++) {
         uint32_t value=gsl_read32(gsl.gcc,clocks[i]);
         if(value==0xffffffff || (value&0x80000000u))return 21;
     }

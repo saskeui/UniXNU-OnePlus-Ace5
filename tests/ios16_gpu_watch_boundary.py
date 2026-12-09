@@ -160,7 +160,7 @@ int main() {
 with tempfile.TemporaryDirectory(prefix="gpu-watch-boundary-") as temporary:
     directory = Path(temporary)
     (directory / "test.cpp").write_text(fixture)
-    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                     *include_flags(ROOT), str(directory / "test.cpp"),
                     "-o", str(directory / "test")], check=True)

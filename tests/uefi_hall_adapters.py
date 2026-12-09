@@ -55,7 +55,8 @@ struct CLOCK {
  UINT64 Version;
  EFI_STATUS (*GetClockID)(EFI_CLOCK_PROTOCOL *,const CHAR8 *,UINTN *);
  EFI_STATUS (*EnableClock)(EFI_CLOCK_PROTOCOL *,UINTN);
- void *DisableClock,*IsClockEnabled;
+ void *DisableClock;
+ EFI_STATUS (*IsClockEnabled)(EFI_CLOCK_PROTOCOL *,UINTN,BOOLEAN *);
  EFI_STATUS (*IsClockOn)(EFI_CLOCK_PROTOCOL *,UINTN,BOOLEAN *);
  EFI_STATUS (*SetClockFreqHz)(EFI_CLOCK_PROTOCOL *,UINTN,UINT32,unsigned,UINT32 *);
  EFI_STATUS (*GetClockFreqHz)(EFI_CLOCK_PROTOCOL *,UINTN,UINT32 *);
@@ -127,21 +128,24 @@ static EFI_STATUS get_rate(EFI_CLOCK_PROTOCOL *this,UINTN id,UINT32 *actual)
 {assert(this==&clocks && id==102 && rate_count==1);get_count++;*actual=19200000;return 0;}
 static EFI_STATUS enable(EFI_CLOCK_PROTOCOL *this,UINTN id)
 {assert(this==&clocks && get_count==1 && id==100+enable_count);enable_count++;return 0;}
+static unsigned hwcg_sahb_idle,sahb_disabled;
+static EFI_STATUS is_enabled(EFI_CLOCK_PROTOCOL *this,UINTN id,BOOLEAN *yes)
+{assert(this==&clocks && id==101 && enable_count==3);*yes=sahb_disabled ? 0 : 1;return 0;}
 static EFI_STATUS on(EFI_CLOCK_PROTOCOL *this,UINTN id,BOOLEAN *yes)
-{assert(this==&clocks && id==100+on_count && enable_count==3);on_count++;*yes=1;return 0;}
+{assert(this==&clocks && id==100+on_count && enable_count==3);on_count++;*yes=(hwcg_sahb_idle && id==101) ? 0 : 1;return 0;}
 static void reset(void)
 {
  memset(&rpmh,0,sizeof(rpmh));memset(&db,0,sizeof(db));memset(&clocks,0,sizeof(clocks));
  memset(&mHallPowerResult,0,sizeof(mHallPowerResult));memset(&mHallClockResult,0,sizeof(mHallClockResult));
  mHallPowerAttempted=mHallPowerScheduled=mHallClockAttempted=mHallClockScheduled=0;
  mHallPowerClient=NULL;mHallPowerEvent[0]=mHallPowerEvent[1]=mHallClockEvent=NULL;
- create_count=issue_count=wait_count=id_count=rate_count=get_count=enable_count=on_count=bad_slave=no_providers=0;
+ create_count=issue_count=wait_count=id_count=rate_count=get_count=enable_count=on_count=bad_slave=no_providers=hwcg_sahb_idle=sahb_disabled=0;
  rpmh.Version=0x10001;db.Version=0x10000;clocks.Version=0x1000a;
  rpmh.Methods[1]=(void *)valid;rpmh.Methods[5]=(void *)create;
  rpmh.Methods[18]=(void *)issue;rpmh.Methods[11]=(void *)wait_request;
  db.Methods[1]=(void *)query_address;db.Methods[7]=(void *)query_slave;
  clocks.GetClockID=get_id;clocks.SetClockFreqHz=rate;clocks.GetClockFreqHz=get_rate;
- clocks.EnableClock=enable;clocks.IsClockOn=on;
+ clocks.EnableClock=enable;clocks.IsClockEnabled=is_enabled;clocks.IsClockOn=on;
 }
 int main(void)
 {
@@ -158,6 +162,8 @@ int main(void)
  reset();clocks.GetClockFreqHz=NULL;GiuliaHallClockSchedule();assert(!id_count && !rate_count && !enable_count);
  reset();no_providers=1;GiuliaHallPowerSchedule();GiuliaHallClockSchedule();assert(!mHallPowerAttempted && !mHallClockAttempted);
  no_providers=0;HallPowerNotify(NULL,NULL);HallClockNotify(NULL,NULL);assert(GiuliaHallPowerIsReady() && GiuliaHallClockIsReady());
+ reset();hwcg_sahb_idle=1;GiuliaHallClockSchedule();assert(GiuliaHallClockIsReady() && clock_report[0]==10);
+ reset();hwcg_sahb_idle=1;sahb_disabled=1;GiuliaHallClockSchedule();assert(!GiuliaHallClockIsReady() && clock_report[0]==8);
  puts("Hall real adapters: pinned ABI, exact resource/names, native slots, delayed protocols, diagnostics and one-shot handoff passed");return 0;
 }
 '''
