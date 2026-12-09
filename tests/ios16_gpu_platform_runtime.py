@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'ios16/gpu/GiuliaGPU.cpp').read_text()
-members=source[source.index('    IOBufferMemoryDescriptor *secureData'):source.index('    bool prepareDevMemory')]
+members=source[source.index('    IOBufferMemoryDescriptor **secureData'):source.index('    bool prepareDevMemory')]
 fixture=r'''
 #define GG_HOST_TEST 1
 #include <cassert>
@@ -100,6 +100,7 @@ static int ggs_aarch64_call(void *,struct ggs_regs *r) {
 class GiuliaGPU {
 public:
 '''+members+r'''
+    ~GiuliaGPU(){free(secureData);free(securePA);}
     bool manualMemoryPinned=true;unsigned mode=3;uint64_t gpuRoot=0x870000000ull;
     IOBufferMemoryDescriptor *firmwareMemory=nullptr,*allocations[8]={};IOMemoryMap *firmwareMap=nullptr;
     unsigned hfiIndex=0;uint32_t devPacket[255]={};bool devWritten[255]={};

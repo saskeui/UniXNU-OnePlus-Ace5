@@ -31,6 +31,7 @@ typedef struct { void *interrupt_handler; } cpu_data_t;
 
 NATIVE = DECLARATIONS + '''extern cpu_data_t BootCpuData;
 extern cpu_data_t *getCpuDatap(void);
+extern int giulia_gpu_gunyah_irq_cpu_uncontended(void);
 extern const ml_topology_info_t *ml_get_topology_info(void);
 extern int ml_at_interrupt_context(void);
 extern boolean_t ml_set_interrupts_enabled(boolean_t);
@@ -56,6 +57,7 @@ static uintptr_t gicd_base = 1;
 static unsigned giulia_gunyah_gic_initialized = 1;
 static uint64_t giulia_gunyah_gic_bytes = sizeof(regs);
 static cpu_data_t *getCpuDatap(void) { return boot_cpu ? &BootCpuData : &otherCpuData; }
+static int giulia_gpu_gunyah_irq_cpu_uncontended(void) { return getCpuDatap() == &BootCpuData && !getCpuDatap()->interrupt_handler; }
 static const ml_topology_info_t *ml_get_topology_info(void) { return &topology; }
 static int ml_at_interrupt_context(void) { return 0; }
 static boolean_t ml_set_interrupts_enabled(boolean_t value)

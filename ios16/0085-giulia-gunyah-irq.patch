@@ -5,8 +5,8 @@
  #include <pexpert/device_tree.h>
  #include <pexpert/arm64/board_config.h>
 +#if defined(ARM64_BOARD_CONFIG_SWEET) && HAS_GIC_V3
-+#include <arm/cpu_data_internal.h>
 +#include "../../iokit/Kernel/arm/giulia_gpu_gunyah_irq.h"
++extern int giulia_gpu_gunyah_irq_cpu_uncontended(void);
 +static unsigned giulia_gunyah_gic_initialized;
 +static uint64_t giulia_gunyah_gic_bytes;
 +#endif
@@ -76,8 +76,8 @@
 +	(void)cookie;
 +	return giulia_gunyah_gic_initialized && gicd_base &&
 +	    giulia_gunyah_gic_bytes >= GGIRQ_REG_BYTES && topology &&
-+	    topology->num_cpus == 1 && getCpuDatap() == &BootCpuData &&
-+	    !ml_at_interrupt_context() && !getCpuDatap()->interrupt_handler;
++	    topology->num_cpus == 1 && !ml_at_interrupt_context() &&
++	    giulia_gpu_gunyah_irq_cpu_uncontended();
 +}
 +static struct ggirq_io giulia_gunyah_gic_io(void)
 +{
@@ -178,18 +178,23 @@
  			    cdp->interrupt_nub,
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -33,6 +33,10 @@
+@@ -33,6 +33,15 @@
  #include <arm/cpuid.h>
  #include <arm/cpu_data.h>
  #include <arm/cpu_data_internal.h>
 +#include <pexpert/arm64/board_config.h>
 +#if defined(ARM64_BOARD_CONFIG_SWEET) && HAS_GIC_V3
 +#include "../../iokit/Kernel/arm/giulia_gpu_gunyah_irq.h"
++int giulia_gpu_gunyah_irq_cpu_uncontended(void)
++{
++	cpu_data_t *cdp = getCpuDatap();
++	return cdp == &BootCpuData && !cdp->interrupt_handler;
++}
 +#endif
  #include <arm/caches_internal.h>
  #include <arm/misc_protos.h>
  #include <arm/machdep_call.h>
-@@ -810,6 +814,11 @@
+@@ -810,6 +819,11 @@
  
  	current_state = ml_set_interrupts_enabled(FALSE);
  	cpu_data_ptr = getCpuDatap();

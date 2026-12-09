@@ -31,6 +31,8 @@ bool GiuliaGPU::platformPrepare()
 {
     if(platformPrepared)return true;
     if(platformPoisoned || !manualMemoryPinned || mode!=3)return false;
+    if(!secureData){secureData=(IOBufferMemoryDescriptor **)IOMalloc(sizeof(*secureData)*GGS_SEC_SEGMENTS);if(!secureData)return false;bzero(secureData,sizeof(*secureData)*GGS_SEC_SEGMENTS);}
+    if(!securePA){securePA=(uint64_t *)IOMalloc(sizeof(*securePA)*GGS_SEC_SEGMENTS);if(!securePA)return false;bzero(securePA,sizeof(*securePA)*GGS_SEC_SEGMENTS);}
     platformPoisoned=true; /* Partial preparation is not reused. */
     scmMemory=gpuAllocateHostMemory(GGS_CONTROL_BYTES,true);
     secureTables=gpuAllocateHostMemory(GGS_SEC_TABLE_BYTES,true);

@@ -91,6 +91,8 @@ extern "C" int giulia_gpu_terminal(const char *command)
     return 1;
 }
 
+static void gpuHfiBarrier(void *);
+
 class GiuliaGPU : public IOService {
     OSDeclareDefaultStructors(GiuliaGPU)
     struct ggr_report bootGunyah;
@@ -131,10 +133,10 @@ class GiuliaGPU : public IOService {
     int memstoreAllocate(uint32_t,uint32_t,uint32_t,uint32_t);
     int memstoreRead(uint32_t);
     int auditMemstoreMappings();
-    IOBufferMemoryDescriptor *secureData[GGS_SEC_SEGMENTS],*secureTables,*scmMemory,*zapMetadata;
+    IOBufferMemoryDescriptor **secureData,*secureTables,*scmMemory,*zapMetadata;
     IOMemoryDescriptor *platformMemory[4],*zapMemory;
     IOMemoryMap *platformMaps[4],*zapMap;
-    uint64_t securePA[GGS_SEC_SEGMENTS],secureRoot,scmPA,zapMetadataPA;
+    uint64_t *securePA,secureRoot,scmPA,zapMetadataPA;
     struct ggs_secure_slot secureSlots[GGS_SEC_CHUNKS];
     struct ggs_state scmState;
     bool platformPrepared,platformOwned,platformPoisoned,secureContextActive,zapAuthenticated;
@@ -275,7 +277,7 @@ bool GiuliaGPU::init(OSDictionary *dictionary)
     memstoreMemory=NULL;memstoreFlags=0;memstoreMapped=false;
     ipcMapped=false;ipcFlags=0;
     fenceMapped=false;fenceFlags=0;fenceProvider=NULL;
-    bzero(secureData,sizeof(secureData));bzero(securePA,sizeof(securePA));bzero(secureSlots,sizeof(secureSlots));
+    secureData=NULL;securePA=NULL;bzero(secureSlots,sizeof(secureSlots));
     bzero(platformMemory,sizeof(platformMemory));bzero(platformMaps,sizeof(platformMaps));bzero(&scmState,sizeof(scmState));
     secureTables=scmMemory=zapMetadata=NULL;zapMemory=NULL;zapMap=NULL;
     secureRoot=scmPA=zapMetadataPA=0;platformEpoch=platformSnapshotSequence=0;
@@ -855,7 +857,7 @@ void GiuliaGPU::releaseResources()
     for(unsigned i=0;i<GGD_CHUNKS;i++)OSSafeReleaseNULL(devMemory[i]);
     /* manualMemoryPinned retains every resource before an ownership/PAS call.
      * No ambiguous secure page is ever returned to the ordinary allocator. */
-    for(unsigned i=0;i<GGS_SEC_SEGMENTS;i++)OSSafeReleaseNULL(secureData[i]);
+    if(secureData)for(unsigned i=0;i<GGS_SEC_SEGMENTS;i++)OSSafeReleaseNULL(secureData[i]);
     OSSafeReleaseNULL(secureTables);OSSafeReleaseNULL(scmMemory);OSSafeReleaseNULL(zapMetadata);
     OSSafeReleaseNULL(zapMap);OSSafeReleaseNULL(zapMemory);
     for(unsigned i=0;i<4;i++){OSSafeReleaseNULL(platformMaps[i]);OSSafeReleaseNULL(platformMemory[i]);}
@@ -894,6 +896,10 @@ void GiuliaGPU::free()
     releaseResources();
     if(terminalOwner){gg_terminal_finish(&gpuTerminal);terminalOwner=false;}
     if(runtimeLock){IOLockFree(runtimeLock);runtimeLock=NULL;}
+    if(!manualMemoryPinned) {
+        if(secureData){IOFree(secureData,sizeof(*secureData)*GGS_SEC_SEGMENTS);secureData=NULL;}
+        if(securePA){IOFree(securePA,sizeof(*securePA)*GGS_SEC_SEGMENTS);securePA=NULL;}
+    }
     IOService::free();
 }
 #endif

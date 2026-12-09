@@ -4,8 +4,8 @@
  * use fixed-size constant-time operations. H2E is SSWU with Z=-10.
  * Algorithms cross-checked against hostap sae.c (BSD), not copied from GPL.
  */
-#include "giulia_wifi_sae_crypto.h"
 #include "inner.h"
+#include "giulia_wifi_sae_crypto.h"
 
 static void sc_zero(void *p,size_t n){volatile uint8_t *b=p;while(n--)*b++=0;}
 static unsigned sc_equal(const void *a,const void *b,size_t n){const uint8_t *x=a,*y=b;unsigned d=0;while(n--)d|=*x++^*y++;return (d-1)>>31;}
