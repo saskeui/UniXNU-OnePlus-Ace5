@@ -281,7 +281,12 @@ enum gmsp_error {
     GMSP_E_BOUNDS      = -3,
     GMSP_E_IO          = -4,
     GMSP_E_CLOCK_OFF   = -5,
-    GMSP_E_GDSC_OFF    = -6
+    GMSP_E_GDSC_OFF    = -6,
+    GMSP_E_TZ_GPIO     = -7,
+    GMSP_E_NACK        = -8,
+    GMSP_E_TIMEOUT     = -9,
+    GMSP_E_BUS         = -10,
+    GMSP_E_NOT_READY   = -11
 };
 
 /* Probe progress stages (used as uint32_t in structs for -Wcovered-switch-default). */
@@ -484,7 +489,23 @@ static inline uint32_t gmsp_aarch64_mmio_read32(uintptr_t base, uint32_t offset)
     __asm__ volatile("dmb oshld" ::: "memory");
     return v;
 }
+
+/* Gunyah EL2-safe non-writeback 32-bit MMIO write (ESR.ISV=1).
+ * Used ONLY by double-opt-in platform.nfc.probe and platform.vpu.probe. */
+static inline void gmsp_aarch64_mmio_write32(uintptr_t base, uint32_t offset, uint32_t val)
+{
+    uintptr_t addr = base + (uintptr_t)offset;
+    __asm__ volatile("dmb oshst" ::: "memory");
+    __asm__ volatile("str %w0, [%1]" : : "r"(val), "r"(addr) : "memory");
+    __asm__ volatile("dmb oshst" ::: "memory");
+}
 #endif
+
+/* SM8650 TrustZone-reserved TLMM GPIOs that APPS MUST NEVER read or write. */
+static inline int gmsp_gpio_is_tz_reserved(uint32_t gpio)
+{
+    return (gpio >= 36u && gpio <= 39u) || gpio == 74u;
+}
 
 static inline void gmsp_zero(void *ptr, size_t bytes)
 {
@@ -575,6 +596,9 @@ static inline int gmsp_validate_mmio_access(unsigned space, uint32_t offset)
     }
     if ((offset & 3u) != 0u || info->bytes < 4u || offset > info->bytes - 4u) {
         return GMSP_E_BOUNDS;
+    }
+    if (space == GMSP_SPACE_TLMM && gmsp_gpio_is_tz_reserved(offset / GMSP_TLMM_STRIDE)) {
+        return GMSP_E_TZ_GPIO;
     }
     return GMSP_OK;
 }
@@ -1243,6 +1267,1840 @@ static inline size_t giulia_media_sensors_format_status(
     gmsp_fmt_u64(&f, rep->mmio_reads);
     gmsp_fmt_puts(&f, " writes=");
     gmsp_fmt_u64(&f, rep->mmio_writes);
+    return gmsp_fmt_finish(&f);
+}
+
+/* ============================================================================
+ * 14. Wave 8D Double-Opt-In Live Hardware Probes (giulia_debug=1 AND
+ *     giulia_media_probe=1 ONLY -- NEVER called by platform.media.status!):
+ *       - gmsp_nfc_live_probe() : QUPv3_1 SE0 (0x00a80000) + NXP SN220T (0x28)
+ *                                 NCI 2.0 keep-config CORE_RESET probe
+ *       - gmsp_vpu_live_probe() : GCC VIDEO_AHB/XO + VideoCC v2 (0x0aaf0000) +
+ *                                 safe gated Iris VPU v3.3 (0x0aa00000) probe
+ * ============================================================================ */
+
+/* GCC / VideoCC RCG2 & additional VideoCC v2 / Iris33 verified offsets. */
+#define GMSP_RCG_CMD_UPDATE             (1u << 0)
+#define GMSP_RCG_CMD_ROOT_OFF           (1u << 31)
+#define GMSP_RCG_CFG_DIV_MASK           0x1fu
+#define GMSP_RCG_CFG_SRC_SHIFT          8u
+#define GMSP_RCG_CFG_SRC_MASK           (0x7u << 8)
+#define GMSP_RCG_CFG_MODE_MASK          (0x3u << 12)
+#define GMSP_RCG_CFG_HW_CLK_CTRL        (1u << 20)
+#define GMSP_RCG_CFG_MASK               (GMSP_RCG_CFG_DIV_MASK | GMSP_RCG_CFG_SRC_MASK | \
+                                         GMSP_RCG_CFG_MODE_MASK | GMSP_RCG_CFG_HW_CLK_CTRL)
+#define GMSP_RCG_CFG_XO_19M2            (0x1u | GMSP_RCG_CFG_HW_CLK_CTRL)
+
+#define GMSP_VIDEOCC_PLL0_MODE          0x0000u /* videocc-pineapple.c:81  */
+#define GMSP_VIDEOCC_PLL1_MODE          0x1000u /* videocc-pineapple.c:131 */
+#define GMSP_VIDEOCC_MVS0_CFG_RCGR      0x8004u /* video_cc_mvs0_clk_src   */
+#define GMSP_VIDEOCC_AHB_CMD_RCGR       0x8030u /* video_cc_ahb_clk_src    */
+#define GMSP_VIDEOCC_MVS0C_CFG_GDSCR    0x8050u /* MVS0C CFG_GDSCR (+0x4)  */
+#define GMSP_VIDEOCC_MVS0_CFG_GDSCR     0x80a8u /* MVS0  CFG_GDSCR (+0x4)  */
+#define GMSP_VIDEOCC_AHB_CBCR           0x80f4u /* videocc-pineapple.c:693 */
+#define GMSP_VIDEOCC_XO_CMD_RCGR        0x810cu /* video_cc_xo_clk_src     */
+#define GMSP_VIDEOCC_XO_CBCR            0x8124u /* videocc-pineapple.c:694 */
+
+#define GMSP_IRIS_WRAP_HW_VERSION       0x0b0000u /* WRAPPER_BASE + 0x00   */
+
+/* TLMM active pinmux constants for QUP1 SE0 I2C (runtime.dts:L1448-L1476). */
+#define GMSP_TLMM_PULL_MASK             0x03u
+#define GMSP_TLMM_PULL_UP               0x03u
+#define GMSP_TLMM_DRV_SHIFT             6u
+#define GMSP_TLMM_DRV_MASK              0x07u
+#define GMSP_TLMM_IO_OUT_BIT            (1u << 1)
+#define GMSP_TLMM_I2C_PULL_BIT          (1u << 13)
+#define GMSP_TLMM_NFC_I2C_CFG_MASK      (GMSP_TLMM_PULL_MASK | \
+                                         (GMSP_TLMM_MUX_MASK << GMSP_TLMM_MUX_SHIFT) | \
+                                         (GMSP_TLMM_DRV_MASK << GMSP_TLMM_DRV_SHIFT) | \
+                                         GMSP_TLMM_OE_BIT | GMSP_TLMM_I2C_PULL_BIT)
+#define GMSP_TLMM_NFC_I2C_ACTIVE_CFG    (GMSP_TLMM_PULL_UP | \
+                                         (GMSP_NFC_I2C_MUX << GMSP_TLMM_MUX_SHIFT))
+#define GMSP_TLMM_GPIO_OD_CFG_MASK      (GMSP_TLMM_PULL_MASK | \
+                                         (GMSP_TLMM_MUX_MASK << GMSP_TLMM_MUX_SHIFT) | \
+                                         (GMSP_TLMM_DRV_MASK << GMSP_TLMM_DRV_SHIFT) | \
+                                         GMSP_TLMM_OE_BIT)
+#define GMSP_TLMM_GPIO_OD_IN_CFG        (GMSP_TLMM_PULL_UP)
+#define GMSP_TLMM_GPIO_OD_LOW_CFG       (GMSP_TLMM_PULL_UP | GMSP_TLMM_OE_BIT)
+
+/* Standard QUPv3 GENI I2C FIFO & control registers (i2c-msm-geni.c / geni-se.h). */
+#define GMSP_GENI_FORCE_DEFAULT         0x020u
+#define GMSP_GENI_OUTPUT_CTRL           0x024u
+#define GMSP_GENI_CGC_CTRL              0x028u
+#define GMSP_GENI_BYTE_GRAN             0x254u
+#define GMSP_GENI_TX_PACKING_CFG0       0x260u
+#define GMSP_GENI_TX_PACKING_CFG1       0x264u
+#define GMSP_GENI_I2C_TX_TRANS_LEN      0x26cu
+#define GMSP_GENI_I2C_RX_TRANS_LEN      0x270u
+#define GMSP_GENI_I2C_SCL_COUNTERS      0x278u
+#define GMSP_GENI_RX_PACKING_CFG0       0x284u
+#define GMSP_GENI_RX_PACKING_CFG1       0x288u
+#define GMSP_GENI_M_CMD0                0x600u
+#define GMSP_GENI_M_CMD_CTRL            0x604u
+#define GMSP_GENI_M_IRQ_STATUS          0x610u
+#define GMSP_GENI_M_IRQ_EN              0x614u
+#define GMSP_GENI_M_IRQ_CLEAR           0x618u
+#define GMSP_GENI_S_IRQ_EN              0x644u
+#define GMSP_GENI_S_IRQ_CLEAR           0x648u
+#define GMSP_GENI_TX_FIFO               0x700u
+#define GMSP_GENI_RX_FIFO               0x780u
+#define GMSP_GENI_TX_FIFO_STATUS        0x800u
+#define GMSP_GENI_RX_FIFO_STATUS        0x804u
+#define GMSP_GENI_TX_WATERMARK          0x80cu
+#define GMSP_GENI_RX_WATERMARK          0x810u
+#define GMSP_GENI_RX_RFR_WATERMARK      0x814u
+#define GMSP_GENI_GSI_EVENT_EN          0xe18u
+#define GMSP_GENI_SE_IRQ_EN             0xe1cu
+#define GMSP_GENI_HW_PARAM_0            0xe24u
+#define GMSP_GENI_HW_PARAM_1            0xe28u
+
+#define GMSP_GENI_DEFAULT_IO_CTRL       0x7fu
+#define GMSP_GENI_DEFAULT_CGC_EN        0x7fu
+#define GMSP_GENI_FORCE_DEFAULT_BIT     (1u << 0)
+#define GMSP_GENI_I2C_PACKING_CFG0      0x0007f8feu
+#define GMSP_GENI_I2C_PACKING_CFG1      0x000ffefeu
+/* Standard QUPv3 GENI I2C clk_map @ 19.2 MHz BI_TCXO (i2c-msm-geni.c:292-296). */
+#define GMSP_QUP_I2C_100K_SER_CLK       ((7u << 4) | 1u)
+#define GMSP_QUP_I2C_100K_SCL_CNT       ((10u << 20) | (12u << 10) | 26u)
+#define GMSP_QUP_I2C_400K_SER_CLK       ((2u << 4) | 1u)
+#define GMSP_QUP_I2C_400K_SCL_CNT       ((3u << 20) | (11u << 10) | 22u)
+
+#define GMSP_GENI_M_OPCODE_SHFT         27u
+#define GMSP_GENI_I2C_OP_WRITE          1u
+#define GMSP_GENI_I2C_OP_READ           2u
+#define GMSP_GENI_I2C_OP_STOP_ON_BUS    7u
+#define GMSP_GENI_I2C_SLV_ADDR_SHFT     9u
+#define GMSP_GENI_I2C_SLV_ADDR_MASK     0x7fu
+#define GMSP_GENI_M_CMD_ABORT           (1u << 1)
+#define GMSP_GENI_M_IRQ_CMD_DONE        (1u << 0)
+#define GMSP_GENI_M_IRQ_CMD_OVERRUN     (1u << 1)
+#define GMSP_GENI_M_IRQ_ILLEGAL_CMD     (1u << 2)
+#define GMSP_GENI_M_IRQ_CMD_FAILURE     (1u << 3)
+#define GMSP_GENI_M_IRQ_CMD_CANCEL      (1u << 4)
+#define GMSP_GENI_M_IRQ_CMD_ABORT       (1u << 5)
+#define GMSP_GENI_M_IRQ_GP_IRQ0         (1u << 9)
+#define GMSP_GENI_M_IRQ_NACK            (1u << 10)
+#define GMSP_GENI_M_IRQ_BUS_PROTO       (1u << 12)
+#define GMSP_GENI_M_IRQ_ARB_LOST        (1u << 13)
+#define GMSP_GENI_M_IRQ_RX_RD_ERR       (1u << 24)
+#define GMSP_GENI_M_IRQ_RX_WR_ERR       (1u << 25)
+#define GMSP_GENI_M_IRQ_RX_WM           (1u << 26)
+#define GMSP_GENI_M_IRQ_RX_LAST         (1u << 27)
+#define GMSP_GENI_M_IRQ_TX_RD_ERR       (1u << 28)
+#define GMSP_GENI_M_IRQ_TX_WR_ERR       (1u << 29)
+#define GMSP_GENI_M_IRQ_TX_WM           (1u << 30)
+#define GMSP_GENI_M_IRQ_ERR_MASK        (GMSP_GENI_M_IRQ_CMD_OVERRUN | \
+                                         GMSP_GENI_M_IRQ_ILLEGAL_CMD | \
+                                         GMSP_GENI_M_IRQ_CMD_FAILURE | \
+                                         GMSP_GENI_M_IRQ_GP_IRQ0 | \
+                                         GMSP_GENI_M_IRQ_NACK | \
+                                         GMSP_GENI_M_IRQ_BUS_PROTO | \
+                                         GMSP_GENI_M_IRQ_ARB_LOST | \
+                                         GMSP_GENI_M_IRQ_RX_RD_ERR | \
+                                         GMSP_GENI_M_IRQ_RX_WR_ERR | \
+                                         GMSP_GENI_M_IRQ_TX_RD_ERR | \
+                                         GMSP_GENI_M_IRQ_TX_WR_ERR)
+#define GMSP_GENI_M_IRQ_POLL_EN         (GMSP_GENI_M_IRQ_CMD_DONE | \
+                                         GMSP_GENI_M_IRQ_CMD_CANCEL | \
+                                         GMSP_GENI_M_IRQ_CMD_ABORT | \
+                                         GMSP_GENI_M_IRQ_ERR_MASK | \
+                                         GMSP_GENI_M_IRQ_RX_WM | \
+                                         GMSP_GENI_M_IRQ_RX_LAST | \
+                                         GMSP_GENI_M_IRQ_TX_WM)
+#define GMSP_GENI_RX_FIFO_WC_MASK       0x01ffffffu
+#define GMSP_GENI_DEFAULT_FIFO_DEPTH    16u
+
+/* Bounded polling & timeout limits (all integer microseconds). */
+#define GMSP_LIVE_CLK_POLL_ITERS        200u
+#define GMSP_LIVE_GDSC_POLL_ITERS       200u
+#define GMSP_LIVE_XFER_DEFAULT_US       15000u
+#define GMSP_LIVE_XFER_MAX_US           50000u
+#define GMSP_LIVE_IRQ_WAIT_DEFAULT_US   50000u
+#define GMSP_LIVE_NTF_WAIT_DEFAULT_US   30000u
+#define GMSP_LIVE_POLL_STEP_US          50u
+#define GMSP_NFC_NCI_MAX_BYTES          32u
+
+/* Opt-in NFC probe step & transport codes. */
+#define GMSP_NFC_STEP_NONE              0u
+#define GMSP_NFC_STEP_CLOCK             1u
+#define GMSP_NFC_STEP_SE_CHECK          2u
+#define GMSP_NFC_STEP_VEN_OFF           3u
+#define GMSP_NFC_STEP_PINMUX            4u
+#define GMSP_NFC_STEP_BUS_IDLE          5u
+#define GMSP_NFC_STEP_NCI_TX            6u
+#define GMSP_NFC_STEP_NCI_RX            7u
+
+#define GMSP_NFC_XPORT_NONE             0u
+#define GMSP_NFC_XPORT_GENI_FIFO        1u
+#define GMSP_NFC_XPORT_GPIO_OD          2u
+
+/* Opt-in VPU probe step codes. */
+#define GMSP_VPU_STEP_NONE              0u
+#define GMSP_VPU_STEP_GCC_CLK           1u
+#define GMSP_VPU_STEP_VIDEOCC           2u
+#define GMSP_VPU_STEP_MVS0C_GDSC        3u
+#define GMSP_VPU_STEP_MVS0C_CLK         4u
+#define GMSP_VPU_STEP_IRIS_MMIO         5u
+
+/* Separate RW MMIO callback table used ONLY by opt-in platform.nfc.probe and
+ * platform.vpu.probe. Never passed to read-only platform.media.status! */
+struct gmsp_live_io {
+    void *cookie;
+    int (*read32)(void *cookie, unsigned space, uint32_t offset, uint32_t *value);
+    int (*write32)(void *cookie, unsigned space, uint32_t offset, uint32_t value);
+    int (*delay_us)(void *cookie, uint32_t us);
+};
+
+struct gmsp_nfc_probe_cfg {
+    uint32_t xfer_timeout_us;
+    uint32_t irq_timeout_us;
+    uint8_t use_400khz;
+    uint8_t allow_gpio_od_fallback;
+    uint8_t restore_state;
+    uint8_t _pad;
+};
+
+struct gmsp_nfc_probe_result {
+    int32_t rc;
+    uint32_t step_failed;
+    uint32_t transport;
+    uint32_t s0_cbcr_before;
+    uint32_t s0_cbcr_after;
+    uint32_t vote1_before;
+    uint32_t vote1_after;
+    uint32_t qup_hw_ver;
+    uint32_t se_fw_rev;
+    uint32_t se_if_disable;
+    uint32_t se_ios_before;
+    uint32_t se_ios_after;
+    uint32_t last_m_irq;
+    uint32_t writes_gcc;
+    uint32_t writes_tlmm;
+    uint32_t writes_se0;
+    uint32_t aborts_issued;
+    uint8_t rsp[GMSP_NFC_NCI_MAX_BYTES];
+    uint8_t ntf[GMSP_NFC_NCI_MAX_BYTES];
+    uint8_t rsp_len;
+    uint8_t ntf_len;
+    uint8_t se_proto;
+    uint8_t se_fw_ver;
+    uint8_t se_fifo_depth;
+    uint8_t clk_voted_s0;
+    uint8_t clk_cfg_changed;
+    uint8_t pinmux_changed;
+    uint8_t ven_high;
+    uint8_t irq_before;
+    uint8_t irq_after_tx;
+    uint8_t i2c_acked;
+    uint8_t nci_rsp_ok;
+    uint8_t nci_ntf_ok;
+    uint8_t nci_version;
+    uint8_t nxp_mfg_id;
+    uint8_t restore_failed;
+    uint8_t _pad[3];
+};
+
+struct gmsp_vpu_probe_cfg {
+    uint8_t try_mvs0c_enable;
+    uint8_t restore_state;
+    uint8_t _pad[2];
+};
+
+struct gmsp_vpu_probe_result {
+    int32_t rc;
+    uint32_t step_failed;
+    uint32_t vid_ahb_before;
+    uint32_t vid_ahb_after;
+    uint32_t vid_xo_before;
+    uint32_t vid_axi0_before;
+    uint32_t pll0_mode;
+    uint32_t pll1_mode;
+    uint32_t vcc_ahb_cbcr;
+    uint32_t vcc_xo_cbcr;
+    uint32_t mvs0c_gdscr_before;
+    uint32_t mvs0c_gdscr_after;
+    uint32_t mvs0c_cfg_gdscr;
+    uint32_t mvs0c_cbcr;
+    uint32_t mvs0_gdscr;
+    uint32_t mvs0_cfg_gdscr;
+    uint32_t mvs0_cbcr;
+    uint32_t mvs0_cmd_rcgr;
+    uint32_t mvs0_cfg_rcgr;
+    uint32_t mvs1c_gdscr;
+    uint32_t mvs1_gdscr;
+    uint32_t iris_hw_version;
+    uint32_t iris_ctrl_init;
+    uint32_t iris_ctrl_status;
+    uint32_t iris_qtbl_info;
+    uint32_t iris_wrap_intr_status;
+    uint32_t iris_wrap_core_pwr;
+    uint32_t iris_wrap_core_clk;
+    uint32_t iris_wrap_tz_cpu;
+    uint32_t iris_aon_lpi;
+    uint32_t iris_vcodec_idle0;
+    uint32_t writes_gcc;
+    uint32_t writes_videocc;
+    uint32_t writes_iris; /* invariant: ALWAYS 0 */
+    uint16_t hw_minor;
+    uint16_t hw_step;
+    uint8_t hw_major;
+    uint8_t videocc_probed;
+    uint8_t mvs0c_gdsc_on;
+    uint8_t mvs0c_uncollapsed;
+    uint8_t mvs0c_requires_rpmh;
+    uint8_t mvs0c_clk_on;
+    uint8_t iris_probed;
+    uint8_t iris_core_probed;
+    uint8_t restore_failed;
+    uint8_t _pad[3];
+};
+
+static inline void gmsp_nfc_probe_default_cfg(struct gmsp_nfc_probe_cfg *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    gmsp_zero(cfg, sizeof(*cfg));
+    cfg->xfer_timeout_us = GMSP_LIVE_XFER_DEFAULT_US;
+    cfg->irq_timeout_us = GMSP_LIVE_IRQ_WAIT_DEFAULT_US;
+    cfg->use_400khz = 0u;
+    cfg->allow_gpio_od_fallback = 1u;
+    cfg->restore_state = 1u;
+}
+
+static inline void gmsp_vpu_probe_default_cfg(struct gmsp_vpu_probe_cfg *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    gmsp_zero(cfg, sizeof(*cfg));
+    cfg->try_mvs0c_enable = 1u;
+    cfg->restore_state = 1u;
+}
+
+static inline int gmsp_pin_is_egpio_remote(uint32_t cfg)
+{
+    return (cfg & GMSP_TLMM_EGPIO_PRESENT_BIT) != 0u &&
+           (cfg & GMSP_TLMM_EGPIO_APPS_BIT) == 0u;
+}
+
+static inline int gmsp_live_rd32(const struct gmsp_live_io *io,
+    unsigned space, uint32_t offset, uint32_t *val_out)
+{
+    int rc;
+    uint32_t v = 0xffffffffu;
+    if (!io || !io->read32 || !val_out) {
+        return GMSP_E_ARG;
+    }
+    rc = gmsp_validate_mmio_access(space, offset);
+    if (rc != GMSP_OK) {
+        return rc;
+    }
+    if (io->read32(io->cookie, space, offset, &v) != 0) {
+        return GMSP_E_IO;
+    }
+    *val_out = v;
+    return GMSP_OK;
+}
+
+static inline int gmsp_live_wr32(const struct gmsp_live_io *io,
+    unsigned space, uint32_t offset, uint32_t value, uint32_t *counter)
+{
+    int rc;
+    if (!io || !io->write32) {
+        return GMSP_E_ARG;
+    }
+    rc = gmsp_validate_mmio_access(space, offset);
+    if (rc != GMSP_OK) {
+        return rc;
+    }
+    if (io->write32(io->cookie, space, offset, value) != 0) {
+        return GMSP_E_IO;
+    }
+    if (counter) {
+        (*counter)++;
+    }
+    return GMSP_OK;
+}
+
+static inline void gmsp_live_delay_us(const struct gmsp_live_io *io, uint32_t us)
+{
+    if (io && io->delay_us && us > 0u) {
+        (void)io->delay_us(io->cookie, us);
+    }
+}
+
+/* Bounded GENI SE0 master abort + stretched-bus STOP cleanup. */
+static inline int gmsp_nfc_geni_abort(const struct gmsp_live_io *io,
+    uint32_t *writes_se0, uint32_t *aborts)
+{
+    uint32_t st = 0u;
+    uint32_t ios = 0u;
+    uint32_t irq = 0u;
+    unsigned i;
+    int active = 0;
+
+    if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_STATUS, &st) != GMSP_OK ||
+        st == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    if ((st & GMSP_GENI_STATUS_ACTIVE) != 0u) {
+        active = 1;
+        if (aborts) {
+            (*aborts)++;
+        }
+        if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_CMD_CTRL,
+                GMSP_GENI_M_CMD_ABORT, writes_se0) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        for (i = 0u; i < 400u; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_STATUS, &st) != GMSP_OK ||
+                st == 0xffffffffu) {
+                return GMSP_E_IO;
+            }
+            if ((st & GMSP_GENI_STATUS_ACTIVE) == 0u) {
+                active = 0;
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+    }
+    (void)gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se0);
+    if (active) {
+        return GMSP_E_TIMEOUT;
+    }
+    if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_IOS, &ios) == GMSP_OK &&
+        ios != 0xffffffffu && (ios & GMSP_GENI_IOS_IDLE_HIGH) != GMSP_GENI_IOS_IDLE_HIGH) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_CMD0,
+                GMSP_GENI_I2C_OP_STOP_ON_BUS << GMSP_GENI_M_OPCODE_SHFT, writes_se0) == GMSP_OK) {
+            for (i = 0u; i < 100u; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS, &irq) != GMSP_OK) {
+                    break;
+                }
+                if ((irq & (GMSP_GENI_M_IRQ_CMD_DONE | GMSP_GENI_M_IRQ_CMD_ABORT |
+                            GMSP_GENI_M_IRQ_ERR_MASK)) != 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+            (void)gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se0);
+        }
+    }
+    return GMSP_OK;
+}
+
+static inline int gmsp_nfc_classify_irq_err(uint32_t m_irq)
+{
+    if ((m_irq & GMSP_GENI_M_IRQ_NACK) != 0u) {
+        return GMSP_E_NACK;
+    }
+    if ((m_irq & (GMSP_GENI_M_IRQ_BUS_PROTO | GMSP_GENI_M_IRQ_ARB_LOST)) != 0u) {
+        return GMSP_E_BUS;
+    }
+    return GMSP_E_IO;
+}
+
+/* Native GENI SE0 FIFO raw I2C write (1..32 bytes, STOP at end). */
+static inline int gmsp_nfc_geni_i2c_write(const struct gmsp_live_io *io,
+    uint8_t addr7, const uint8_t *tx_buf, uint32_t tx_len,
+    uint32_t timeout_us, uint32_t *last_m_irq, uint32_t *writes_se0, uint32_t *aborts)
+{
+    uint32_t st = 0u;
+    uint32_t m_irq_acc = 0u;
+    uint32_t stat = 0u;
+    uint32_t max_ticks;
+    uint32_t tick;
+    uint32_t m_param;
+    uint32_t i;
+    int done = 0;
+
+    if (last_m_irq) {
+        *last_m_irq = 0u;
+    }
+    if (!tx_buf || tx_len == 0u || tx_len > GMSP_NFC_NCI_MAX_BYTES ||
+        addr7 > GMSP_GENI_I2C_SLV_ADDR_MASK) {
+        return GMSP_E_ARG;
+    }
+    if (timeout_us == 0u || timeout_us > GMSP_LIVE_XFER_MAX_US) {
+        timeout_us = GMSP_LIVE_XFER_DEFAULT_US;
+    }
+    max_ticks = (timeout_us + GMSP_LIVE_POLL_STEP_US - 1u) / GMSP_LIVE_POLL_STEP_US;
+    if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_STATUS, &st) != GMSP_OK ||
+        st == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    if ((st & GMSP_GENI_STATUS_ACTIVE) != 0u) {
+        return GMSP_E_BUS;
+    }
+    m_param = ((uint32_t)addr7 & GMSP_GENI_I2C_SLV_ADDR_MASK) << GMSP_GENI_I2C_SLV_ADDR_SHFT;
+    if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se0) != GMSP_OK ||
+        gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_TX_TRANS_LEN, tx_len, writes_se0) != GMSP_OK ||
+        gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_CMD0,
+            (GMSP_GENI_I2C_OP_WRITE << GMSP_GENI_M_OPCODE_SHFT) | m_param, writes_se0) != GMSP_OK) {
+        (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+        return GMSP_E_IO;
+    }
+    for (i = 0u; i < tx_len; i += 4u) {
+        uint32_t word = 0u;
+        uint32_t b;
+        for (b = 0u; b < 4u && (i + b) < tx_len; b++) {
+            word |= ((uint32_t)tx_buf[i + b]) << (b * 8u);
+        }
+        if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_TX_FIFO, word, writes_se0) != GMSP_OK) {
+            (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+            return GMSP_E_IO;
+        }
+    }
+    for (tick = 0u; tick < max_ticks; tick++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS, &stat) != GMSP_OK ||
+            stat == 0xffffffffu) {
+            (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+            return GMSP_E_IO;
+        }
+        if (stat != 0u) {
+            m_irq_acc |= stat;
+            (void)gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, stat, writes_se0);
+            if ((stat & GMSP_GENI_M_IRQ_CMD_DONE) != 0u) {
+                done = 1;
+                break;
+            }
+            if ((stat & (GMSP_GENI_M_IRQ_ERR_MASK | GMSP_GENI_M_IRQ_CMD_ABORT)) != 0u) {
+                break;
+            }
+        }
+        gmsp_live_delay_us(io, GMSP_LIVE_POLL_STEP_US);
+    }
+    if (last_m_irq) {
+        *last_m_irq = m_irq_acc;
+    }
+    if ((m_irq_acc & GMSP_GENI_M_IRQ_ERR_MASK) != 0u) {
+        if (!done) {
+            (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+        }
+        return gmsp_nfc_classify_irq_err(m_irq_acc);
+    }
+    if (!done) {
+        (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+        return GMSP_E_TIMEOUT;
+    }
+    return GMSP_OK;
+}
+
+/* Native GENI SE0 FIFO raw I2C read (1..32 bytes, STOP at end). */
+static inline int gmsp_nfc_geni_i2c_read(const struct gmsp_live_io *io,
+    uint8_t addr7, uint8_t *rx_buf, uint32_t rx_len, uint8_t fifo_depth,
+    uint32_t timeout_us, uint32_t *last_m_irq, uint32_t *writes_se0, uint32_t *aborts)
+{
+    uint32_t st = 0u;
+    uint32_t m_irq_acc = 0u;
+    uint32_t stat = 0u;
+    uint32_t rx_st = 0u;
+    uint32_t word = 0u;
+    uint32_t rxcnt;
+    uint32_t got = 0u;
+    uint32_t max_ticks;
+    uint32_t tick;
+    uint32_t m_param;
+    uint32_t w;
+    unsigned b;
+    int done = 0;
+
+    if (last_m_irq) {
+        *last_m_irq = 0u;
+    }
+    if (!rx_buf || rx_len == 0u || rx_len > GMSP_NFC_NCI_MAX_BYTES ||
+        addr7 > GMSP_GENI_I2C_SLV_ADDR_MASK) {
+        return GMSP_E_ARG;
+    }
+    if (fifo_depth < 4u || fifo_depth > 64u) {
+        fifo_depth = GMSP_GENI_DEFAULT_FIFO_DEPTH;
+    }
+    if (timeout_us == 0u || timeout_us > GMSP_LIVE_XFER_MAX_US) {
+        timeout_us = GMSP_LIVE_XFER_DEFAULT_US;
+    }
+    max_ticks = (timeout_us + GMSP_LIVE_POLL_STEP_US - 1u) / GMSP_LIVE_POLL_STEP_US;
+    if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_STATUS, &st) != GMSP_OK ||
+        st == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    if ((st & GMSP_GENI_STATUS_ACTIVE) != 0u) {
+        return GMSP_E_BUS;
+    }
+    m_param = ((uint32_t)addr7 & GMSP_GENI_I2C_SLV_ADDR_MASK) << GMSP_GENI_I2C_SLV_ADDR_SHFT;
+    if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se0) != GMSP_OK ||
+        gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_RX_TRANS_LEN, rx_len, writes_se0) != GMSP_OK ||
+        gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_CMD0,
+            (GMSP_GENI_I2C_OP_READ << GMSP_GENI_M_OPCODE_SHFT) | m_param, writes_se0) != GMSP_OK) {
+        (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+        return GMSP_E_IO;
+    }
+    for (tick = 0u; tick < max_ticks; tick++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS, &stat) != GMSP_OK ||
+            stat == 0xffffffffu ||
+            gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_FIFO_STATUS, &rx_st) != GMSP_OK ||
+            rx_st == 0xffffffffu) {
+            (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+            return GMSP_E_IO;
+        }
+        rxcnt = rx_st & GMSP_GENI_RX_FIFO_WC_MASK;
+        if (rxcnt > (uint32_t)fifo_depth) {
+            (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+            return GMSP_E_IO;
+        }
+        for (w = 0u; w < rxcnt; w++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_FIFO, &word) != GMSP_OK) {
+                (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+                return GMSP_E_IO;
+            }
+            for (b = 0u; b < 4u && got < rx_len; b++) {
+                rx_buf[got++] = (uint8_t)((word >> (b * 8u)) & 0xffu);
+            }
+        }
+        if (stat != 0u) {
+            m_irq_acc |= stat;
+            (void)gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, stat, writes_se0);
+            if ((stat & GMSP_GENI_M_IRQ_CMD_DONE) != 0u) {
+                done = 1;
+                break;
+            }
+            if ((stat & (GMSP_GENI_M_IRQ_ERR_MASK | GMSP_GENI_M_IRQ_CMD_ABORT)) != 0u) {
+                break;
+            }
+        }
+        gmsp_live_delay_us(io, GMSP_LIVE_POLL_STEP_US);
+    }
+    if (done && (m_irq_acc & GMSP_GENI_M_IRQ_ERR_MASK) == 0u && got < rx_len) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_FIFO_STATUS, &rx_st) == GMSP_OK &&
+            rx_st != 0xffffffffu) {
+            rxcnt = rx_st & GMSP_GENI_RX_FIFO_WC_MASK;
+            if (rxcnt <= (uint32_t)fifo_depth) {
+                for (w = 0u; w < rxcnt; w++) {
+                    if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_FIFO, &word) != GMSP_OK) {
+                        break;
+                    }
+                    for (b = 0u; b < 4u && got < rx_len; b++) {
+                        rx_buf[got++] = (uint8_t)((word >> (b * 8u)) & 0xffu);
+                    }
+                }
+            }
+        }
+    }
+    if (last_m_irq) {
+        *last_m_irq = m_irq_acc;
+    }
+    if ((m_irq_acc & GMSP_GENI_M_IRQ_ERR_MASK) != 0u) {
+        if (!done) {
+            (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+        }
+        return gmsp_nfc_classify_irq_err(m_irq_acc);
+    }
+    if (!done) {
+        (void)gmsp_nfc_geni_abort(io, writes_se0, aborts);
+        return GMSP_E_TIMEOUT;
+    }
+    return (got == rx_len) ? GMSP_OK : GMSP_E_IO;
+}
+
+/* Strictly open-drain TLMM GPIO-I2C bitbang fallback for GPIO 32 (SDA) / 33 (SCL)
+ * used ONLY if QUP1 SE0 reports GPI-DMA-only mode (GENI_IF_DISABLE_RO bit0 == 1).
+ * Invariant: OUT bit is ALWAYS 0; lines are pulled LOW via OE=1 and released HIGH
+ * via OE=0 (never push-pull driven high). */
+struct gmsp_od_i2c_pins {
+    uint32_t sda_base_cfg;
+    uint32_t scl_base_cfg;
+    uint32_t *writes_tlmm;
+};
+
+static inline int gmsp_od_set_line(const struct gmsp_live_io *io, uint32_t gpio,
+    uint32_t base_cfg, int high, uint32_t *writes_tlmm)
+{
+    uint32_t off = gpio * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF;
+    uint32_t cfg = (base_cfg & ~GMSP_TLMM_GPIO_OD_CFG_MASK) |
+                   (high ? GMSP_TLMM_GPIO_OD_IN_CFG : GMSP_TLMM_GPIO_OD_LOW_CFG);
+    return gmsp_live_wr32(io, GMSP_SPACE_TLMM, off, cfg, writes_tlmm);
+}
+
+static inline int gmsp_od_get_line(const struct gmsp_live_io *io, uint32_t gpio, uint8_t *lvl)
+{
+    uint32_t v = 0xffffffffu;
+    if (gmsp_live_rd32(io, GMSP_SPACE_TLMM, gpio * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &v) != GMSP_OK ||
+        v == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    *lvl = (uint8_t)(v & 1u);
+    return GMSP_OK;
+}
+
+static inline int gmsp_od_scl_high_wait(const struct gmsp_live_io *io,
+    const struct gmsp_od_i2c_pins *p)
+{
+    uint8_t scl = 0u;
+    unsigned i;
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, p->scl_base_cfg, 1, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    for (i = 0u; i < 200u; i++) {
+        if (gmsp_od_get_line(io, GMSP_NFC_GPIO_SCL, &scl) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        if (scl != 0u) {
+            return GMSP_OK;
+        }
+        gmsp_live_delay_us(io, 5u);
+    }
+    return GMSP_E_TIMEOUT;
+}
+
+static inline int gmsp_od_start(const struct gmsp_live_io *io, const struct gmsp_od_i2c_pins *p)
+{
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 1, p->writes_tlmm) != GMSP_OK ||
+        gmsp_od_scl_high_wait(io, p) != GMSP_OK) {
+        return GMSP_E_BUS;
+    }
+    gmsp_live_delay_us(io, 5u);
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 0, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    gmsp_live_delay_us(io, 5u);
+    return gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, p->scl_base_cfg, 0, p->writes_tlmm);
+}
+
+static inline void gmsp_od_stop(const struct gmsp_live_io *io, const struct gmsp_od_i2c_pins *p)
+{
+    (void)gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 0, p->writes_tlmm);
+    gmsp_live_delay_us(io, 5u);
+    (void)gmsp_od_scl_high_wait(io, p);
+    gmsp_live_delay_us(io, 5u);
+    (void)gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 1, p->writes_tlmm);
+    gmsp_live_delay_us(io, 5u);
+}
+
+static inline int gmsp_od_tx_byte(const struct gmsp_live_io *io,
+    const struct gmsp_od_i2c_pins *p, uint8_t byte, uint8_t *acked)
+{
+    unsigned bit;
+    uint8_t sda = 1u;
+    for (bit = 0u; bit < 8u; bit++) {
+        int val = ((byte & (uint8_t)(0x80u >> bit)) != 0u) ? 1 : 0;
+        if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, val, p->writes_tlmm) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        gmsp_live_delay_us(io, 5u);
+        if (gmsp_od_scl_high_wait(io, p) != GMSP_OK) {
+            return GMSP_E_TIMEOUT;
+        }
+        gmsp_live_delay_us(io, 5u);
+        if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, p->scl_base_cfg, 0, p->writes_tlmm) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+    }
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 1, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    gmsp_live_delay_us(io, 5u);
+    if (gmsp_od_scl_high_wait(io, p) != GMSP_OK) {
+        return GMSP_E_TIMEOUT;
+    }
+    if (gmsp_od_get_line(io, GMSP_NFC_GPIO_SDA, &sda) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    gmsp_live_delay_us(io, 5u);
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, p->scl_base_cfg, 0, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    *acked = (uint8_t)(sda == 0u);
+    return GMSP_OK;
+}
+
+static inline int gmsp_od_rx_byte(const struct gmsp_live_io *io,
+    const struct gmsp_od_i2c_pins *p, int send_ack, uint8_t *out)
+{
+    unsigned bit;
+    uint8_t acc = 0u;
+    uint8_t sda = 0u;
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 1, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    for (bit = 0u; bit < 8u; bit++) {
+        gmsp_live_delay_us(io, 5u);
+        if (gmsp_od_scl_high_wait(io, p) != GMSP_OK) {
+            return GMSP_E_TIMEOUT;
+        }
+        if (gmsp_od_get_line(io, GMSP_NFC_GPIO_SDA, &sda) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        acc = (uint8_t)(((uint32_t)acc << 1) | ((uint32_t)sda & 1u));
+        gmsp_live_delay_us(io, 5u);
+        if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, p->scl_base_cfg, 0, p->writes_tlmm) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+    }
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, send_ack ? 0 : 1, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    gmsp_live_delay_us(io, 5u);
+    if (gmsp_od_scl_high_wait(io, p) != GMSP_OK) {
+        return GMSP_E_TIMEOUT;
+    }
+    gmsp_live_delay_us(io, 5u);
+    if (gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, p->scl_base_cfg, 0, p->writes_tlmm) != GMSP_OK ||
+        gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, p->sda_base_cfg, 1, p->writes_tlmm) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    *out = acc;
+    return GMSP_OK;
+}
+
+static inline int gmsp_od_i2c_write(const struct gmsp_live_io *io,
+    const struct gmsp_od_i2c_pins *p, uint8_t addr7, const uint8_t *buf, uint32_t len)
+{
+    uint8_t ack = 0u;
+    uint32_t i;
+    int rc = gmsp_od_start(io, p);
+    if (rc != GMSP_OK) {
+        gmsp_od_stop(io, p);
+        return rc;
+    }
+    rc = gmsp_od_tx_byte(io, p, (uint8_t)(((uint32_t)addr7 << 1) | 0u), &ack);
+    if (rc != GMSP_OK || !ack) {
+        gmsp_od_stop(io, p);
+        return (rc == GMSP_OK) ? GMSP_E_NACK : rc;
+    }
+    for (i = 0u; i < len; i++) {
+        rc = gmsp_od_tx_byte(io, p, buf[i], &ack);
+        if (rc != GMSP_OK || !ack) {
+            gmsp_od_stop(io, p);
+            return (rc == GMSP_OK) ? GMSP_E_NACK : rc;
+        }
+    }
+    gmsp_od_stop(io, p);
+    return GMSP_OK;
+}
+
+static inline int gmsp_od_i2c_read(const struct gmsp_live_io *io,
+    const struct gmsp_od_i2c_pins *p, uint8_t addr7, uint8_t *buf, uint32_t len)
+{
+    uint8_t ack = 0u;
+    uint32_t i;
+    int rc = gmsp_od_start(io, p);
+    if (rc != GMSP_OK) {
+        gmsp_od_stop(io, p);
+        return rc;
+    }
+    rc = gmsp_od_tx_byte(io, p, (uint8_t)(((uint32_t)addr7 << 1) | 1u), &ack);
+    if (rc != GMSP_OK || !ack) {
+        gmsp_od_stop(io, p);
+        return (rc == GMSP_OK) ? GMSP_E_NACK : rc;
+    }
+    for (i = 0u; i < len; i++) {
+        rc = gmsp_od_rx_byte(io, p, (i + 1u < len) ? 1 : 0, &buf[i]);
+        if (rc != GMSP_OK) {
+            gmsp_od_stop(io, p);
+            return rc;
+        }
+    }
+    gmsp_od_stop(io, p);
+    return GMSP_OK;
+}
+
+/* Read one NCI packet (3-byte header + payload, clamped to GMSP_NFC_NCI_MAX_BYTES). */
+static inline int gmsp_nfc_read_nci_pkt(const struct gmsp_live_io *io,
+    uint32_t transport, const struct gmsp_od_i2c_pins *od_pins, uint8_t fifo_depth,
+    uint32_t xfer_timeout_us, uint32_t *last_m_irq, uint32_t *writes_se0, uint32_t *aborts,
+    uint8_t out_pkt[GMSP_NFC_NCI_MAX_BYTES], uint8_t *out_len)
+{
+    uint8_t hdr[3] = { 0u, 0u, 0u };
+    uint32_t plen;
+    int rc;
+
+    *out_len = 0u;
+    if (transport == GMSP_NFC_XPORT_GENI_FIFO) {
+        rc = gmsp_nfc_geni_i2c_read(io, GMSP_NFC_I2C_ADDR, hdr, 3u, fifo_depth,
+            xfer_timeout_us, last_m_irq, writes_se0, aborts);
+    } else {
+        rc = gmsp_od_i2c_read(io, od_pins, GMSP_NFC_I2C_ADDR, hdr, 3u);
+    }
+    if (rc != GMSP_OK) {
+        return rc;
+    }
+    out_pkt[0] = hdr[0];
+    out_pkt[1] = hdr[1];
+    out_pkt[2] = hdr[2];
+    *out_len = 3u;
+    /* Reject all-0xff idle bus readback before attempting a large payload read. */
+    if (hdr[0] == 0xffu && hdr[1] == 0xffu && hdr[2] == 0xffu) {
+        return GMSP_E_IO;
+    }
+    plen = (uint32_t)hdr[2];
+    if (plen == 0u) {
+        return GMSP_OK;
+    }
+    if (plen > (GMSP_NFC_NCI_MAX_BYTES - 3u)) {
+        plen = GMSP_NFC_NCI_MAX_BYTES - 3u;
+    }
+    if (transport == GMSP_NFC_XPORT_GENI_FIFO) {
+        rc = gmsp_nfc_geni_i2c_read(io, GMSP_NFC_I2C_ADDR, &out_pkt[3], plen, fifo_depth,
+            xfer_timeout_us, last_m_irq, writes_se0, aborts);
+    } else {
+        rc = gmsp_od_i2c_read(io, od_pins, GMSP_NFC_I2C_ADDR, &out_pkt[3], plen);
+    }
+    if (rc != GMSP_OK) {
+        return rc;
+    }
+    *out_len = (uint8_t)(3u + plen);
+    return GMSP_OK;
+}
+
+static inline int gmsp_nfc_wait_irq_high(const struct gmsp_live_io *io, uint32_t timeout_us)
+{
+    uint32_t max_ticks;
+    uint32_t i;
+    uint32_t v = 0u;
+    if (timeout_us > GMSP_LIVE_XFER_MAX_US) {
+        timeout_us = GMSP_LIVE_XFER_MAX_US;
+    }
+    max_ticks = (timeout_us + GMSP_LIVE_POLL_STEP_US - 1u) / GMSP_LIVE_POLL_STEP_US;
+    if (max_ticks == 0u) {
+        max_ticks = 1u;
+    }
+    for (i = 0u; i < max_ticks; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_TLMM,
+                GMSP_NFC_GPIO_IRQ * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &v) != GMSP_OK ||
+            v == 0xffffffffu) {
+            return 0;
+        }
+        if ((v & 1u) != 0u) {
+            return 1;
+        }
+        gmsp_live_delay_us(io, GMSP_LIVE_POLL_STEP_US);
+    }
+    return 0;
+}
+
+/* Complete double-opt-in NXP SN220T NFC probe (platform.nfc.probe).
+ *   1. Enables GCC_QUPV3_WRAP1_S0_CLK (19.2 MHz BI_TCXO + APCS_VOTE1 BIT(22)).
+ *   2. Inspects QUP1 wrapper + GENI SE0 (0x00a80000) protocol/FIFO/IOS state.
+ *   3. Uses native GENI SE0 FIFO I2C when FIFO is enabled (switching GPIO 32/33
+ *      to mux 1), OR safe open-drain GPIO-I2C fallback if SE0 is GPI-DMA-only.
+ *   4. Sends non-destructive NCI 2.0 keep-config CORE_RESET_CMD (20 00 01 00)
+ *      to I2C 0x28, captures CORE_RESET_RSP + optional CORE_RESET_NTF.
+ *   5. Unconditionally restores SE0, GPIO 32/33, RCG, and APCS_VOTE1. */
+static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
+    const struct gmsp_nfc_probe_cfg *cfg_in, struct gmsp_nfc_probe_result *res)
+{
+    static const uint8_t nci_reset_keep_cfg[4] = { 0x20u, 0x00u, 0x01u, 0x00u };
+    struct gmsp_nfc_probe_cfg cfg;
+    struct gmsp_od_i2c_pins od_pins;
+    uint32_t gcc_m_ahb = 0xffffffffu;
+    uint32_t gcc_s_ahb = 0xffffffffu;
+    uint32_t gcc_s0 = 0xffffffffu;
+    uint32_t gcc_vote1 = 0xffffffffu;
+    uint32_t orig_vote1 = 0u;
+    uint32_t orig_s0_cmd = 0u;
+    uint32_t orig_s0_cfg = 0u;
+    uint32_t orig_sda_cfg = 0xffffffffu;
+    uint32_t orig_sda_io = 0xffffffffu;
+    uint32_t orig_scl_cfg = 0xffffffffu;
+    uint32_t orig_scl_io = 0xffffffffu;
+    uint32_t ven_cfg = 0xffffffffu;
+    uint32_t ven_io = 0xffffffffu;
+    uint32_t irq_io = 0xffffffffu;
+    uint32_t orig_se_ser_clk = 0u;
+    uint32_t orig_se_scl = 0u;
+    uint32_t orig_se_dma = 0u;
+    uint32_t orig_se_m_irq_en = 0u;
+    uint32_t orig_se_irq_en = 0u;
+    uint32_t orig_se_out_ctrl = 0u;
+    uint32_t se_status = 0u;
+    uint32_t se_hw0 = 0u;
+    uint32_t se_dma_dbg = 0u;
+    uint32_t se_dma_tx = 0u;
+    uint32_t se_dma_rx = 0u;
+    uint32_t vote_added = 0u;
+    uint32_t cur_val = 0u;
+    uint32_t pre_div;
+    uint32_t src_sel;
+    uint32_t rcg_mode;
+    uint32_t next_cfg;
+    unsigned m_on = 0u;
+    unsigned s_on = 0u;
+    unsigned s0_on = 0u;
+    unsigned se_configured = 0u;
+    unsigned i;
+    int final_rc = GMSP_OK;
+    int tx_rc;
+    int rx_rc;
+
+    if (!io || !io->read32 || !io->write32 || !res) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(res, sizeof(*res));
+    if (cfg_in) {
+        cfg = *cfg_in;
+    } else {
+        gmsp_nfc_probe_default_cfg(&cfg);
+    }
+    if (cfg.xfer_timeout_us == 0u || cfg.xfer_timeout_us > GMSP_LIVE_XFER_MAX_US) {
+        cfg.xfer_timeout_us = GMSP_LIVE_XFER_DEFAULT_US;
+    }
+    if (cfg.irq_timeout_us == 0u || cfg.irq_timeout_us > GMSP_LIVE_XFER_MAX_US) {
+        cfg.irq_timeout_us = GMSP_LIVE_IRQ_WAIT_DEFAULT_US;
+    }
+
+    /* 1. Snapshot GCC QUPv3_1 SE0 clocks and TLMM NFC pins (read-only first). */
+    if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_M_AHB_CBCR, &gcc_m_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S_AHB_CBCR, &gcc_s_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CBCR, &gcc_s0) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1, &gcc_vote1) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CMD_RCGR, &orig_s0_cmd) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CFG_RCGR, &orig_s0_cfg) != GMSP_OK ||
+        gcc_m_ahb == 0xffffffffu || gcc_s_ahb == 0xffffffffu || gcc_s0 == 0xffffffffu ||
+        gcc_vote1 == 0xffffffffu || orig_s0_cmd == 0xffffffffu || orig_s0_cfg == 0xffffffffu) {
+        res->step_failed = GMSP_NFC_STEP_CLOCK;
+        res->rc = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    orig_vote1 = gcc_vote1;
+    res->s0_cbcr_before = gcc_s0;
+    res->vote1_before = orig_vote1;
+
+    if (gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF, &orig_sda_cfg) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &orig_sda_io) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SCL * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF, &orig_scl_cfg) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SCL * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &orig_scl_io) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF, &ven_cfg) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &ven_io) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_IRQ * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &irq_io) != GMSP_OK) {
+        res->step_failed = GMSP_NFC_STEP_PINMUX;
+        res->rc = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    res->ven_high = (uint8_t)(ven_cfg != 0xffffffffu && ven_io != 0xffffffffu &&
+        (((ven_cfg & GMSP_TLMM_OE_BIT) != 0u) ? ((ven_io >> 1) & 1u) : (ven_io & 1u)));
+    res->irq_before = (uint8_t)(irq_io != 0xffffffffu && (irq_io & 1u) != 0u);
+
+    /* 2. Enable only missing GCC QUP1 clocks (19.2 MHz BI_TCXO on S0 RCG2). */
+    m_on = gmsp_cbcr_hwcg_or_on(gcc_m_ahb, gcc_vote1, GMSP_GCC_VOTE1_QUP1_M_AHB);
+    s_on = gmsp_cbcr_hwcg_or_on(gcc_s_ahb, gcc_vote1, GMSP_GCC_VOTE1_QUP1_S_AHB);
+    s0_on = gmsp_cbcr_is_on(gcc_s0);
+    if (!m_on && (gcc_vote1 & GMSP_GCC_VOTE1_QUP1_M_AHB) == 0u) {
+        vote_added |= GMSP_GCC_VOTE1_QUP1_M_AHB;
+    }
+    if (!s_on && (gcc_vote1 & GMSP_GCC_VOTE1_QUP1_S_AHB) == 0u) {
+        vote_added |= GMSP_GCC_VOTE1_QUP1_S_AHB;
+    }
+    if (!s0_on) {
+        pre_div = orig_s0_cfg & GMSP_RCG_CFG_DIV_MASK;
+        src_sel = (orig_s0_cfg & GMSP_RCG_CFG_SRC_MASK) >> GMSP_RCG_CFG_SRC_SHIFT;
+        rcg_mode = orig_s0_cfg & GMSP_RCG_CFG_MODE_MASK;
+        if (src_sel != 0u || rcg_mode != 0u || pre_div > 1u ||
+            (orig_s0_cfg & GMSP_RCG_CFG_HW_CLK_CTRL) == 0u) {
+            next_cfg = (orig_s0_cfg & ~GMSP_RCG_CFG_MASK) | GMSP_RCG_CFG_XO_19M2;
+            if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CFG_RCGR,
+                    next_cfg, &res->writes_gcc) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CMD_RCGR,
+                    (orig_s0_cmd & ~GMSP_RCG_CMD_ROOT_OFF) | GMSP_RCG_CMD_UPDATE,
+                    &res->writes_gcc) != GMSP_OK) {
+                res->step_failed = GMSP_NFC_STEP_CLOCK;
+                final_rc = GMSP_E_IO;
+                goto restore;
+            }
+            res->clk_cfg_changed = 1u;
+            for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CMD_RCGR, &cur_val) != GMSP_OK) {
+                    res->step_failed = GMSP_NFC_STEP_CLOCK;
+                    final_rc = GMSP_E_IO;
+                    goto restore;
+                }
+                if ((cur_val & GMSP_RCG_CMD_UPDATE) == 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+            if ((cur_val & GMSP_RCG_CMD_UPDATE) != 0u) {
+                res->step_failed = GMSP_NFC_STEP_CLOCK;
+                final_rc = GMSP_E_CLOCK_OFF;
+                goto restore;
+            }
+        }
+        if ((gcc_vote1 & GMSP_GCC_VOTE1_QUP1_S0) == 0u) {
+            vote_added |= GMSP_GCC_VOTE1_QUP1_S0;
+            res->clk_voted_s0 = 1u;
+        }
+    }
+    if (vote_added != 0u) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1,
+                orig_vote1 | vote_added, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_NFC_STEP_CLOCK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_M_AHB_CBCR, &gcc_m_ahb) != GMSP_OK ||
+                gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S_AHB_CBCR, &gcc_s_ahb) != GMSP_OK ||
+                gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CBCR, &gcc_s0) != GMSP_OK ||
+                gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1, &gcc_vote1) != GMSP_OK) {
+                res->step_failed = GMSP_NFC_STEP_CLOCK;
+                final_rc = GMSP_E_IO;
+                goto restore;
+            }
+            m_on = gmsp_cbcr_hwcg_or_on(gcc_m_ahb, gcc_vote1, GMSP_GCC_VOTE1_QUP1_M_AHB);
+            s_on = gmsp_cbcr_hwcg_or_on(gcc_s_ahb, gcc_vote1, GMSP_GCC_VOTE1_QUP1_S_AHB);
+            s0_on = gmsp_cbcr_is_on(gcc_s0);
+            if (m_on && s_on && s0_on) {
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+    }
+    if (!m_on || !s_on || !s0_on) {
+        res->step_failed = GMSP_NFC_STEP_CLOCK;
+        final_rc = GMSP_E_CLOCK_OFF;
+        goto restore;
+    }
+
+    /* 3. Inspect QUPv3_1 Wrapper & GENI SE0 (0x00a80000) hardware state. */
+    if (gmsp_live_rd32(io, GMSP_SPACE_QUP1_WRAP, GMSP_QUPV3_HW_VER_REG, &res->qup_hw_ver) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_FW_REV_RO, &res->se_fw_rev) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_STATUS, &se_status) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_IF_DISABLE_RO, &res->se_if_disable) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_HW_PARAM_0, &se_hw0) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_DEBUG0, &se_dma_dbg) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_TX_LEN, &se_dma_tx) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_RX_LEN, &se_dma_rx) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_IOS, &res->se_ios_before) != GMSP_OK ||
+        res->se_fw_rev == 0xffffffffu || se_status == 0xffffffffu) {
+        res->step_failed = GMSP_NFC_STEP_SE_CHECK;
+        final_rc = GMSP_E_IO;
+        goto restore;
+    }
+    res->se_proto = (uint8_t)((res->se_fw_rev >> GMSP_GENI_PROTO_SHFT) & GMSP_GENI_PROTO_MASK);
+    res->se_fw_ver = (uint8_t)(res->se_fw_rev & 0xffu);
+    {
+        uint32_t d = (se_hw0 >> 16) & 0xffu;
+        res->se_fifo_depth = (uint8_t)((d >= 4u && d <= 64u) ? d : GMSP_GENI_DEFAULT_FIFO_DEPTH);
+    }
+    if (!res->ven_high) {
+        res->step_failed = GMSP_NFC_STEP_VEN_OFF;
+        final_rc = GMSP_E_NOT_READY;
+        goto restore;
+    }
+    if (orig_sda_cfg == 0xffffffffu || orig_scl_cfg == 0xffffffffu ||
+        orig_sda_io == 0xffffffffu || orig_scl_io == 0xffffffffu ||
+        gmsp_pin_is_egpio_remote(orig_sda_cfg) || gmsp_pin_is_egpio_remote(orig_scl_cfg)) {
+        res->step_failed = GMSP_NFC_STEP_PINMUX;
+        final_rc = GMSP_E_IO;
+        goto restore;
+    }
+
+    /* 4. Select transport: Native GENI SE0 FIFO if enabled, else safe Open-Drain GPIO. */
+    od_pins.sda_base_cfg = orig_sda_cfg;
+    od_pins.scl_base_cfg = orig_scl_cfg;
+    od_pins.writes_tlmm = &res->writes_tlmm;
+
+    if (res->se_proto == GMSP_GENI_PROTO_I2C && (res->se_if_disable & 1u) == 0u) {
+        if ((se_status & GMSP_GENI_STATUS_ACTIVE) != 0u ||
+            (se_dma_dbg != 0xffffffffu && (se_dma_dbg & GMSP_GENI_DMA_ACTIVE_MASK) != 0u) ||
+            (se_dma_tx != 0xffffffffu && se_dma_tx != 0u) ||
+            (se_dma_rx != 0xffffffffu && se_dma_rx != 0u)) {
+            res->step_failed = GMSP_NFC_STEP_SE_CHECK;
+            final_rc = GMSP_E_BUS;
+            goto restore;
+        }
+        /* Temporarily switch GPIO 32/33 to QUP1 SE0 I2C mux 1 (saved & restored). */
+        if ((((orig_sda_cfg >> GMSP_TLMM_MUX_SHIFT) & GMSP_TLMM_MUX_MASK) != GMSP_NFC_I2C_MUX) ||
+            ((orig_sda_cfg & GMSP_TLMM_OE_BIT) != 0u) ||
+            (((orig_scl_cfg >> GMSP_TLMM_MUX_SHIFT) & GMSP_TLMM_MUX_MASK) != GMSP_NFC_I2C_MUX) ||
+            ((orig_scl_cfg & GMSP_TLMM_OE_BIT) != 0u)) {
+            uint32_t sda_new = (orig_sda_cfg & ~GMSP_TLMM_NFC_I2C_CFG_MASK) | GMSP_TLMM_NFC_I2C_ACTIVE_CFG;
+            uint32_t scl_new = (orig_scl_cfg & ~GMSP_TLMM_NFC_I2C_CFG_MASK) | GMSP_TLMM_NFC_I2C_ACTIVE_CFG;
+            if (gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                    GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF,
+                    sda_new, &res->writes_tlmm) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                    GMSP_NFC_GPIO_SCL * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF,
+                    scl_new, &res->writes_tlmm) != GMSP_OK) {
+                res->step_failed = GMSP_NFC_STEP_PINMUX;
+                final_rc = GMSP_E_IO;
+                goto restore;
+            }
+            res->pinmux_changed = 1u;
+            gmsp_live_delay_us(io, 50u);
+        }
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SER_M_CLK_CFG, &orig_se_ser_clk);
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_SCL_COUNTERS, &orig_se_scl);
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_MODE_EN, &orig_se_dma);
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_EN, &orig_se_m_irq_en);
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SE_IRQ_EN, &orig_se_irq_en);
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_OUTPUT_CTRL, &orig_se_out_ctrl);
+        se_configured = 1u;
+
+        if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_GSI_EVENT_EN, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SE_IRQ_EN, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_S_IRQ_CLEAR, 0xffffffffu, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_S_IRQ_EN, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_MODE_EN, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_CGC_CTRL, GMSP_GENI_DEFAULT_CGC_EN, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_OUTPUT_CTRL, GMSP_GENI_DEFAULT_IO_CTRL, &res->writes_se0) != GMSP_OK) {
+            res->step_failed = GMSP_NFC_STEP_SE_CHECK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        gmsp_live_delay_us(io, 10u);
+        if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_FORCE_DEFAULT, GMSP_GENI_FORCE_DEFAULT_BIT, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_TX_WATERMARK, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_WATERMARK, 1u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_RFR_WATERMARK, (uint32_t)(res->se_fifo_depth - 1u), &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_TX_PACKING_CFG0, GMSP_GENI_I2C_PACKING_CFG0, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_TX_PACKING_CFG1, GMSP_GENI_I2C_PACKING_CFG1, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_PACKING_CFG0, GMSP_GENI_I2C_PACKING_CFG0, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_PACKING_CFG1, GMSP_GENI_I2C_PACKING_CFG1, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_BYTE_GRAN, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SER_M_CLK_CFG,
+                cfg.use_400khz ? GMSP_QUP_I2C_400K_SER_CLK : GMSP_QUP_I2C_100K_SER_CLK, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_SCL_COUNTERS,
+                cfg.use_400khz ? GMSP_QUP_I2C_400K_SCL_CNT : GMSP_QUP_I2C_100K_SCL_CNT, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_EN, GMSP_GENI_M_IRQ_POLL_EN, &res->writes_se0) != GMSP_OK) {
+            res->step_failed = GMSP_NFC_STEP_SE_CHECK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        if (gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_IOS, &cur_val) != GMSP_OK ||
+            cur_val == 0xffffffffu ||
+            (cur_val & GMSP_GENI_IOS_IDLE_HIGH) != GMSP_GENI_IOS_IDLE_HIGH) {
+            res->se_ios_after = cur_val;
+            res->step_failed = GMSP_NFC_STEP_BUS_IDLE;
+            final_rc = GMSP_E_BUS;
+            goto restore;
+        }
+        res->transport = GMSP_NFC_XPORT_GENI_FIFO;
+    } else if (cfg.allow_gpio_od_fallback) {
+        /* Strictly open-drain GPIO-I2C fallback: preload OUT=0, release OE=0, verify idle high. */
+        if (gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                orig_sda_io & ~GMSP_TLMM_IO_OUT_BIT, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                GMSP_NFC_GPIO_SCL * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                orig_scl_io & ~GMSP_TLMM_IO_OUT_BIT, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_od_set_line(io, GMSP_NFC_GPIO_SDA, orig_sda_cfg, 1, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_od_set_line(io, GMSP_NFC_GPIO_SCL, orig_scl_cfg, 1, &res->writes_tlmm) != GMSP_OK) {
+            res->step_failed = GMSP_NFC_STEP_PINMUX;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        res->pinmux_changed = 1u;
+        gmsp_live_delay_us(io, 20u);
+        {
+            uint8_t sda_lvl = 0u;
+            uint8_t scl_lvl = 0u;
+            if (gmsp_od_get_line(io, GMSP_NFC_GPIO_SDA, &sda_lvl) != GMSP_OK ||
+                gmsp_od_get_line(io, GMSP_NFC_GPIO_SCL, &scl_lvl) != GMSP_OK ||
+                !sda_lvl || !scl_lvl) {
+                res->step_failed = GMSP_NFC_STEP_BUS_IDLE;
+                final_rc = GMSP_E_BUS;
+                goto restore;
+            }
+        }
+        res->transport = GMSP_NFC_XPORT_GPIO_OD;
+    } else {
+        res->step_failed = GMSP_NFC_STEP_SE_CHECK;
+        final_rc = GMSP_E_NOT_READY;
+        goto restore;
+    }
+
+    /* 5. Send NCI 2.0 keep-config CORE_RESET_CMD (20 00 01 00) to SN220T @ 0x28. */
+    if (res->transport == GMSP_NFC_XPORT_GENI_FIFO) {
+        tx_rc = gmsp_nfc_geni_i2c_write(io, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u,
+            cfg.xfer_timeout_us, &res->last_m_irq, &res->writes_se0, &res->aborts_issued);
+    } else {
+        tx_rc = gmsp_od_i2c_write(io, &od_pins, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u);
+    }
+    if (tx_rc != GMSP_OK) {
+        res->step_failed = GMSP_NFC_STEP_NCI_TX;
+        final_rc = tx_rc;
+        goto restore;
+    }
+    res->i2c_acked = 1u;
+
+    /* 6. Wait boundedly for GPIO 75 IRQ high and read NCI CORE_RESET_RSP (+ NTF). */
+    res->irq_after_tx = (uint8_t)gmsp_nfc_wait_irq_high(io, cfg.irq_timeout_us);
+    rx_rc = gmsp_nfc_read_nci_pkt(io, res->transport, &od_pins, res->se_fifo_depth,
+        cfg.xfer_timeout_us, &res->last_m_irq, &res->writes_se0, &res->aborts_issued,
+        res->rsp, &res->rsp_len);
+    if (rx_rc != GMSP_OK) {
+        res->step_failed = GMSP_NFC_STEP_NCI_RX;
+        final_rc = rx_rc;
+        goto restore;
+    }
+    if (res->rsp_len >= 4u && res->rsp[0] == 0x40u && res->rsp[1] == 0x00u && res->rsp[3] == 0x00u) {
+        res->nci_rsp_ok = 1u;
+        if (res->rsp_len >= 6u && res->rsp[2] >= 3u) {
+            res->nci_version = res->rsp[4]; /* NCI 1.x CORE_RESET_RSP version */
+        }
+        /* NCI 2.0 (SN220T) follows CORE_RESET_RSP (len=1) with CORE_RESET_NTF (60 00 ...). */
+        if (res->rsp[2] == 1u && gmsp_nfc_wait_irq_high(io, GMSP_LIVE_NTF_WAIT_DEFAULT_US)) {
+            if (gmsp_nfc_read_nci_pkt(io, res->transport, &od_pins, res->se_fifo_depth,
+                    cfg.xfer_timeout_us, &res->last_m_irq, &res->writes_se0, &res->aborts_issued,
+                    res->ntf, &res->ntf_len) == GMSP_OK &&
+                res->ntf_len >= 7u && res->ntf[0] == 0x60u && res->ntf[1] == 0x00u) {
+                res->nci_ntf_ok = 1u;
+                res->nci_version = res->ntf[5]; /* 0x20 = NCI 2.0 */
+                res->nxp_mfg_id = res->ntf[6];  /* 0x04 = NXP */
+            }
+        }
+    }
+    final_rc = GMSP_OK;
+
+restore:
+    if (se_configured && m_on && s_on && s0_on) {
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_IOS, &res->se_ios_after);
+        if (cfg.restore_state) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_EN, 0u, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SER_M_CLK_CFG, orig_se_ser_clk, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_SCL_COUNTERS, orig_se_scl, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_MODE_EN, orig_se_dma, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_EN, orig_se_m_irq_en, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SE_IRQ_EN, orig_se_irq_en, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_OUTPUT_CTRL, orig_se_out_ctrl, &res->writes_se0) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+    }
+    if (res->pinmux_changed && cfg.restore_state) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                orig_sda_io, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SCL * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                orig_scl_io, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF,
+                orig_sda_cfg, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SCL * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF,
+                orig_scl_cfg, &res->writes_tlmm) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+    }
+    if (cfg.restore_state) {
+        if (res->clk_cfg_changed) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CFG_RCGR,
+                    orig_s0_cfg, &res->writes_gcc) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CMD_RCGR,
+                    (orig_s0_cmd & ~GMSP_RCG_CMD_ROOT_OFF) | GMSP_RCG_CMD_UPDATE,
+                    &res->writes_gcc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            } else {
+                for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                    if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CMD_RCGR, &cur_val) != GMSP_OK ||
+                        (cur_val & GMSP_RCG_CMD_UPDATE) == 0u) {
+                        break;
+                    }
+                    gmsp_live_delay_us(io, 10u);
+                }
+            }
+        }
+        if (vote_added != 0u) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1, &cur_val) == GMSP_OK &&
+                cur_val != 0xffffffffu) {
+                if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1,
+                        cur_val & ~vote_added, &res->writes_gcc) != GMSP_OK) {
+                    res->restore_failed = 1u;
+                }
+            } else {
+                res->restore_failed = 1u;
+            }
+        }
+    }
+    (void)gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CBCR, &res->s0_cbcr_after);
+    (void)gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1, &res->vote1_after);
+    res->rc = final_rc;
+    return final_rc;
+}
+
+/* Complete double-opt-in Iris VPU v3.3 & VideoCC v2 probe (platform.vpu.probe).
+ *   1. Temporarily enables GCC_VIDEO_AHB_CLK (0x32004) + GCC_VIDEO_XO_CLK (0x32030).
+ *   2. Captures full read-only VideoCC v2 (0x0aaf0000) GDSC/CBCR/PLL snapshot.
+ *   3. If try_mvs0c_enable==1 and MVS0C_GDSCR (0x804c) is collapsed, attempts a
+ *      bounded uncollapse. If PWR_ON does not assert (e.g. RPMh MMCX required),
+ *      immediately re-collapses and skips IRIS_VPU (0x0aa00000) with zero reads.
+ *   4. When MVS0C_GDSCR PWR_ON=1 and MVS0C/AXI0 clocks are confirmed active,
+ *      reads IRIS_VPU (0x0aa00000) WRAPPER_HW_VERSION (0x0b0000) + controller
+ *      status registers (ZERO writes to 0x0aa00000!).
+ *   5. Unconditionally restores VideoCC & GCC clocks/GDSCs in reverse order. */
+static inline int gmsp_vpu_live_probe(const struct gmsp_live_io *io,
+    const struct gmsp_vpu_probe_cfg *cfg_in, struct gmsp_vpu_probe_result *res)
+{
+    struct gmsp_vpu_probe_cfg cfg;
+    uint32_t orig_vid_ahb = 0xffffffffu;
+    uint32_t orig_vid_xo = 0xffffffffu;
+    uint32_t orig_vid_axi0 = 0xffffffffu;
+    uint32_t orig_vcc_ahb = 0xffffffffu;
+    uint32_t orig_vcc_xo = 0xffffffffu;
+    uint32_t orig_mvs0c_gdscr = 0xffffffffu;
+    uint32_t orig_mvs0c_cbcr = 0xffffffffu;
+    uint32_t orig_mvs0_cmd = 0xffffffffu;
+    uint32_t orig_mvs0_cfg = 0xffffffffu;
+    uint32_t cur_val = 0u;
+    uint8_t voted_vid_ahb = 0u;
+    uint8_t voted_vid_xo = 0u;
+    uint8_t voted_vid_axi0 = 0u;
+    uint8_t voted_vcc_ahb = 0u;
+    uint8_t voted_vcc_xo = 0u;
+    uint8_t voted_mvs0c_clk = 0u;
+    uint8_t changed_mvs0_rcg = 0u;
+    unsigned i;
+    int final_rc = GMSP_OK;
+
+    if (!io || !io->read32 || !io->write32 || !res) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(res, sizeof(*res));
+    if (cfg_in) {
+        cfg = *cfg_in;
+    } else {
+        gmsp_vpu_probe_default_cfg(&cfg);
+    }
+
+    /* 1. Snapshot & enable GCC_VIDEO_AHB_CLK (0x32004) + GCC_VIDEO_XO_CLK (0x32030). */
+    if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR, &orig_vid_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR, &orig_vid_xo) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR, &orig_vid_axi0) != GMSP_OK ||
+        orig_vid_ahb == 0xffffffffu || orig_vid_xo == 0xffffffffu || orig_vid_axi0 == 0xffffffffu) {
+        res->step_failed = GMSP_VPU_STEP_GCC_CLK;
+        res->rc = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    res->vid_ahb_before = orig_vid_ahb;
+    res->vid_xo_before = orig_vid_xo;
+    res->vid_axi0_before = orig_vid_axi0;
+
+    if (!gmsp_cbcr_axi_is_on(orig_vid_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR,
+                orig_vid_ahb | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_GCC_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_vid_ahb = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(orig_vid_xo)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR,
+                orig_vid_xo | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_GCC_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_vid_xo = 1u;
+    }
+    cur_val = orig_vid_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR, &cur_val) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_GCC_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        if (gmsp_cbcr_axi_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    if (!gmsp_cbcr_axi_is_on(cur_val)) {
+        res->step_failed = GMSP_VPU_STEP_GCC_CLK;
+        final_rc = GMSP_E_CLOCK_OFF;
+        goto restore;
+    }
+
+    /* 2. Read full VideoCC v2 (0x0aaf0000) snapshot (always safe with GCC_VIDEO_AHB on). */
+    if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_PLL0_MODE, &res->pll0_mode) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_PLL1_MODE, &res->pll1_mode) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR, &orig_vcc_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR, &orig_vcc_xo) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &orig_mvs0c_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CFG_GDSCR, &res->mvs0c_cfg_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &orig_mvs0c_cbcr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &res->mvs0_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CFG_GDSCR, &res->mvs0_cfg_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &res->mvs0_cbcr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CMD_RCGR, &orig_mvs0_cmd) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CFG_RCGR, &orig_mvs0_cfg) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS1C_GDSCR, &res->mvs1c_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS1_GDSCR, &res->mvs1_gdscr) != GMSP_OK ||
+        orig_mvs0c_gdscr == 0xffffffffu || res->mvs0_gdscr == 0xffffffffu) {
+        res->step_failed = GMSP_VPU_STEP_VIDEOCC;
+        final_rc = GMSP_E_IO;
+        goto restore;
+    }
+    res->videocc_probed = 1u;
+    res->vcc_ahb_cbcr = orig_vcc_ahb;
+    res->vcc_xo_cbcr = orig_vcc_xo;
+    res->mvs0c_gdscr_before = orig_mvs0c_gdscr;
+    res->mvs0c_cbcr = orig_mvs0c_cbcr;
+    res->mvs0_cmd_rcgr = orig_mvs0_cmd;
+    res->mvs0_cfg_rcgr = orig_mvs0_cfg;
+    res->mvs0c_gdsc_on = gmsp_gdscr_is_on(orig_mvs0c_gdscr);
+
+    /* 3. Optionally attempt bounded MVS0C GDSC uncollapse if collapsed. */
+    if (!res->mvs0c_gdsc_on) {
+        if (!cfg.try_mvs0c_enable) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_GDSC;
+            final_rc = GMSP_E_GDSC_OFF;
+            goto restore;
+        }
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR,
+                orig_mvs0c_gdscr & ~GMSP_GDSCR_SW_COLLAPSE, &res->writes_videocc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_GDSC;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        res->mvs0c_uncollapsed = 1u;
+        cur_val = orig_mvs0c_gdscr;
+        for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &cur_val) != GMSP_OK) {
+                res->step_failed = GMSP_VPU_STEP_MVS0C_GDSC;
+                final_rc = GMSP_E_IO;
+                goto restore;
+            }
+            if (gmsp_gdscr_is_on(cur_val)) {
+                res->mvs0c_gdsc_on = 1u;
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+        if (!res->mvs0c_gdsc_on) {
+            res->mvs0c_requires_rpmh = 1u;
+            res->step_failed = GMSP_VPU_STEP_MVS0C_GDSC;
+            final_rc = GMSP_E_GDSC_OFF;
+            goto restore;
+        }
+    }
+
+    /* 4. Enable VideoCC AHB/XO, GCC VIDEO_AXI0, and MVS0C branch clock (safe BI_TCXO). */
+    if (!gmsp_cbcr_axi_is_on(orig_vcc_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR,
+                orig_vcc_ahb | GMSP_CBCR_CLK_ENABLE, &res->writes_videocc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_vcc_ahb = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(orig_vcc_xo)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR,
+                orig_vcc_xo | GMSP_CBCR_CLK_ENABLE, &res->writes_videocc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_vcc_xo = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(orig_vid_axi0)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR,
+                orig_vid_axi0 | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_vid_axi0 = 1u;
+    }
+    if ((orig_mvs0_cmd & GMSP_RCG_CMD_ROOT_OFF) != 0u) {
+        uint32_t next_cfg = (orig_mvs0_cfg & ~GMSP_RCG_CFG_MASK) | GMSP_RCG_CFG_XO_19M2;
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CFG_RCGR,
+                next_cfg, &res->writes_videocc) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CMD_RCGR,
+                (orig_mvs0_cmd & ~GMSP_RCG_CMD_ROOT_OFF) | GMSP_RCG_CMD_UPDATE,
+                &res->writes_videocc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        changed_mvs0_rcg = 1u;
+        for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CMD_RCGR, &cur_val) != GMSP_OK) {
+                res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+                final_rc = GMSP_E_IO;
+                goto restore;
+            }
+            if ((cur_val & GMSP_RCG_CMD_UPDATE) == 0u) {
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+    }
+    if (!gmsp_cbcr_is_on(orig_mvs0c_cbcr)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
+                orig_mvs0c_cbcr | GMSP_CBCR_CLK_ENABLE, &res->writes_videocc) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_mvs0c_clk = 1u;
+    }
+    cur_val = orig_mvs0c_cbcr;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &cur_val) != GMSP_OK) {
+            res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        if (gmsp_cbcr_is_on(cur_val)) {
+            res->mvs0c_clk_on = 1u;
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    res->mvs0c_cbcr = cur_val;
+    if (!res->mvs0c_clk_on) {
+        res->step_failed = GMSP_VPU_STEP_MVS0C_CLK;
+        final_rc = GMSP_E_CLOCK_OFF;
+        goto restore;
+    }
+
+    /* 5. MVS0C GDSC & clocks confirmed ON: strictly read-only Iris VPU v3.3 audit! */
+    if (gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_HW_VERSION, &res->iris_hw_version) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_CPU_CS_CTRL_INIT, &res->iris_ctrl_init) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_CPU_CS_CTRL_STATUS, &res->iris_ctrl_status) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_CPU_CS_QTBL_INFO, &res->iris_qtbl_info) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_INTR_STATUS, &res->iris_wrap_intr_status) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_CORE_PWR_ST, &res->iris_wrap_core_pwr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_CORE_CLK_CFG, &res->iris_wrap_core_clk) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_TZ_CPU_STATUS, &res->iris_wrap_tz_cpu) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_AON_MVP_NOC_LPI_ST, &res->iris_aon_lpi) != GMSP_OK ||
+        res->iris_hw_version == 0xffffffffu) {
+        res->step_failed = GMSP_VPU_STEP_IRIS_MMIO;
+        final_rc = GMSP_E_IO;
+        goto restore;
+    }
+    res->iris_probed = 1u;
+    res->hw_major = (uint8_t)((res->iris_hw_version >> 28) & 0x0fu);
+    res->hw_minor = (uint16_t)((res->iris_hw_version >> 16) & 0x0fffu);
+    res->hw_step = (uint16_t)(res->iris_hw_version & 0xffffu);
+
+    if (gmsp_gdscr_is_on(res->mvs0_gdscr) && gmsp_cbcr_axi_is_on(res->mvs0_cbcr)) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_VCODEC_IDLE_STATUS0,
+                &res->iris_vcodec_idle0) == GMSP_OK &&
+            res->iris_vcodec_idle0 != 0xffffffffu) {
+            res->iris_core_probed = 1u;
+        }
+    }
+    final_rc = GMSP_OK;
+
+restore:
+    if (cfg.restore_state) {
+        if (voted_mvs0c_clk) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
+                    orig_mvs0c_cbcr, &res->writes_videocc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+        if (changed_mvs0_rcg) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CFG_RCGR,
+                    orig_mvs0_cfg, &res->writes_videocc) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CMD_RCGR,
+                    (orig_mvs0_cmd & ~GMSP_RCG_CMD_ROOT_OFF) | GMSP_RCG_CMD_UPDATE,
+                    &res->writes_videocc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+        if (voted_vcc_xo) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR,
+                    orig_vcc_xo, &res->writes_videocc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+        if (voted_vcc_ahb) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR,
+                    orig_vcc_ahb, &res->writes_videocc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+        if (voted_vid_axi0) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR,
+                    orig_vid_axi0, &res->writes_gcc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+        if (res->mvs0c_uncollapsed) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR,
+                    orig_mvs0c_gdscr, &res->writes_videocc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            } else {
+                for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                    if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &cur_val) != GMSP_OK ||
+                        (cur_val & GMSP_GDSCR_PWR_ON) == 0u) {
+                        break;
+                    }
+                    gmsp_live_delay_us(io, 10u);
+                }
+            }
+        }
+        if (res->videocc_probed) {
+            (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &res->mvs0c_gdscr_after);
+        }
+        if (voted_vid_xo) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR,
+                    orig_vid_xo, &res->writes_gcc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+        if (voted_vid_ahb) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR,
+                    orig_vid_ahb, &res->writes_gcc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            }
+        }
+    } else if (res->videocc_probed) {
+        (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &res->mvs0c_gdscr_after);
+    }
+    (void)gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR, &res->vid_ahb_after);
+    res->writes_iris = 0u;
+    res->rc = final_rc;
+    return final_rc;
+}
+
+static inline void gmsp_fmt_i32(struct gmsp_fmt *f, int32_t v)
+{
+    uint64_t mag;
+    if (v < 0) {
+        gmsp_fmt_putc(f, '-');
+        mag = (uint64_t)(-(int64_t)v);
+    } else {
+        mag = (uint64_t)v;
+    }
+    gmsp_fmt_u64(f, mag);
+}
+
+static inline void gmsp_fmt_hex_bytes(struct gmsp_fmt *f, const uint8_t *buf, uint8_t len)
+{
+    static const char hex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+    uint8_t i;
+    if (!buf || len == 0u) {
+        gmsp_fmt_putc(f, '-');
+        return;
+    }
+    if (len > 12u) {
+        len = 12u;
+    }
+    for (i = 0u; i < len; i++) {
+        gmsp_fmt_putc(f, hex[(buf[i] >> 4) & 0x0fu]);
+        gmsp_fmt_putc(f, hex[buf[i] & 0x0fu]);
+    }
+}
+
+static inline const char *gmsp_nfc_xport_name(uint32_t xport)
+{
+    switch (xport) {
+    case GMSP_NFC_XPORT_GENI_FIFO: return "geni-fifo";
+    case GMSP_NFC_XPORT_GPIO_OD:   return "gpio-od";
+    default:                       return "none";
+    }
+}
+
+/* Freestanding single-line formatter for opt-in platform.nfc.probe. */
+static inline size_t giulia_media_nfc_format_probe(
+    const struct gmsp_nfc_probe_result *res, char *buf, size_t cap)
+{
+    struct gmsp_fmt f;
+    f.buf = buf;
+    f.cap = cap;
+    f.len = 0u;
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    if (!res) {
+        gmsp_fmt_puts(&f, "GIULIA NFC: probe error=null");
+        return gmsp_fmt_finish(&f);
+    }
+    gmsp_fmt_puts(&f, "GIULIA NFC: probe rc=");
+    gmsp_fmt_i32(&f, res->rc);
+    gmsp_fmt_puts(&f, " step=");
+    gmsp_fmt_u64(&f, res->step_failed);
+    gmsp_fmt_puts(&f, " xport=");
+    gmsp_fmt_puts(&f, gmsp_nfc_xport_name(res->transport));
+    gmsp_fmt_puts(&f, " addr=0x28 proto=");
+    gmsp_fmt_u64(&f, res->se_proto);
+    gmsp_fmt_puts(&f, " ifdis=");
+    gmsp_fmt_hex64(&f, res->se_if_disable);
+    gmsp_fmt_puts(&f, " ven=");
+    gmsp_fmt_u64(&f, res->ven_high);
+    gmsp_fmt_puts(&f, " irq=");
+    gmsp_fmt_u64(&f, res->irq_before);
+    gmsp_fmt_putc(&f, '/');
+    gmsp_fmt_u64(&f, res->irq_after_tx);
+    gmsp_fmt_puts(&f, " ack=");
+    gmsp_fmt_u64(&f, res->i2c_acked);
+    gmsp_fmt_puts(&f, " nci_ok=");
+    gmsp_fmt_u64(&f, res->nci_rsp_ok);
+    gmsp_fmt_puts(&f, " ver=");
+    gmsp_fmt_hex64(&f, res->nci_version);
+    gmsp_fmt_puts(&f, " mfg=");
+    gmsp_fmt_hex64(&f, res->nxp_mfg_id);
+    gmsp_fmt_puts(&f, " rsp=");
+    gmsp_fmt_hex_bytes(&f, res->rsp, res->rsp_len);
+    gmsp_fmt_puts(&f, " ntf=");
+    gmsp_fmt_hex_bytes(&f, res->ntf, res->ntf_len);
+    gmsp_fmt_puts(&f, " wr(gcc=");
+    gmsp_fmt_u64(&f, res->writes_gcc);
+    gmsp_fmt_puts(&f, ",tlmm=");
+    gmsp_fmt_u64(&f, res->writes_tlmm);
+    gmsp_fmt_puts(&f, ",se0=");
+    gmsp_fmt_u64(&f, res->writes_se0);
+    gmsp_fmt_puts(&f, ") restored=");
+    gmsp_fmt_u64(&f, res->restore_failed ? 0u : 1u);
+    return gmsp_fmt_finish(&f);
+}
+
+/* Freestanding single-line formatter for opt-in platform.vpu.probe. */
+static inline size_t giulia_media_vpu_format_probe(
+    const struct gmsp_vpu_probe_result *res, char *buf, size_t cap)
+{
+    struct gmsp_fmt f;
+    f.buf = buf;
+    f.cap = cap;
+    f.len = 0u;
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    if (!res) {
+        gmsp_fmt_puts(&f, "GIULIA VPU: probe error=null");
+        return gmsp_fmt_finish(&f);
+    }
+    gmsp_fmt_puts(&f, "GIULIA VPU: probe rc=");
+    gmsp_fmt_i32(&f, res->rc);
+    gmsp_fmt_puts(&f, " step=");
+    gmsp_fmt_u64(&f, res->step_failed);
+    gmsp_fmt_puts(&f, " vcc=");
+    gmsp_fmt_u64(&f, res->videocc_probed);
+    gmsp_fmt_puts(&f, " mvs0c(on=");
+    gmsp_fmt_u64(&f, res->mvs0c_gdsc_on);
+    gmsp_fmt_puts(&f, ",rpmh=");
+    gmsp_fmt_u64(&f, res->mvs0c_requires_rpmh);
+    gmsp_fmt_puts(&f, ",clk=");
+    gmsp_fmt_u64(&f, res->mvs0c_clk_on);
+    gmsp_fmt_puts(&f, ",gdscr=");
+    gmsp_fmt_hex64(&f, res->mvs0c_gdscr_before);
+    gmsp_fmt_puts(&f, ") mvs0_gdscr=");
+    gmsp_fmt_hex64(&f, res->mvs0_gdscr);
+    gmsp_fmt_puts(&f, " iris(ok=");
+    gmsp_fmt_u64(&f, res->iris_probed);
+    gmsp_fmt_puts(&f, ",ver=");
+    if (res->iris_probed) {
+        gmsp_fmt_hex64(&f, res->iris_hw_version);
+    } else {
+        gmsp_fmt_putc(&f, '-');
+    }
+    gmsp_fmt_puts(&f, ",ctrl=");
+    gmsp_fmt_hex64(&f, res->iris_ctrl_status);
+    gmsp_fmt_puts(&f, ",tz=");
+    gmsp_fmt_hex64(&f, res->iris_wrap_tz_cpu);
+    gmsp_fmt_puts(&f, ") wr(gcc=");
+    gmsp_fmt_u64(&f, res->writes_gcc);
+    gmsp_fmt_puts(&f, ",vcc=");
+    gmsp_fmt_u64(&f, res->writes_videocc);
+    gmsp_fmt_puts(&f, ",iris=");
+    gmsp_fmt_u64(&f, res->writes_iris);
+    gmsp_fmt_puts(&f, ") restored=");
+    gmsp_fmt_u64(&f, res->restore_failed ? 0u : 1u);
     return gmsp_fmt_finish(&f);
 }
 

@@ -21,6 +21,7 @@ stubs = r'''
 #include <string>
 #include <vector>
 #include "giulia_display.h"
+#include "giulia_display_compositor.h"
 #include "giulia_display_power.h"
 #include "giulia_display_dpu.h"
 
@@ -271,6 +272,7 @@ public:
     vm_offset_t fDpuGcc = 0, fDpuDispcc = 0, fDpuMdss = 0;
     struct gdp_state fDisplayPower = {};
     struct gdpu_zc_state fDpuZc = {};
+    struct gcomp_state *fComp = nullptr;
     IOMemoryDescriptor *fDpuSlotMem[GDPU_ZC_SLOT_COUNT] = {};
     IOMemoryMap *fDpuSlotMap[GDPU_ZC_SLOT_COUNT] = {};
     uintptr_t fDpuSlotVa[GDPU_ZC_SLOT_COUNT] = {};
@@ -417,8 +419,19 @@ int main() {
     mock_wcomb_calls = 0;
     mock_wcomb_fail_slot = 99u;
     AppleCLCD *fb3 = new AppleCLCD();
+    struct gcomp_state comp3;
+    gcomp_state_init(&comp3);
+    comp3.slot_valid[0] = 1u;
+    comp3.slot_gen[0] = 7ULL;
+    comp3.stats.layers_composited = 12ULL;
+    comp3.stats.w30r_frames = 3ULL;
+    comp3.stats.yuv_frames = 2ULL;
+    comp3.stats.dirty_skips = 4ULL;
+    comp3.stats.full_blits = 5ULL;
+    fb3->fComp = &comp3;
     fb3->fPixels = (uintptr_t)mock_slot_mem[0].data();
     fb3->startBacklight();
+    assert(fb3->dpuStatus() == 1); /* logs compositor stats without touching lock DAG */
     assert(mock_wcomb_calls == 2); /* mapped slots 1 & 2 via ml_io_map_wcomb */
     assert(fb3->fDpuZc.opt_in == 1u && fb3->fDpuZc.ready == 1u && fb3->fDpuZc.fallback_active == 0u);
     assert(fb3->props["GiuliaDpuZeroCopyOptIn"] == kOSBooleanTrue);
@@ -461,8 +474,12 @@ int main() {
     }
 
     /* COM7 display.dpu.flip (dpuFlipTest) retries aborted slot 2, copies live displayed slot 1, and flips */
+    comp3.slot_valid[1] = 1u;
+    comp3.slot_gen[1] = 9ULL;
+    comp3.slot_dirty[1] = gcomp_rect_zero();
     assert(fb3->dpuFlipTest() == 1);
     assert(fb3->fDpuZc.flips == 5ULL && fb3->fDpuZc.active_slot == 2u);
+    assert(comp3.slot_valid[2] == 1u && comp3.slot_gen[2] == 9ULL); /* synced from slot 1 */
     assert(mock_slot_mem[2][0] == 0xa0000003u); /* copied from active slot 1 */
     assert(fb3->fPixels == (uintptr_t)mock_slot_mem[2].data());
     /* Flip once more via COM7 -> rotates cleanly 2 -> 0 */

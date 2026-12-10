@@ -29,17 +29,21 @@ class Wave4ABatteryIdleTests(unittest.TestCase):
         spec.loader.exec_module(mod)
         self.assertGreater(mod.validate(ROOT), 140)
 
-    def test_zero_floating_point_and_zero_pmic_writer_in_battery(self):
+    def test_zero_floating_point_and_optin_pmic_writer_gating(self):
         for rel in WAVE4A_KERNEL_FILES:
             code = strip_comments((ROOT / rel).read_text(encoding='utf-8'))
             self.assertNotRegex(code, r'\b(float|double)\b', rel)
             self.assertNotIn('%f', code, rel)
 
-        # Battery driver must NEVER map or reference the SPMI writer channel space (0x0c500000).
-        for rel in ('ios16/platform/giulia_battery.h', 'ios16/platform/GiuliaBatteryPowerSource.cpp'):
-            code = strip_comments((ROOT / rel).read_text(encoding='utf-8'))
-            self.assertNotIn('0x0c500000', code.lower(), rel)
-            self.assertNotIn('0xc500000', code.lower(), rel)
+        # Default battery path MUST stay strictly read-only (writes=0): opt-in oneshot defaults to 0
+        # and every SPMI writer transaction is strictly EE0-ownership + writer_poisoned gated.
+        bat_h = strip_comments((ROOT / 'ios16/platform/giulia_battery.h').read_text(encoding='utf-8'))
+        bat_cpp = strip_comments((ROOT / 'ios16/platform/GiuliaBatteryPowerSource.cpp').read_text(encoding='utf-8'))
+        self.assertIn('int oneshot_en = 0;', bat_cpp)
+        self.assertIn('giulia_battery_adc_oneshot', bat_cpp)
+        self.assertIn('fAdcOneshotEnabled ? &wio : NULL', bat_cpp)
+        self.assertIn('gbat_spmi_verify_ee0(io, ch)', bat_h)
+        self.assertIn('s->adc_diag.writer_poisoned', bat_h)
 
     def test_gunyah_non_writeback_mmio_inline_asm(self):
         for rel in ('ios16/platform/GiuliaBatteryPowerSource.cpp', 'ios16/platform/giulia_platform_cpufreq.c'):

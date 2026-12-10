@@ -111,7 +111,12 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
     haptics = kernel_source((root/'ios16/platform/giulia_platform_haptics.inc').read_text()).replace(
         '/* GIULIA_HAPTICS_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/platform/giulia_platform_haptics.h').read_text()).replace('#include <stdint.h>\n', ''))
+    bt_fw = (kernel_source((root/'ios16/common/giulia_sha256.h').read_text()) + '\n' +
+             kernel_source((root/'ios16/bt/giulia_bt_firmware.h').read_text()).replace(
+                 '#ifndef GIULIA_WIFI_SHA256_H\n#include "giulia_sha256.h"\n#endif\n', ''))
     bt = kernel_source((root/'ios16/bt/giulia_bt.inc').read_text()).replace(
+        '/* GIULIA_BT_FW_CORE is embedded here by the profile generator. */',
+        bt_fw).replace(
         '/* GIULIA_BT_UART_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/bt/giulia_bt_geni_uart.h').read_text())).replace(
         '/* GIULIA_BT_HCI_CORE is embedded here by the profile generator. */',
@@ -139,7 +144,7 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
             kernel_source((root / 'ios16/terminal/giulia_terminal.inc').read_text()))
     if audio:
         code = code.replace('audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0',
-                            'audio=audio.status,audio.map,audio.preflight,audio.start,audio.stop,audio.test runtime=1 provider_required=1 hardware_verified=0')
+                            'audio=audio.status,audio.map,audio.amp.probe,audio.adsp.status,audio.adsp.start,audio.adsp.stop,audio.preflight,audio.start,audio.stop,audio.test runtime=1 provider_required=1 hardware_verified=0')
     if modem:
         code='extern int giulia_modem_terminal(const char *);\n'+code
         code=code.replace('    if(gaudio_command(cmd))return 1;',
@@ -183,15 +188,16 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
     # Keep ping/sample/status adjacent: the complete-boot-log patch uses them
     # as context when it extends the status response later in the GUI profile.
     edit(usb, '    else if (!strcmp(u.command,"ping"))',
+         '    else if (giulia_usb_ncm_command(u.command)) {}\n'
          '    else if (giulia_terminal_command(u.command)) {}\n'
          '    else if (!strcmp(u.command,"ping"))')
     edit(usb, 'commands help status ping replay',
-         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
-         + ' keys.status power.status battery.status idle.status slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip'
-         + (' audio.preflight audio.start audio.stop audio.test' if audio else ''))
+         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe bt.start bt.scan bt.stop screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
+         + ' keys.status power.status battery.status idle.status idle.ret.probe slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip usb.ncm.status usb.ncm.txtest usb.ncm.ping usb.ncm.ipv4'
+         + (' audio.adsp.status audio.adsp.start audio.adsp.stop audio.preflight audio.start audio.stop audio.test' if audio else ''))
     if modem:
         edit(usb, 'audio.status audio.map',
-             'audio.status audio.map modem.status modem.start modem.stop modem.suspend modem.resume')
+             'audio.status audio.map modem.status modem.start modem.stop modem.suspend modem.resume modem.mpss.status modem.mpss.start modem.mpss.stop')
     edit(usb, '; queries only', '; shell/MMIO require development boot args')
     edit(usb, '(read only)', '(development protocol 2)')
     edit(usb, 'RAM log and read-only commands', 'RAM log and protocol 2 terminal')

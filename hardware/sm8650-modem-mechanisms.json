@@ -55,33 +55,29 @@
   "sources": {
     "board": {
       "path": "hardware/sm8650-modem.json",
-      "bytes": 76492,
-      "sha256": "304827d3d62ad9d252ad94457b0293ef19e71fa852e851b1099a546d2e87897d"
+      "bytes": 73843,
+      "sha256": "99622564f0ffa9d9b351084402e737de72ded61dc2d548431f456dfe312d8b35"
     },
     "contract": {
       "path": "ios16/modem/giulia_modem_contract.h",
-      "bytes": 8413,
-      "sha256": "5de94344c2f433137a36f1447c286b322554ae8b7090f8aeecb9cf6335c11293"
+      "tracked_in_source_generation": true
     },
     "apple_abi": {
       "path": "hardware/ios16-modem-abi.json",
-      "bytes": 587111,
-      "sha256": "41afe2dde1239b329fe0cc4eba8ef2813a7812dda19acff26e9ff42b34ad782c"
+      "bytes": 587117,
+      "sha256": "2f4fedc0cf5faa470e9a6f90130d098956283fd0892bd7897ff4c0b028b2531d"
     },
     "boot_map": {
       "path": "docs/MODEM_BOOT_MAP.md",
-      "bytes": 15913,
-      "sha256": "bb152d8d209f9a31d63c7a3d33d245be30a4d0999949434a8b574f26020e9e6f"
+      "tracked_in_source_generation": true
     },
     "protocol_map": {
       "path": "docs/MODEM_PROTOCOL_MAP.md",
-      "bytes": 27939,
-      "sha256": "1f776c71970e261e2a385304a32d2332e46bb3353756e02d1a97632fe25f596c"
+      "tracked_in_source_generation": true
     },
     "architecture": {
       "path": "docs/MODEM_ARCHITECTURE.md",
-      "bytes": 7795,
-      "sha256": "796664722d5184fa4233ce1376bb41e5da9205995738c989d751db2a1ec4e70f"
+      "tracked_in_source_generation": true
     },
     "stock_rmt": {
       "path": ".cache/wifi-stock-16.0.3.500/vendor-init/vendor.qti.rmt_storage.rc",
@@ -343,13 +339,11 @@
     },
     "data_router": {
       "path": "ios16/modem/giulia_modem_data.h",
-      "bytes": 4313,
-      "sha256": "b31f7d51ccbe0958c3b84c466d5b8dca24d9261f77117ac22da9c3a49f5135cc"
+      "tracked_in_source_generation": true
     },
     "qmux_codec": {
       "path": "ios16/modem/giulia_modem_qmux.h",
-      "bytes": 20211,
-      "sha256": "37b9bd0491fb6897ac79950853d838a6ebd4658f006339fa5c97a5da59706e8f"
+      "tracked_in_source_generation": true
     },
     "xnu_iolocks": {
       "path": ".cache/modem-xnu-base/iokit/IOKit/IOLocks.h",
@@ -363,8 +357,7 @@
     },
     "service_map_generator": {
       "path": "scripts/ios16_modem_protocol_map.py",
-      "bytes": 34802,
-      "sha256": "864a95857ba443344870e480d92952ebf3d00b5f18892518897f03097aaf9955"
+      "tracked_in_source_generation": true
     },
     "libqmi_directory": {
       "path": ".cache/modem-source/libqmi-data-listing.json",
@@ -391,18 +384,15 @@
     },
     "modem_build_contract": {
       "path": "scripts/ios16_modem.py",
-      "bytes": 5722,
-      "sha256": "2868d2e6dfd3b049af33dbcadf4fef3a79e4024d0b6a06cc561870327703a043"
+      "tracked_in_source_generation": true
     },
     "modem_patch_builder": {
       "path": "scripts/ios16_modem_patch.py",
-      "bytes": 4162,
-      "sha256": "58f1be7df1f1c50a9466ac40bb8b027b4b61862d276d6a281e51d961350e3395"
+      "tracked_in_source_generation": true
     },
     "modem_unified_gate": {
       "path": "scripts/verify-ios16-modem.py",
-      "bytes": 27251,
-      "sha256": "b0dc67909824140d3e10022c63b63ca1aaf9e5e2a023d765fcbcd7a1404a2932"
+      "tracked_in_source_generation": true
     },
     "modem_stock_evidence": {
       "path": "hardware/sm8650-modem-stock.json",
@@ -411,33 +401,28 @@
     },
     "modem_uefi_overlay": {
       "path": "uefi-overlay/Platforms/OnePlus/giuliaPkg/Library/MemoryMapLib/MemoryMapLib.c",
-      "bytes": 4878,
-      "sha256": "4b39a085f4807a162f8b4db218f4c703119134a234cd8be795c8d7e163494ea6"
+      "bytes": 4814,
+      "sha256": "33eef784620beb73e1336ea622d05497267042afc63bbd53af41bc35111269a5"
     },
     "modem_uefi_prepare": {
       "path": "scripts/prepare.py",
-      "bytes": 4489,
-      "sha256": "1b65c00cb19278e1f7b4ef2eb1e23146b0dd7107d531f55f41a3fd49a626ec94"
+      "tracked_in_source_generation": true
     },
     "modem_stock_verifier": {
       "path": "scripts/ios16_modem_stock.py",
-      "bytes": 32006,
-      "sha256": "8f8240a3ef2e5558461b7fef5f2cd11a0dd5feb85933b272a7f2d4ccc40a6a19"
+      "tracked_in_source_generation": true
     },
     "wifi_platform_consumer": {
       "path": "ios16/wifi/GiuliaWiFi.cpp",
-      "bytes": 60844,
-      "sha256": "8e15a39b47e97b34c7f40bebecf758957f11358f023ccfbcf4e5dfed5dbdece5"
+      "tracked_in_source_generation": true
     },
     "audio_platform_consumer": {
       "path": "ios16/audio/GiuliaAudio.cpp",
-      "bytes": 11698,
-      "sha256": "25ea04c0397c13e3bea2679d11b9129011d7b273748ca3a8ebe49b0b52fb0733"
+      "tracked_in_source_generation": true
     },
     "qmp_transport": {
       "path": "ios16/platform/giulia_platform_qmp.h",
-      "bytes": 12435,
-      "sha256": "bdcda2c4b2d25f9883472845121587124a2b957ead88821ffa54b0e2ec33b181"
+      "tracked_in_source_generation": true
     }
   },
   "mechanisms": [

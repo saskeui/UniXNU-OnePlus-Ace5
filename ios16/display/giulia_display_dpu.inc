@@ -684,8 +684,13 @@ void AppleCLCD::flushFrame(unsigned slot, bool zeroCopy, bool drew)
         if (slot != 0u && slot < GDPU_ZC_SLOT_COUNT && fDpuSlotVa[slot] != 0) {
             gd_stream_copy((void *)fDpuSlotVa[0], (const void *)fDpuSlotVa[slot],
                 (size_t)GDPU_ZC_FRAME_BYTES);
+            if (fComp != NULL) gcomp_sync_slot_from(fComp, 0u, slot);
+        } else if (fComp != NULL) {
+            gcomp_invalidate_slot(fComp, 0u);
         }
         fPixels = fDpuSlotVa[0];
+    } else if (fComp != NULL) {
+        gcomp_invalidate_all(fComp);
     }
     IOLog("GIULIA DPU ZC: fallback to slot0 rc=%d flips=%llu fallbacks=%llu active_slot=%u sspp_pa=%#x\n",
         rc, (unsigned long long)fDpuZc.flips, (unsigned long long)fDpuZc.fallbacks,
@@ -739,6 +744,7 @@ int AppleCLCD::dpuFlipTest()
         if (fPixels != 0 && fDpuSlotVa[next_slot] != fPixels) {
             gd_stream_copy((void *)fDpuSlotVa[next_slot], (const void *)fPixels,
                 (size_t)GDPU_ZC_FRAME_BYTES);
+            if (fComp != NULL) gcomp_sync_slot_from(fComp, next_slot, from_slot);
         }
         const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
             giulia_dpu_write, giulia_dpu_sleep_ms, giulia_dpu_now_us };
@@ -797,11 +803,14 @@ int AppleCLCD::dpuStatus()
     }
     struct gdpu_telemetry t;
     struct gdpu_zc_state zc_snap;
+    struct gcomp_stats comp_snap;
     gdpu_zero(&zc_snap, (unsigned)sizeof(zc_snap));
+    gdpu_zero(&comp_snap, (unsigned)sizeof(comp_snap));
     IOLockLock(fDisplayPowerLock);
     if (fCaptureLock != NULL) {
         IOLockLock(fCaptureLock);
         zc_snap = fDpuZc;
+        if (fComp != NULL) comp_snap = fComp->stats;
         IOLockUnlock(fCaptureLock);
     }
     const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
@@ -847,6 +856,13 @@ int AppleCLCD::dpuStatus()
         zc_snap.opt_in, zc_snap.ready, zc_snap.fallback_active, zc_snap.active_slot,
         zc_snap.active_sspp_pa ? zc_snap.active_sspp_pa : GDPU_SPLASH_PHYS,
         (unsigned long long)zc_snap.flips, (unsigned long long)zc_snap.fallbacks);
+    IOLog("GIULIA DPU: compositor layers_composited=%llu yuv_frames=%llu w30r_frames=%llu dirty_skips=%llu full_blits=%llu partial_blits=%llu\n",
+        (unsigned long long)comp_snap.layers_composited,
+        (unsigned long long)comp_snap.yuv_frames,
+        (unsigned long long)comp_snap.w30r_frames,
+        (unsigned long long)comp_snap.dirty_skips,
+        (unsigned long long)comp_snap.full_blits,
+        (unsigned long long)comp_snap.partial_blits);
     return 1;
 }
 

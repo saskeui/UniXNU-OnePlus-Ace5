@@ -89,64 +89,17 @@ def display_power_patch(profile, repository):
                 '\tfVsync->setTimeoutUS(fVsyncUS);\n')
     new=replace(new,'\tgiulia_screen_register(this);\n\tregisterService();\n',
                 '\tgiulia_screen_register(this);\n\tregisterService();\n\tstartBacklight();\n')
-    new=replace(new,'\tIOLockLock(fCaptureLock);\n\tuint32_t mask',
+    new=replace(new,'\tIOLockLock(fCaptureLock);\n\tif (!fConsolePaused)',
                 '\tIOLockLock(fCaptureLock);\n'
-                '\tif(fDisplayPowerOff){IOLockUnlock(fCaptureLock);return;}\n\tuint32_t mask')
-    new=replace(new,'\tfor (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {\n',
+                '\tif(fDisplayPowerOff){IOLockUnlock(fCaptureLock);return;}\n\tif (!fConsolePaused)')
+    new=replace(new,'\t(void)presentComposite(rec, 0u, 0u, fPixels);\n'
+                '\tIOLockUnlock(fCaptureLock);\n}\n\nbool\nIOMobileFramebufferUserClient::initWithTask',
                 '\tunsigned frameSlot = 0u;\n'
-                '\tbool zeroCopy = false, frameDrew = false, frameSeeded = false;\n'
+                '\tbool zeroCopy = false;\n'
+                '\tunsigned activeSlot = fDpuZc.active_slot < GCOMP_MAX_SLOTS ? fDpuZc.active_slot : 0u;\n'
                 '\tuintptr_t frameTarget = beginFrameTarget(&frameSlot, &zeroCopy);\n'
-                '\tfor (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {\n')
-    new=replace(new,
-                '\t\tif (address && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&\n'
-                '\t\t    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->memory) {\n'
-                '\t\t\tstruct gd_rect source = { sx, sy, sw, sh }, destination = { dx, dy, w, h };\n'
-                '\t\t\tif (fPlan != NULL && fStripeLines != NULL) {\n'
-                '\t\t\t\tif (gd_present_prepare(fPlan, (void *)fPixels, (size_t)fRowBytes * fHeight,\n'
-                '\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,\n'
-                '\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination) && fPlan->valid) {\n'
-                '\t\t\t\t\tpresentPlan(fPlan);\n'
-                '\t\t\t\t}\n'
-                '\t\t\t} else {\n'
-                '\t\t\t\t(void)gd_present((void *)fPixels, (size_t)fRowBytes * fHeight,\n'
-                '\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,\n'
-                '\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination);\n'
-                '\t\t\t}\n'
-                '\t\t}\n',
-                '\t\tif (address && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&\n'
-                '\t\t    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->memory && frameTarget != 0) {\n'
-                '\t\t\tstruct gd_rect source = { sx, sy, sw, sh }, destination = { dx, dy, w, h };\n'
-                '\t\t\tif (fPlan != NULL && fStripeLines != NULL) {\n'
-                '\t\t\t\tif (gd_present_prepare(fPlan, (void *)frameTarget, (size_t)fRowBytes * fHeight,\n'
-                '\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,\n'
-                '\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination) && fPlan->valid) {\n'
-                '\t\t\t\t\tif (zeroCopy && !frameSeeded) {\n'
-                '\t\t\t\t\t\tbool fullCover = (fPlan->x0 == 0u && fPlan->x1 == GD_WIDTH &&\n'
-                '\t\t\t\t\t\t    fPlan->y0 == 0u && fPlan->y1 == GD_HEIGHT);\n'
-                '\t\t\t\t\t\tif (!fullCover && fPixels != 0 && frameTarget != fPixels) {\n'
-                '\t\t\t\t\t\t\tgd_stream_copy((void *)frameTarget, (const void *)fPixels,\n'
-                '\t\t\t\t\t\t\t    (size_t)GDPU_ZC_FRAME_BYTES);\n'
-                '\t\t\t\t\t\t}\n'
-                '\t\t\t\t\t\tframeSeeded = true;\n'
-                '\t\t\t\t\t}\n'
-                '\t\t\t\t\tpresentPlanTo(fPlan, (void *)frameTarget);\n'
-                '\t\t\t\t\tframeDrew = true;\n'
-                '\t\t\t\t}\n'
-                '\t\t\t} else {\n'
-                '\t\t\t\tif (zeroCopy && !frameSeeded && fPixels != 0 && frameTarget != fPixels) {\n'
-                '\t\t\t\t\tgd_stream_copy((void *)frameTarget, (const void *)fPixels,\n'
-                '\t\t\t\t\t    (size_t)GDPU_ZC_FRAME_BYTES);\n'
-                '\t\t\t\t\tframeSeeded = true;\n'
-                '\t\t\t\t}\n'
-                '\t\t\t\tif (gd_present((void *)frameTarget, (size_t)fRowBytes * fHeight,\n'
-                '\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,\n'
-                '\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination)) {\n'
-                '\t\t\t\t\tframeDrew = true;\n'
-                '\t\t\t\t}\n'
-                '\t\t\t}\n'
-                '\t\t}\n')
-    new=replace(new,'\n\tIOLockUnlock(fCaptureLock);\n}\n\nbool\nIOMobileFramebufferUserClient::initWithTask',
-                '\n\tflushFrame(frameSlot, zeroCopy, frameDrew);\n'
+                '\tbool frameDrew = presentComposite(rec, frameSlot, activeSlot, frameTarget);\n'
+                '\tflushFrame(frameSlot, zeroCopy, frameDrew);\n'
                 '\tIOLockUnlock(fCaptureLock);\n}\n\nbool\nIOMobileFramebufferUserClient::initWithTask')
     new=replace(new,'\tcase kSweetFBSwapWait:\n\tdefault:',
                 '\tcase kSweetFBRequestPowerChange:\n'

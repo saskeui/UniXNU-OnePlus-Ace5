@@ -394,6 +394,7 @@ struct gbt_uart_state {
     uint8_t  rx_stash[4];
     unsigned rx_stash_pos, rx_stash_len;
     uint32_t last_m_irq, last_s_irq;
+    uint32_t rx_overflows;
     uint64_t tx_bytes, rx_bytes;
     int error;
 };
@@ -1337,6 +1338,19 @@ static inline int gbt_uart_tx(const struct gbt_uart_io *io, struct gbt_uart_stat
             }
         }
 
+        if (sent == len && !(irq & GBT_M_CMD_DONE_EN)) {
+            uint32_t irq2 = io->read(io->context, GBT_SPACE_UART_SE, GBT_GENI_M_IRQ_STATUS);
+            if (irq2 != 0xffffffffu) {
+                s->last_m_irq = irq2;
+                irq = irq2;
+                if (irq & GBT_M_TX_ERR_MASK) {
+                    (void)gbt_uart_abort_seq(io, GBT_GENI_M_CMD_CTRL, GBT_GENI_M_CMD_ACTIVE,
+                                             GBT_GENI_M_IRQ_CLEAR);
+                    return (s->error = GBT_UART_IO);
+                }
+            }
+        }
+
         if (irq & GBT_M_CMD_DONE_EN) {
             io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_M_IRQ_CLEAR, irq);
             if (sent != len) return (s->error = GBT_UART_IO);
@@ -1379,9 +1393,12 @@ static inline int gbt_uart_rx_poll(const struct gbt_uart_io *io, struct gbt_uart
         if (!words) {
             uint32_t sirq = io->read(io->context, GBT_SPACE_UART_SE, GBT_GENI_S_IRQ_STATUS);
             s->last_s_irq = sirq;
-            if (sirq != 0xffffffffu && (sirq & (GBT_S_RX_FIFO_WM_EN | GBT_S_RX_FIFO_LAST_EN))) {
-                io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_S_IRQ_CLEAR,
-                          sirq & (GBT_S_RX_FIFO_WM_EN | GBT_S_RX_FIFO_LAST_EN));
+            if (sirq != 0xffffffffu) {
+                if (sirq & (GBT_S_RX_FIFO_WR_ERR_EN | GBT_S_CMD_OVERRUN_EN))
+                    s->rx_overflows++;
+                uint32_t clr = sirq & (GBT_S_RX_FIFO_WM_EN | GBT_S_RX_FIFO_LAST_EN |
+                                       GBT_S_RX_FIFO_WR_ERR_EN | GBT_S_CMD_OVERRUN_EN);
+                if (clr) io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_S_IRQ_CLEAR, clr);
             }
             break;
         }

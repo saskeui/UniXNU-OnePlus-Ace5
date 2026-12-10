@@ -104,6 +104,10 @@
  */
 #define GUSBNCM_DEFAULT_DEV_MAC_INIT    { 0x02u, 0x47u, 0x49u, 0x55u, 0x4cu, 0x01u }
 #define GUSBNCM_DEFAULT_HOST_MAC_INIT   { 0x02u, 0x47u, 0x49u, 0x55u, 0x4cu, 0x02u }
+#define GUSBNCM_DEFAULT_IPV4            0x0a4d0002u /* 10.77.0.2 (host byte order) */
+#define GUSBNCM_ETH_MIN_WIRE_LEN        60u         /* IEEE 802.3 min frame without FCS */
+#define GUSBNCM_ETHERTYPE_IPV4          0x0800u
+#define GUSBNCM_ETHERTYPE_ARP           0x0806u
 
 /* Lock-free SPSC Ethernet frame ring bounds (zero heap, cache-safe) */
 #define GUSBNCM_RING_SLOTS              64u
@@ -1331,5 +1335,273 @@ static inline int gusbncm_validate_composite_config_desc(const uint8_t *buf, siz
         return GUSBNCM_EFORMAT;
     }
     return GUSBNCM_OK;
+}
+
+static inline uint16_t gusbncm_get_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t gusbncm_get_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+
+static inline void gusbncm_put_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)((v >> 8) & 0xffu);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
+static inline void gusbncm_put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)((v >> 24) & 0xffu);
+    p[1] = (uint8_t)((v >> 16) & 0xffu);
+    p[2] = (uint8_t)((v >> 8) & 0xffu);
+    p[3] = (uint8_t)(v & 0xffu);
+}
+
+/* RFC 1071 16-bit one's-complement Internet checksum (network byte order result). */
+static inline uint16_t gusbncm_inet_cksum(const uint8_t *buf, size_t len)
+{
+    uint32_t sum = 0u;
+    size_t i = 0u;
+    while (i + 1u < len) {
+        sum += (uint32_t)(((uint32_t)buf[i] << 8) | (uint32_t)buf[i + 1u]);
+        i += 2u;
+    }
+    if (i < len) {
+        sum += ((uint32_t)buf[i] << 8);
+    }
+    while ((sum >> 16) != 0u) {
+        sum = (sum & 0xffffu) + (sum >> 16);
+    }
+    return (uint16_t)(~sum & 0xffffu);
+}
+
+/* Parse strict unicast IPv4 dotted-quad "A.B.C.D" into host-order uint32_t.
+ * Rejects 0.x.x.x, 127.x.x.x, >=224.x.x.x (multicast/broadcast), leading zeros,
+ * and trailing garbage. Returns GUSBNCM_OK on success.
+ */
+static inline int gusbncm_parse_ipv4(const char *s, uint32_t *out_ipv4)
+{
+    if (!s || !out_ipv4) {
+        return GUSBNCM_EINVAL;
+    }
+    uint32_t octets[4] = { 0u, 0u, 0u, 0u };
+    const char *p = s;
+    for (unsigned idx = 0u; idx < 4u; idx++) {
+        if (*p < '0' || *p > '9') {
+            return GUSBNCM_EINVAL;
+        }
+        if (*p == '0' && p[1] >= '0' && p[1] <= '9') {
+            return GUSBNCM_EINVAL;
+        }
+        uint32_t val = 0u;
+        unsigned digits = 0u;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10u + (uint32_t)(*p - '0');
+            if (val > 255u) {
+                return GUSBNCM_EINVAL;
+            }
+            p++;
+            digits++;
+        }
+        if (digits == 0u) {
+            return GUSBNCM_EINVAL;
+        }
+        octets[idx] = val;
+        if (idx < 3u) {
+            if (*p != '.') {
+                return GUSBNCM_EINVAL;
+            }
+            p++;
+        }
+    }
+    if (*p != '\0') {
+        return GUSBNCM_EINVAL;
+    }
+    if (octets[0] == 0u || octets[0] == 127u || octets[0] >= 224u) {
+        return GUSBNCM_EINVAL;
+    }
+    *out_ipv4 = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+    return GUSBNCM_OK;
+}
+
+/* Build a 60-byte RFC 5227 Gratuitous ARP Announcement Ethernet frame. */
+static inline int gusbncm_build_gratuitous_arp(const uint8_t dev_mac[6],
+    uint32_t local_ipv4, uint8_t *out, size_t cap, size_t *len_out)
+{
+    if (!dev_mac || !out || !len_out || cap < GUSBNCM_ETH_MIN_WIRE_LEN || local_ipv4 == 0u) {
+        return GUSBNCM_EINVAL;
+    }
+    gusbncm_zero(out, GUSBNCM_ETH_MIN_WIRE_LEN);
+    /* Ethernet header: Broadcast dst, dev_mac src, ARP 0x0806 */
+    for (unsigned i = 0u; i < 6u; i++) {
+        out[i] = 0xffu;
+    }
+    gusbncm_copy(out + 6u, dev_mac, 6u);
+    gusbncm_put_be16(out + 12u, GUSBNCM_ETHERTYPE_ARP);
+    /* ARP payload (28 B): Ethernet(1) / IPv4(0x0800) / HLEN=6 / PLEN=4 / REQUEST(1) */
+    gusbncm_put_be16(out + 14u, 1u);
+    gusbncm_put_be16(out + 16u, GUSBNCM_ETHERTYPE_IPV4);
+    out[18] = 6u;
+    out[19] = 4u;
+    gusbncm_put_be16(out + 20u, 1u);
+    gusbncm_copy(out + 22u, dev_mac, 6u);
+    gusbncm_put_be32(out + 28u, local_ipv4);
+    /* THA = 00:00:00:00:00:00, TPA = local_ipv4 (RFC 5227 announcement) */
+    gusbncm_put_be32(out + 38u, local_ipv4);
+    *len_out = GUSBNCM_ETH_MIN_WIRE_LEN;
+    return GUSBNCM_OK;
+}
+
+/* If `frame` is an RFC 826 ARP Request asking for `local_ipv4`, build a 60-byte
+ * unicast ARP Reply into `reply` and return 1. Otherwise return 0.
+ */
+static inline int gusbncm_handle_arp_request(const uint8_t dev_mac[6],
+    uint32_t local_ipv4, const uint8_t *frame, size_t len,
+    uint8_t *reply, size_t reply_cap, size_t *reply_len_out)
+{
+    if (!dev_mac || !frame || !reply || !reply_len_out ||
+        local_ipv4 == 0u || len < 42u || reply_cap < GUSBNCM_ETH_MIN_WIRE_LEN) {
+        return 0;
+    }
+    if (gusbncm_get_be16(frame + 12u) != GUSBNCM_ETHERTYPE_ARP) {
+        return 0;
+    }
+    if (gusbncm_get_be16(frame + 14u) != 1u ||
+        gusbncm_get_be16(frame + 16u) != GUSBNCM_ETHERTYPE_IPV4 ||
+        frame[18] != 6u || frame[19] != 4u ||
+        gusbncm_get_be16(frame + 20u) != 1u) {
+        return 0;
+    }
+    if (gusbncm_get_be32(frame + 38u) != local_ipv4) {
+        return 0;
+    }
+    /* Reject multicast/broadcast sender hardware address in ARP request. */
+    if ((frame[22] & 0x01u) != 0u) {
+        return 0;
+    }
+    const uint8_t *req_mac = frame + 22u;
+    uint32_t req_ip = gusbncm_get_be32(frame + 28u);
+
+    gusbncm_zero(reply, GUSBNCM_ETH_MIN_WIRE_LEN);
+    gusbncm_copy(reply + 0u, req_mac, 6u);
+    gusbncm_copy(reply + 6u, dev_mac, 6u);
+    gusbncm_put_be16(reply + 12u, GUSBNCM_ETHERTYPE_ARP);
+    gusbncm_put_be16(reply + 14u, 1u);
+    gusbncm_put_be16(reply + 16u, GUSBNCM_ETHERTYPE_IPV4);
+    reply[18] = 6u;
+    reply[19] = 4u;
+    gusbncm_put_be16(reply + 20u, 2u); /* ARP Reply */
+    gusbncm_copy(reply + 22u, dev_mac, 6u);
+    gusbncm_put_be32(reply + 28u, local_ipv4);
+    gusbncm_copy(reply + 32u, req_mac, 6u);
+    gusbncm_put_be32(reply + 38u, req_ip);
+    *reply_len_out = GUSBNCM_ETH_MIN_WIRE_LEN;
+    return 1;
+}
+
+/* If `frame` is a valid unicast IPv4 ICMP Echo Request addressed to `dev_mac`
+ * and `local_ipv4`, build a valid ICMP Echo Reply Ethernet frame into `reply`
+ * and return 1. Otherwise return 0.
+ */
+static inline int gusbncm_handle_icmp_echo(const uint8_t dev_mac[6],
+    uint32_t local_ipv4, const uint8_t *frame, size_t len,
+    uint8_t *reply, size_t reply_cap, size_t *reply_len_out)
+{
+    if (!dev_mac || !frame || !reply || !reply_len_out ||
+        local_ipv4 == 0u || len < 42u || len > GUSBNCM_ETH_MAX_LEN) {
+        return 0;
+    }
+    /* Must be unicast Ethernet frame addressed directly to dev_mac. */
+    for (unsigned i = 0u; i < 6u; i++) {
+        if (frame[i] != dev_mac[i]) {
+            return 0;
+        }
+    }
+    if ((frame[6] & 0x01u) != 0u) {
+        return 0;
+    }
+    if (gusbncm_get_be16(frame + 12u) != GUSBNCM_ETHERTYPE_IPV4) {
+        return 0;
+    }
+    const uint8_t *ip = frame + GUSBNCM_ETH_HDR_LEN;
+    uint8_t ver = (uint8_t)(ip[0] >> 4);
+    size_t ihl = (size_t)(ip[0] & 0x0fu) * 4u;
+    if (ver != 4u || ihl < 20u || GUSBNCM_ETH_HDR_LEN + ihl + 8u > len) {
+        return 0;
+    }
+    uint16_t ip_tot = gusbncm_get_be16(ip + 2u);
+    if ((size_t)ip_tot < ihl + 8u || GUSBNCM_ETH_HDR_LEN + (size_t)ip_tot > len) {
+        return 0;
+    }
+    /* Reject fragmented IPv4 packets (MF flag or non-zero fragment offset). */
+    uint16_t frag = gusbncm_get_be16(ip + 6u);
+    if ((frag & 0x3fffu) != 0u) {
+        return 0;
+    }
+    if (ip[9] != 1u) { /* IPPROTO_ICMP */
+        return 0;
+    }
+    if (gusbncm_get_be32(ip + 16u) != local_ipv4) {
+        return 0;
+    }
+    if (gusbncm_inet_cksum(ip, ihl) != 0u) {
+        return 0;
+    }
+
+    const uint8_t *icmp = ip + ihl;
+    size_t icmp_len = (size_t)ip_tot - ihl;
+    if (icmp[0] != 8u || icmp[1] != 0u) { /* Echo Request (type=8, code=0) */
+        return 0;
+    }
+    if (gusbncm_inet_cksum(icmp, icmp_len) != 0u) {
+        return 0;
+    }
+
+    size_t out_ip_tot = 20u + icmp_len;
+    size_t out_raw_len = GUSBNCM_ETH_HDR_LEN + out_ip_tot;
+    size_t out_wire_len = out_raw_len < GUSBNCM_ETH_MIN_WIRE_LEN
+        ? GUSBNCM_ETH_MIN_WIRE_LEN : out_raw_len;
+    if (out_wire_len > reply_cap || out_wire_len > GUSBNCM_ETH_MAX_LEN) {
+        return 0;
+    }
+
+    /* Ethernet header */
+    gusbncm_copy(reply + 0u, frame + 6u, 6u);
+    gusbncm_copy(reply + 6u, dev_mac, 6u);
+    gusbncm_put_be16(reply + 12u, GUSBNCM_ETHERTYPE_IPV4);
+
+    /* Canonical 20-byte IPv4 header */
+    uint8_t *ip_out = reply + GUSBNCM_ETH_HDR_LEN;
+    ip_out[0] = 0x45u;
+    ip_out[1] = ip[1]; /* preserve DSCP/ECN */
+    gusbncm_put_be16(ip_out + 2u, (uint16_t)out_ip_tot);
+    ip_out[4] = ip[4];
+    ip_out[5] = ip[5];
+    gusbncm_put_be16(ip_out + 6u, 0x4000u); /* DF */
+    ip_out[8] = 64u;   /* TTL */
+    ip_out[9] = 1u;    /* ICMP */
+    gusbncm_put_be16(ip_out + 10u, 0u);
+    gusbncm_put_be32(ip_out + 12u, local_ipv4);
+    gusbncm_copy(ip_out + 16u, ip + 12u, 4u);
+    gusbncm_put_be16(ip_out + 10u, gusbncm_inet_cksum(ip_out, 20u));
+
+    /* ICMP Echo Reply (type=0, code=0) preserving id/seq/payload */
+    uint8_t *icmp_out = ip_out + 20u;
+    gusbncm_copy(icmp_out, icmp, icmp_len);
+    icmp_out[0] = 0u;
+    icmp_out[1] = 0u;
+    gusbncm_put_be16(icmp_out + 2u, 0u);
+    gusbncm_put_be16(icmp_out + 2u, gusbncm_inet_cksum(icmp_out, icmp_len));
+
+    for (size_t i = out_raw_len; i < out_wire_len; i++) {
+        reply[i] = 0u;
+    }
+    *reply_len_out = out_wire_len;
+    return 1;
 }
 #endif

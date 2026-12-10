@@ -6,7 +6,7 @@ No compatibility copies are kept in the old flat source directory.
 from pathlib import Path
 import re
 
-MODULES = ('common', 'platform', 'audio', 'bt', 'display', 'gpu', 'keys', 'modem',
+MODULES = ('common', 'platform', 'audio', 'bt', 'camera', 'display', 'gpu', 'keys', 'media', 'modem',
            'slider', 'storage', 'terminal', 'touch', 'trust', 'wifi')
 SPECIAL = {
     'GiuliaAMFI.cpp': 'trust', 'giulia_trust_catalog.h': 'trust',
@@ -19,6 +19,8 @@ SPECIAL = {
     'giulia_log_bytes.h': 'common', 'giulia_scm.h': 'platform',
     'giulia_scm_pas_probe.h': 'platform',
     'giulia_media_sensors_probe.h': 'platform',
+    'giulia_iris_vpu_pas.h': 'media',
+    'giulia_camera_icp_pas.h': 'camera',
     'giulia_sandbox_ext.h': 'platform',
     'giulia_input_provider.h': 'common',
     'giulia_smmu.h': 'storage',

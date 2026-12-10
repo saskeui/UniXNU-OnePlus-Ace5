@@ -49,6 +49,7 @@
 #define GNCM_IF_UNIT_LAST       7u
 
 extern void giulia_usb_ncm_status(void);
+extern int giulia_usb_ncm_command(const char *cmd);
 
 static const unsigned gncm_slot_ep[GNCM_EP_SLOTS] = {
     GNCM_EP_OUT, GNCM_EP_IN, GNCM_EP_INT
@@ -69,6 +70,13 @@ static int gncm_bootarg_enabled(void)
     int enabled = 0;
     PE_parse_boot_argn("giulia_usb_ncm", &enabled, sizeof(enabled));
     return enabled == 1;
+}
+
+static int gncm_debug_enabled(void)
+{
+    int dbg = 0;
+    PE_parse_boot_argn("giulia_debug", &dbg, sizeof(dbg));
+    return dbg == 1;
 }
 
 static void gncm_sync_pa(uint64_t pa, unsigned len)
@@ -130,6 +138,10 @@ static struct {
     uint64_t rx_ntb_ok;
     uint64_t tx_drops;
     uint64_t rx_errors;
+    uint64_t arp_replies;
+    uint64_t icmp_replies;
+    uint32_t local_ipv4;
+    unsigned responder_enabled;
     unsigned resource[GNCM_EP_SLOTS];
     unsigned requested[GNCM_EP_SLOTS];
     unsigned busy[GNCM_EP_SLOTS];
@@ -142,6 +154,9 @@ static struct {
     unsigned stopping;
     unsigned net_started;
     unsigned notify_mask;
+    unsigned int_inflight_kind;
+    unsigned speed_notified;
+    unsigned notify_cnt;
     unsigned tx_zlp_pending;
     unsigned if_unit;
     uint16_t tx_seq;
@@ -151,6 +166,7 @@ static struct {
     uint16_t ep0_idx;
     uint16_t ep0_len;
     uint8_t dev_mac[6];
+    uint8_t reply_buf[GUSBNCM_RING_FRAME_CAP];
     char ifname[16];
     int net_wake;
 } gncm;
@@ -267,6 +283,9 @@ static void gncm_end_ep(unsigned slot)
         (void)gncm_epcmd(ep, END | FORCE_REMOVE | (gncm.resource[slot] << 16), 0u, 0u, 0u);
     }
     gncm.busy[slot] = 0u;
+    if (slot == GNCM_SLOT_INT) {
+        gncm.int_inflight_kind = 0u;
+    }
 }
 
 static void gncm_rx_arm(void)
@@ -309,6 +328,8 @@ static void gncm_init_dma(unsigned width)
     static const uint8_t dev_mac[6] = GUSBNCM_DEFAULT_DEV_MAC_INIT;
     gusbncm_config_default(&gncm.cfg);
     gusbncm_copy(gncm.dev_mac, dev_mac, 6u);
+    gncm.local_ipv4 = GUSBNCM_DEFAULT_IPV4;
+    gncm.responder_enabled = 0u;
     gusbncm_ring_reset(&gncm.rx_ring);
     gusbncm_ring_reset(&gncm.tx_ring);
     gncm.ctl_dma = ctl_va;
@@ -340,6 +361,8 @@ static void gncm_stop_all(void)
     gncm.ep0_out_pending = 0u;
     gncm.tx_zlp_pending = 0u;
     gncm.notify_mask = 0u;
+    gncm.int_inflight_kind = 0u;
+    __atomic_store_n(&gncm.speed_notified, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gncm.altsetting, 0u, __ATOMIC_RELEASE);
     uint32_t drained = gusbncm_ring_drain(&gncm.tx_ring);
     if (drained != 0u) {
@@ -383,6 +406,8 @@ static uint32_t gncm_configure(unsigned mps)
     gncm.tx_zlp_pending = 0u;
     gncm.tx_seq = 0u;
     gncm.notify_mask = 0u;
+    gncm.int_inflight_kind = 0u;
+    __atomic_store_n(&gncm.speed_notified, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gncm.altsetting, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gncm.link_up, 0u, __ATOMIC_RELEASE);
     printf("GIULIA NCM: CDC-NCM configured (bulk MPS %u, IF 3 alt 0 idle)\n", bulk_mps);
@@ -410,6 +435,7 @@ static int gncm_set_altsetting(unsigned alt)
             __atomic_fetch_add(&gncm.tx_drops, (uint64_t)drained, __ATOMIC_RELAXED);
         }
         __atomic_store_n(&gncm.altsetting, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gncm.speed_notified, 0u, __ATOMIC_RELEASE);
         unsigned was_up = __atomic_exchange_n(&gncm.link_up, 0u, __ATOMIC_ACQ_REL);
         if (was_up != 0u) {
             gncm.notify_mask = GNCM_NOTIFY_LINK_DOWN;
@@ -421,7 +447,10 @@ static int gncm_set_altsetting(unsigned alt)
     }
 
     /* Alt 1: reset DATA0 toggles via DEPCFG(INIT) without re-allocating resources,
-     * enable Bulk OUT/IN in DALEPENA, arm RX, and announce link + speed on INT IN.
+     * enable Bulk OUT/IN in DALEPENA, arm RX, and announce speed BEFORE link-up
+     * on INT IN (Windows UsbNcm.sys caches m_TxLinkSpeed/m_RxLinkSpeed on
+     * CONNECTION_SPEED_CHANGE and applies them in NetAdapterSetLinkState on
+     * NETWORK_CONNECTION(1); per USB CDC-NCM 1.0 sec. 7.2).
      */
     unsigned bulk_mps = gncm.cfg.usb_mps;
     if (gncm_epcmd(GNCM_EP_OUT, SET_CONFIG,
@@ -435,10 +464,11 @@ static int gncm_set_altsetting(unsigned alt)
     wr(DALEPENA, rd(DALEPENA) | GNCM_EP_MASK_DATA);
     gncm.tx_seq = 0u;
     gncm.stats.rx_seq_init = 0u;
+    __atomic_store_n(&gncm.speed_notified, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gncm.altsetting, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gncm.link_up, 1u, __ATOMIC_RELEASE);
     gncm_rx_arm();
-    gncm.notify_mask = GNCM_NOTIFY_LINK_UP | GNCM_NOTIFY_SPEED;
+    gncm.notify_mask = GNCM_NOTIFY_SPEED | GNCM_NOTIFY_LINK_UP;
     __atomic_store_n(&gncm.link_change_pending, 1u, __ATOMIC_RELEASE);
     gncm_wake_net();
     printf("GIULIA NCM: IF 3 alt=1 (bulk enabled, link up, %u Mbps)\n",
@@ -653,6 +683,20 @@ static int gncm_handle_ep_event(unsigned ep, unsigned type, unsigned status)
             gncm_rx_arm();
         } else if (slot == GNCM_SLOT_IN) {
             __atomic_fetch_add(&gncm.tx_drops, 1ULL, __ATOMIC_RELAXED);
+        } else if (slot == GNCM_SLOT_INT) {
+            gncm.int_inflight_kind = 0u;
+        }
+        return 1;
+    }
+
+    if (slot == GNCM_SLOT_INT) {
+        unsigned kind = gncm.int_inflight_kind;
+        gncm.int_inflight_kind = 0u;
+        __atomic_fetch_add(&gncm.notify_cnt, 1u, __ATOMIC_RELAXED);
+        if (kind == GNCM_NOTIFY_SPEED) {
+            __atomic_store_n(&gncm.speed_notified, 1u, __ATOMIC_RELEASE);
+        } else if (kind == GNCM_NOTIFY_LINK_DOWN) {
+            __atomic_store_n(&gncm.speed_notified, 0u, __ATOMIC_RELEASE);
         }
         return 1;
     }
@@ -703,7 +747,10 @@ static unsigned gncm_poll(void)
     }
     unsigned advanced = 0u;
 
-    /* Drain pending CDC-NCM Interrupt IN notifications on EP 9 (0x84). */
+    /* Drain pending CDC-NCM Interrupt IN notifications on EP 9 (0x84).
+     * Order matters for Windows UsbNcm.sys: CONNECTION_SPEED_CHANGE (0x2A)
+     * MUST precede NETWORK_CONNECTION(1) (0x00) so NetAdapterSetLinkState()
+     * reads the 480 Mbps bitrate instead of 0 bps. */
     if (!gncm.busy[GNCM_SLOT_INT] && gncm.notify_mask != 0u) {
         uint8_t *nbuf = (uint8_t *)(gncm.ctl_dma + GNCM_INT_BUF_OFF);
         uint64_t npa = gncm.ctl_pa + GNCM_INT_BUF_OFF;
@@ -711,12 +758,7 @@ static unsigned gncm_poll(void)
             gncm.notify_mask &= ~GNCM_NOTIFY_LINK_DOWN;
             (void)gusbncm_build_notify_link(GUSBNCM_IF_NCM_COMM, 0u, nbuf);
             if (gncm_transfer(GNCM_SLOT_INT, npa, GUSBNCM_NOTIFY_LINK_LEN) == 0) {
-                advanced = 1u;
-            }
-        } else if (gncm.notify_mask & GNCM_NOTIFY_LINK_UP) {
-            gncm.notify_mask &= ~GNCM_NOTIFY_LINK_UP;
-            (void)gusbncm_build_notify_link(GUSBNCM_IF_NCM_COMM, 1u, nbuf);
-            if (gncm_transfer(GNCM_SLOT_INT, npa, GUSBNCM_NOTIFY_LINK_LEN) == 0) {
+                gncm.int_inflight_kind = GNCM_NOTIFY_LINK_DOWN;
                 advanced = 1u;
             }
         } else if (gncm.notify_mask & GNCM_NOTIFY_SPEED) {
@@ -725,6 +767,14 @@ static unsigned gncm_poll(void)
                 ? GUSBNCM_HS_BITRATE_BPS : GUSBNCM_FS_BITRATE_BPS;
             (void)gusbncm_build_notify_speed(GUSBNCM_IF_NCM_COMM, bps, bps, nbuf);
             if (gncm_transfer(GNCM_SLOT_INT, npa, GUSBNCM_NOTIFY_SPEED_LEN) == 0) {
+                gncm.int_inflight_kind = GNCM_NOTIFY_SPEED;
+                advanced = 1u;
+            }
+        } else if (gncm.notify_mask & GNCM_NOTIFY_LINK_UP) {
+            gncm.notify_mask &= ~GNCM_NOTIFY_LINK_UP;
+            (void)gusbncm_build_notify_link(GUSBNCM_IF_NCM_COMM, 1u, nbuf);
+            if (gncm_transfer(GNCM_SLOT_INT, npa, GUSBNCM_NOTIFY_LINK_LEN) == 0) {
+                gncm.int_inflight_kind = GNCM_NOTIFY_LINK_UP;
                 advanced = 1u;
             }
         }
@@ -785,6 +835,30 @@ static unsigned gncm_poll(void)
     }
 
     return advanced;
+}
+
+/* Producer-serialized raw Ethernet frame enqueue onto TX SPSC ring (used by
+ * opt-in ARP/ICMP responder and usb.ncm.txtest; DWC3 consumer stays lock-free). */
+static errno_t gncm_enqueue_tx_frame(const uint8_t *frame, size_t flen)
+{
+    if (!frame || flen < GUSBNCM_ETH_MIN_LEN || flen > GUSBNCM_RING_FRAME_CAP) {
+        return EINVAL;
+    }
+    if (!__atomic_load_n(&gncm.link_up, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gncm.stopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gncm.failed, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&gncm.tx_drops, 1ULL, __ATOMIC_RELAXED);
+        return ENETDOWN;
+    }
+    gncm_tx_prod_acquire();
+    int rc = gusbncm_ring_push(&gncm.tx_ring, frame, flen);
+    gncm_tx_prod_release();
+    if (rc != GUSBNCM_OK) {
+        __atomic_fetch_add(&gncm.tx_drops, 1ULL, __ATOMIC_RELAXED);
+        return rc == GUSBNCM_EFULL ? ENOBUFS : EINVAL;
+    }
+    gncm_wake_usb();
+    return 0;
 }
 
 /* ---- Darwin 22 BSD ifnet (en1) callbacks & dedicated worker thread ---- */
@@ -1045,6 +1119,39 @@ static unsigned gncm_net_deliver_step(void)
             (void)ifnet_stat_increment_in(ifp, 0u, 0u, 1u);
             continue;
         }
+        /* Optional opt-in in-kernel ARP + ICMPv4 Echo responder for bring-up
+         * verification before userland configd/ifconfig assigns en1 an IP.
+         * Disabled by default (responder_enabled == 0) so BSD owns all traffic. */
+        if (__atomic_load_n(&gncm.responder_enabled, __ATOMIC_ACQUIRE) != 0u) {
+            uint32_t lip = __atomic_load_n(&gncm.local_ipv4, __ATOMIC_RELAXED);
+            size_t rlen = 0u;
+            int handled_kind = 0;
+            if (gusbncm_handle_arp_request(gncm.dev_mac, lip, frame, flen,
+                    gncm.reply_buf, sizeof(gncm.reply_buf), &rlen)) {
+                handled_kind = 1;
+            } else if (gusbncm_handle_icmp_echo(gncm.dev_mac, lip, frame, flen,
+                    gncm.reply_buf, sizeof(gncm.reply_buf), &rlen)) {
+                handled_kind = 2;
+            }
+            if (handled_kind != 0) {
+                gusbncm_ring_consume(&gncm.rx_ring);
+                (void)ifnet_stat_increment_in(ifp, 1u, (uint32_t)flen, 0u);
+                __atomic_fetch_add(&gncm.rx_pkts, 1ULL, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&gncm.rx_bytes, (uint64_t)flen, __ATOMIC_RELAXED);
+                if (gncm_enqueue_tx_frame(gncm.reply_buf, rlen) == 0) {
+                    if (handled_kind == 1) {
+                        __atomic_fetch_add(&gncm.arp_replies, 1ULL, __ATOMIC_RELAXED);
+                    } else {
+                        __atomic_fetch_add(&gncm.icmp_replies, 1ULL, __ATOMIC_RELAXED);
+                    }
+                    (void)ifnet_stat_increment_out(ifp, 1u, (uint32_t)rlen, 0u);
+                } else {
+                    (void)ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+                }
+                delivered++;
+                continue;
+            }
+        }
         mbuf_t m = NULL;
         unsigned chunks = 1u;
         if (mbuf_allocpacket(MBUF_DONTWAIT, flen, &chunks, &m) != 0 || !m) {
@@ -1143,16 +1250,174 @@ void giulia_usb_ncm_status(void)
     unsigned alt = __atomic_load_n(&gncm.altsetting, __ATOMIC_ACQUIRE);
     unsigned link = __atomic_load_n(&gncm.link_up, __ATOMIC_ACQUIRE);
     unsigned failed = __atomic_load_n(&gncm.failed, __ATOMIC_ACQUIRE);
+    unsigned speed_ack = __atomic_load_n(&gncm.speed_notified, __ATOMIC_ACQUIRE);
+    unsigned ncnt = __atomic_load_n(&gncm.notify_cnt, __ATOMIC_RELAXED);
+    unsigned resp = __atomic_load_n(&gncm.responder_enabled, __ATOMIC_ACQUIRE);
+    uint32_t lip = __atomic_load_n(&gncm.local_ipv4, __ATOMIC_RELAXED);
     uint64_t tx_pkts = __atomic_load_n(&gncm.tx_pkts, __ATOMIC_RELAXED);
     uint64_t rx_pkts = __atomic_load_n(&gncm.rx_pkts, __ATOMIC_RELAXED);
+    uint64_t tx_bytes = __atomic_load_n(&gncm.tx_bytes, __ATOMIC_RELAXED);
+    uint64_t rx_bytes = __atomic_load_n(&gncm.rx_bytes, __ATOMIC_RELAXED);
     uint64_t tx_ntb = __atomic_load_n(&gncm.tx_ntb_ok, __ATOMIC_RELAXED);
     uint64_t rx_ntb = __atomic_load_n(&gncm.rx_ntb_ok, __ATOMIC_RELAXED);
     uint64_t tx_drops = __atomic_load_n(&gncm.tx_drops, __ATOMIC_RELAXED);
     uint64_t rx_errors = __atomic_load_n(&gncm.rx_errors, __ATOMIC_RELAXED);
+    uint64_t arp_rep = __atomic_load_n(&gncm.arp_replies, __ATOMIC_RELAXED);
+    uint64_t icmp_rep = __atomic_load_n(&gncm.icmp_replies, __ATOMIC_RELAXED);
     printf("GIULIA NCM: enabled=%u altsetting=%u link_up=%u ifname=%s failed=%u mps=%u crc=%u "
-           "tx_pkts=%llu rx_pkts=%llu tx_ntb=%llu rx_ntb=%llu tx_drops=%llu rx_errors=%llu\n",
+           "tx_pkts=%llu rx_pkts=%llu tx_ntb=%llu rx_ntb=%llu tx_drops=%llu rx_errors=%llu "
+           "tx_bytes=%llu rx_bytes=%llu speed_notified=%u notify_cnt=%u "
+           "ipv4=%u.%u.%u.%u responder=%u arp_replies=%llu icmp_replies=%llu\n",
            enabled, alt, link, ifn, failed, (unsigned)gncm.cfg.usb_mps, (unsigned)gncm.cfg.crc_mode,
            (unsigned long long)tx_pkts, (unsigned long long)rx_pkts,
            (unsigned long long)tx_ntb, (unsigned long long)rx_ntb,
-           (unsigned long long)tx_drops, (unsigned long long)rx_errors);
+           (unsigned long long)tx_drops, (unsigned long long)rx_errors,
+           (unsigned long long)tx_bytes, (unsigned long long)rx_bytes,
+           speed_ack, ncnt,
+           (unsigned)((lip >> 24) & 0xffu), (unsigned)((lip >> 16) & 0xffu),
+           (unsigned)((lip >> 8) & 0xffu), (unsigned)(lip & 0xffu),
+           resp, (unsigned long long)arp_rep, (unsigned long long)icmp_rep);
+}
+
+static int gncm_parse_burst_count(const char *arg, unsigned *count_out)
+{
+    if (!arg || !count_out || *arg == '\0') {
+        return 0;
+    }
+    unsigned val = 0u;
+    const char *p = arg;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10u + (unsigned)(*p - '0');
+        if (val > 32u) {
+            return 0;
+        }
+        p++;
+    }
+    if (*p != '\0' || val == 0u) {
+        return 0;
+    }
+    *count_out = val;
+    return 1;
+}
+
+int giulia_usb_ncm_command(const char *cmd)
+{
+    if (!cmd || strncmp(cmd, "usb.ncm.", 8u) != 0) {
+        return 0;
+    }
+    const char *sub = cmd + 8u;
+    if (strcmp(sub, "status") == 0) {
+        giulia_usb_ncm_status();
+        return 1;
+    }
+    if (strcmp(sub, "txtest") == 0 || strncmp(sub, "txtest ", 7u) == 0 ||
+        strcmp(sub, "ping") == 0   || strncmp(sub, "ping ", 5u) == 0 ||
+        strcmp(sub, "probe") == 0  || strncmp(sub, "probe ", 6u) == 0) {
+        if (!gncm_debug_enabled()) {
+            printf("GIULIA NCM TXTEST: disabled; requires giulia_debug=1 giulia_usb_ncm=1\n");
+            return 1;
+        }
+        if (!__atomic_load_n(&gncm.enabled, __ATOMIC_ACQUIRE)) {
+            printf("GIULIA NCM TXTEST: disabled; boot giulia_usb_ncm=1\n");
+            return 1;
+        }
+        if (!__atomic_load_n(&gncm.link_up, __ATOMIC_ACQUIRE)) {
+            printf("GIULIA NCM TXTEST: link_down; awaiting host SET_INTERFACE alt=1\n");
+            return 1;
+        }
+        unsigned burst = 4u;
+        const char *sp = strchr(sub, ' ');
+        if (sp != NULL) {
+            if (!gncm_parse_burst_count(sp + 1, &burst)) {
+                printf("GIULIA NCM TXTEST: rejected=invalid-count range=1..32\n");
+                return 1;
+            }
+        }
+        uint32_t lip = __atomic_load_n(&gncm.local_ipv4, __ATOMIC_RELAXED);
+        uint8_t arp[GUSBNCM_ETH_MIN_WIRE_LEN];
+        size_t alen = 0u;
+        if (gusbncm_build_gratuitous_arp(gncm.dev_mac, lip, arp, sizeof(arp), &alen) != GUSBNCM_OK) {
+            printf("GIULIA NCM TXTEST: failed=arp-build\n");
+            return 1;
+        }
+        unsigned queued = 0u, dropped = 0u;
+        for (unsigned i = 0u; i < burst; i++) {
+            if (gncm_enqueue_tx_frame(arp, alen) == 0) {
+                queued++;
+            } else {
+                dropped++;
+            }
+        }
+        printf("GIULIA NCM TXTEST: queued=%u dropped=%u ipv4=%u.%u.%u.%u tx_ring=%u link_up=%u\n",
+               queued, dropped,
+               (unsigned)((lip >> 24) & 0xffu), (unsigned)((lip >> 16) & 0xffu),
+               (unsigned)((lip >> 8) & 0xffu), (unsigned)(lip & 0xffu),
+               (unsigned)gusbncm_ring_count(&gncm.tx_ring),
+               __atomic_load_n(&gncm.link_up, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strcmp(sub, "ipv4") == 0 || strncmp(sub, "ipv4 ", 5u) == 0) {
+        if (strcmp(sub, "ipv4") == 0) {
+            uint32_t lip = __atomic_load_n(&gncm.local_ipv4, __ATOMIC_RELAXED);
+            printf("GIULIA NCM IPV4: enabled=%u responder=%u ipv4=%u.%u.%u.%u arp_replies=%llu icmp_replies=%llu\n",
+                   __atomic_load_n(&gncm.enabled, __ATOMIC_ACQUIRE),
+                   __atomic_load_n(&gncm.responder_enabled, __ATOMIC_ACQUIRE),
+                   (unsigned)((lip >> 24) & 0xffu), (unsigned)((lip >> 16) & 0xffu),
+                   (unsigned)((lip >> 8) & 0xffu), (unsigned)(lip & 0xffu),
+                   (unsigned long long)__atomic_load_n(&gncm.arp_replies, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&gncm.icmp_replies, __ATOMIC_RELAXED));
+            return 1;
+        }
+        if (!gncm_debug_enabled() || !__atomic_load_n(&gncm.enabled, __ATOMIC_ACQUIRE)) {
+            printf("GIULIA NCM IPV4: disabled; requires giulia_debug=1 giulia_usb_ncm=1\n");
+            return 1;
+        }
+        const char *arg = sub + 5u;
+        if (strcmp(arg, "off") == 0 || strcmp(arg, "0") == 0) {
+            __atomic_store_n(&gncm.responder_enabled, 0u, __ATOMIC_RELEASE);
+            printf("GIULIA NCM IPV4: responder=0 (BSD ifnet owns ARP/ICMP)\n");
+            return 1;
+        }
+        uint32_t new_ip = __atomic_load_n(&gncm.local_ipv4, __ATOMIC_RELAXED);
+        if (strcmp(arg, "on") != 0 && strcmp(arg, "1") != 0) {
+            if (gusbncm_parse_ipv4(arg, &new_ip) != GUSBNCM_OK) {
+                printf("GIULIA NCM IPV4: rejected=invalid-ipv4 usage=usb.ncm.ipv4 [on|off|A.B.C.D]\n");
+                return 1;
+            }
+            __atomic_store_n(&gncm.local_ipv4, new_ip, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&gncm.responder_enabled, 1u, __ATOMIC_RELEASE);
+        unsigned announced = 0u;
+        if (__atomic_load_n(&gncm.link_up, __ATOMIC_ACQUIRE) != 0u) {
+            uint8_t arp[GUSBNCM_ETH_MIN_WIRE_LEN];
+            size_t alen = 0u;
+            if (gusbncm_build_gratuitous_arp(gncm.dev_mac, new_ip, arp, sizeof(arp), &alen) == GUSBNCM_OK &&
+                gncm_enqueue_tx_frame(arp, alen) == 0) {
+                announced = 1u;
+            }
+        }
+        printf("GIULIA NCM IPV4: responder=1 ipv4=%u.%u.%u.%u announced=%u\n",
+               (unsigned)((new_ip >> 24) & 0xffu), (unsigned)((new_ip >> 16) & 0xffu),
+               (unsigned)((new_ip >> 8) & 0xffu), (unsigned)(new_ip & 0xffu),
+               announced);
+        return 1;
+    }
+    if (strcmp(sub, "renotify") == 0) {
+        if (!gncm_debug_enabled() || !__atomic_load_n(&gncm.enabled, __ATOMIC_ACQUIRE)) {
+            printf("GIULIA NCM RENOTIFY: disabled; requires giulia_debug=1 giulia_usb_ncm=1\n");
+            return 1;
+        }
+        if (!__atomic_load_n(&gncm.link_up, __ATOMIC_ACQUIRE)) {
+            printf("GIULIA NCM RENOTIFY: link_down\n");
+            return 1;
+        }
+        __atomic_store_n(&gncm.speed_notified, 0u, __ATOMIC_RELEASE);
+        gncm.notify_mask |= (GNCM_NOTIFY_SPEED | GNCM_NOTIFY_LINK_UP);
+        gncm_wake_usb();
+        printf("GIULIA NCM RENOTIFY: queued speed=%uMbps link=1\n",
+               gncm.cfg.usb_mps == 512u ? 480u : 12u);
+        return 1;
+    }
+    printf("GIULIA NCM: rejected=invalid-command commands=usb.ncm.status,usb.ncm.txtest,usb.ncm.ping,usb.ncm.probe,usb.ncm.ipv4,usb.ncm.renotify\n");
+    return 1;
 }

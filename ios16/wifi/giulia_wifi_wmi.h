@@ -48,7 +48,7 @@ struct gww_state {
     struct gww_mem_req mem_reqs[GWW_MEM_REQS_MAX];
     /* WCN7850 exposes one logical pdev (0), even when firmware advertises
      * multiple physical radios. Keep physical IDs separate from WMI pdev. */
-    unsigned hw_valid,pdev,pmac,fw_pdev,phy,bands,tx_chain_mask,rx_chain_mask;
+    unsigned hw_valid,pdev,pmac,fw_pdev,phy,num_phy,bands,tx_chain_mask,rx_chain_mask;
     struct gwreg_state regulatory;
     void *event_context;void (*event)(void *,unsigned,const uint8_t *,size_t);
     void *service_context;
@@ -103,6 +103,7 @@ static inline int gww_hardware(struct gww_state *s,const uint8_t *p,size_t n) {
         count++;unsigned used=4+gwq_u16(a);a+=used;z-=used;}
     if(count!=modes || !has_mode)return gww_fail(s,GWW_FIRMWARE);
     v=gww_field(p,n,532,&z);if(!v || z<4 || !gwq_u32(v) || gwq_u32(v)>8)return gww_fail(s,GWW_FRAME);
+    unsigned num_phy=gwq_u32(v);
     a=gww_array(p,n,1,&z);if(!a)return gww_fail(s,GWW_FRAME);unsigned found=0;
     while(z){if(z<4 || gwq_u16(a)<212 || gwq_u16(a)>z-4 || gwq_u16(a+2)!=528)return gww_fail(s,GWW_FRAME);
         v=a+4;
@@ -119,7 +120,7 @@ static inline int gww_hardware(struct gww_state *s,const uint8_t *p,size_t n) {
         unsigned used=4+gwq_u16(a);a+=used;z-=used;
     }
     if(!found)return gww_fail(s,GWW_FIRMWARE);
-    s->hw_mode=chosen_mode;s->hw_valid=1;s->service_ext=1;return GWW_OK;
+    s->hw_mode=chosen_mode;s->num_phy=num_phy;s->hw_valid=1;s->service_ext=1;return GWW_OK;
 }
 static inline unsigned gww_channel(unsigned frequency) {
     if(frequency>=2412&&frequency<=2472&&(frequency-2412)%5==0)return 1+(frequency-2412)/5;
@@ -389,13 +390,18 @@ static inline int gww_initialize(struct gww_state *s,const struct gww_io *io,con
     gwq_w32(cmd+32,s->mem_alloc_count);
     /* Match OnePlus SM8650 kiwi_v2 amss20.bin WMITLV_TABLE_WMI_INIT_CMDID
      * (336-byte wmi_resource_config, IPA disabled via flag1 bit 30,
-     * RX_PEER_METADATA_VERSION in flags2 bits 5:4, and host memory chunks). */
+     * RX_PEER_METADATA_VERSION in flags2 bits 5:4, TWT AP pdev/STA counts
+     * required by amss20.bin pool_mgr_init_pool at 0x018b0750, and host
+     * memory chunks). */
     uint8_t *c=cmd+36;gww_tlv(c,75,GWW_RESOURCE_CONFIG_BYTES-4u);
-    const unsigned offsets[]={4,8,12,16,20,24,28,40,44,48,52,56,60,64,68,72,88,112,116,120,124,128,132,136,140,216,228,252,324};
-    const unsigned values[]={4,16,5,5,2,64,16,100,100,100,40,1,4,3,3,8,1024,2,1024,10,1,8,2,32,22,1,1,3,4};
+    const unsigned offsets[]={4,8,12,16,20,24,28,40,44,48,52,56,60,64,68,72,88,112,116,120,124,128,132,136,140,216,228,240,252,324};
+    const unsigned values[]={4,16,5,5,2,64,16,100,100,100,40,1,4,3,3,8,1024,2,1024,10,1,8,2,32,22,1,1,32,3,4};
     for(unsigned i=0;i<sizeof(offsets)/sizeof(offsets[0]);i++)gwq_w32(c+offsets[i],values[i]);
     if(s->max_frag_entry && s->max_frag_entry<10u)gwq_w32(c+120,s->max_frag_entry);
     gwq_w32(c+32,s->tx_chain_mask);gwq_w32(c+36,s->rx_chain_mask);
+    /* OnePlus SM8650 target_if_set_twt_ap_pdev_count (WLAN_TWT_AP_PDEV_COUNT_NUM_PHY)
+     * and wma_set_default_tgt_config (WLAN_TWT_SAP_STA_COUNT=32 at offset 240). */
+    gwq_w32(c+236,s->num_phy?s->num_phy:1u);
     /* WMI_RSRC_CFG_FLAG_IPA_DISABLE (BIT 30) | BSS_CHANNEL_INFO_64 (BIT 5). */
     uint32_t flag1=(1u<<30)|32u;
     /* OnePlus init_cmd_api.c: select V1_A_B (2) when service 365 is set,

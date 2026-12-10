@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "fixtures/ath12k_wifi_station_layout.h"
 #include "../ios16/wifi/giulia_wifi_wmi.h"
-struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,ready_credits,ready_size,ready_max_ep,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
+struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
 static int mock_alloc(void *v,size_t n,uint64_t *pa,void **va) {
     struct fixture *f=v;if(!n || n>sizeof(f->mem_pool)-f->mem_used)return 1;
     uint8_t *p=f->mem_pool+f->mem_used;memset(p,0xaa,n);
@@ -16,7 +16,7 @@ static void mock_clean(void *v,const void *p,size_t n) {
     for(size_t i=0;i<n;i++)assert(b[i]==0);
     f->mem_clean_calls++;
 }
-static size_t hardware_modes(uint8_t *b,unsigned modes) {
+static size_t hardware_modes(uint8_t *b,unsigned modes,unsigned num_phy) {
     memset(b,0,1024);gwq_w32(b,0x4009);gww_tlv(b+4,428,76);gww_tlv(b+84,530,8);gwq_w32(b+88,modes);
     size_t at=96;gww_tlv(b+at,18,modes*16);at+=4;
     for(unsigned i=0;i<modes;i++) {
@@ -24,9 +24,9 @@ static size_t hardware_modes(uint8_t *b,unsigned modes) {
     }
     gww_tlv(b+at,18,216);at+=4;gww_tlv(b+at,528,212);uint8_t *c=b+at+4;
     gwq_w32(c+4,1);gwq_w32(c+16,3);gwq_w32(c+48,3);gwq_w32(c+52,3);gwq_w32(c+80,3);gwq_w32(c+84,3);
-    at+=216;gww_tlv(b+at,532,4);gwq_w32(b+at+4,2);return at+8;
+    at+=216;gww_tlv(b+at,532,4);gwq_w32(b+at+4,num_phy?num_phy:2u);return at+8;
 }
-static size_t hardware(uint8_t *b) {return hardware_modes(b,1);}
+static size_t hardware(uint8_t *b,unsigned num_phy) {return hardware_modes(b,1,num_phy);}
 static int rx(struct fixture *f,unsigned ep,const void *p,size_t n){uint8_t b[GWW_MAX_FRAME]={0};b[0]=(uint8_t)ep;gwq_w16(b+2,(uint16_t)n);memcpy(b+8,p,n);return gww_receive(&f->s,&f->io,2,b,8+n);}
 static uint64_t now(void *v){return ((struct fixture *)v)->time;}
 static void done(void *v,unsigned status,uint32_t id){struct fixture *f=v;assert(id==f->s.scan_id);f->done++;f->status=status;}
@@ -101,7 +101,7 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
             if(f->svc365)gwq_w32(avail+32+3*4,1u<<(365-352));
             e=rx(f,1,avail,48);if(e)return e;
         }
-        e=rx(f,1,reply,f->multi_hw_modes?hardware_modes(reply,f->multi_hw_modes):hardware(reply));if(e)return e;
+        e=rx(f,1,reply,f->multi_hw_modes?hardware_modes(reply,f->multi_hw_modes,f->ready_num_phy):hardware(reply,f->ready_num_phy));if(e)return e;
         if(f->kiwi_profile || f->ext2_meta || f->svc365 || f->svc179) {
             uint8_t ext2[40]={0};gwq_w32(ext2,0x4022);gww_tlv(ext2+4,820,32);
             gwq_w32(ext2+8+28,f->ext2_meta);
@@ -120,6 +120,8 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
         assert(gwq_u32(cmd+32)==expected_chunks);
         assert(gwq_u16(cmd+36)==GWW_RESOURCE_CONFIG_BYTES-4u);
         assert(gwq_u32(cmd+36+24)==64u && gwq_u32(cmd+36+252)==3u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,twt_ap_pdev_count))==(f->ready_num_phy?f->ready_num_phy:2u));
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,twt_ap_sta_count))==32u);
         assert(gwq_u32(cmd+36+32)==3);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,rx_decap_mode))==1);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,flag1))==((1u<<30)|32u));
@@ -163,7 +165,7 @@ static void beacon(struct fixture *f,int corrupt){
     assert(!rx(f,1,b,124));
 }
 int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(f->s.vdev&&f->s.fw_ready&&f->encap_params==2);
-    assert(f->s.hw_valid&&f->s.service_ext&&!f->s.pdev&&!f->s.pmac&&f->s.fw_pdev==1);assert(gww_service(&f->s,117)&&gww_service(&f->s,79));
+    assert(f->s.hw_valid&&f->s.service_ext&&!f->s.pdev&&!f->s.pmac&&f->s.fw_pdev==1&&f->s.num_phy==2);assert(gww_service(&f->s,117)&&gww_service(&f->s,79));
     assert(!gww_set_country_cn(&f->s,&f->io) && f->s.regulatory.valid && !f->country_pending && f->time>=3);
     unsigned sent=f->sent;assert(!gww_set_country_cn(&f->s,&f->io) && f->sent==sent);
     assert(!gww_scan(&f->s,&f->io));assert(gww_scan(&f->s,&f->io)==GWW_BUSY);beacon(f,1);assert(!f->s.bss_count);beacon(f,0);
@@ -189,14 +191,14 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
      * fw_abi echo, WMI_SERVICE_READY_EVENT mem_reqs allocation (4 reqs -> 3 chunks),
      * service 179/220/281/365, EXT2 target_cap_flags, IPA_DISABLE in flag1,
      * 5-array WMI_REG_CHAN_LIST_CC_EXT_EVENT, and 3-ARRAY_BYTE WMI_MGMT_RX_EVENT. */
-    f=make();f->ready_credits=2;f->ready_size=2176;f->ready_max_ep=UINT32_MAX;
+    f=make();f->ready_credits=2;f->ready_size=2176;f->ready_max_ep=UINT32_MAX;f->ready_num_phy=3;
     f->send_init_credits=2;f->multi_hw_modes=11;f->ext_country=1;
     f->kiwi_profile=1;f->ext2_meta=1;f->svc365=1;f->svc179=1;f->send_mem_reqs=1;
     f->next_iova=UINT64_C(0x120000000);
     f->fw_abi[0]=0x01000000u;f->fw_abi[1]=1822u;f->fw_abi[2]=0x5f414351u;f->fw_abi[3]=0x4c4du;
     assert(!gww_initialize(&f->s,&f->io,mac));
     assert(f->s.credit_total==2 && f->s.credit_alloc==2 && f->s.credit_size==2176 && f->s.max_endpoints==0);
-    assert(f->s.vdev && f->s.fw_ready && f->s.hw_valid && f->s.service_ext2);
+    assert(f->s.vdev && f->s.fw_ready && f->s.hw_valid && f->s.service_ext2 && f->s.num_phy==3);
     assert(f->s.mem_req_count==4 && f->s.mem_alloc_count==3 && f->s.mem_total_bytes==440);
     assert(f->mem_alloc_calls==3 && f->mem_clean_calls==3);
     assert(f->s.init_flag1==0x40000020u && f->s.init_flags2==0x220u);

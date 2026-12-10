@@ -50,7 +50,7 @@ Existing ACM DMA (`u.dma`, `0x8000` = 32 KiB) is untouched. NCM allocates three 
 - **Supported EP0 Class-Specific Control Requests (Interface 2)**:
   - `GET_NTB_PARAMETERS` (`0x80`), `GET_NET_ADDRESS` (`0x81`), `SET_NET_ADDRESS` (`0x82`), `GET/SET_NTB_FORMAT` (`0x83`/`0x84`, NTB16), `GET/SET_NTB_INPUT_SIZE` (`0x85`/`0x86`, 4 B and 8 B forms), `GET/SET_MAX_DATAGRAM_SIZE` (`0x87`/`0x88`), `GET/SET_CRC_MODE` (`0x89`/`0x8a`, `NCM0` and IEEE 802.3 CRC32 `NCM1`), `SET_ETHERNET_PACKET_FILTER` (`0x43`).
 - **Interrupt IN Notifications (EP 9 / `0x84`)**:
-  - `SET_INTERFACE(3, 1)` emits `NETWORK_CONNECTION(1)` followed by `CONNECTION_SPEED_CHANGE(480000000, 480000000)` (or `12000000` at FS) and posts `KEV_DL_LINK_ON` to `en1`.
+  - `SET_INTERFACE(3, 1)` emits `CONNECTION_SPEED_CHANGE(480000000, 480000000)` (or `12000000` at FS) **first**, followed immediately by `NETWORK_CONNECTION(1)` (matching USB CDC-NCM 1.0 sec. 7.2 and Windows `UsbNcm.sys`'s `NcmAdapter::SetLinkSpeed` -> `NcmAdapter::SetLinkState` ordering so Windows displays `LinkSpeed: 480 Mbps` instead of `0 bps`), and posts `KEV_DL_LINK_ON` to `en1`.
   - `SET_INTERFACE(3, 0)` emits `NETWORK_CONNECTION(0)` and posts `KEV_DL_LINK_OFF` to `en1`.
 
 ## Host Bring-Up Guide
@@ -73,13 +73,16 @@ ifconfig en1 inet 10.77.0.2 netmask 255.255.255.0 up
 
 Windows 10 (1903+) and Windows 11 ship `usbccgp.sys` + `usbser.sys` + `UsbNcm.sys` in-box. When `VID_1209&PID_0002` enumerates:
 - Device Manager shows both **USB Serial Device (`COMx`)** and **UsbNcm Host Device** (MAC `02-47-49-55-4C-02`).
-- Configure a static IPv4 on the USB NCM adapter (PowerShell as Administrator):
+- Configure a static IPv4 on the USB NCM adapter (or use the helper script `scripts\ncm_host_setup.ps1` / `scripts\ncm_usb_net.py`):
 
 ```powershell
-$nic = Get-NetAdapter | Where-Object { $_.MacAddress -eq '02-47-49-55-4C-02' }
-New-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress 10.77.0.1 -PrefixLength 24
-ping 10.77.0.2
-ssh mobile@10.77.0.2
+# Automated Windows 10/11 setup + 480 Mbps LinkSpeed check + live ARP/ICMP ping:
+.\scripts\ncm_host_setup.ps1 -TriggerProbe -PingCount 10
+
+# Or cross-platform Python companion:
+python scripts\ncm_usb_net.py detect
+python scripts\ncm_usb_net.py setup --enable-responder
+python scripts\ncm_usb_net.py bench --mode icmp
 ```
 
 ### 3. Linux (Inbox `cdc_ncm` + `cdc_acm`)
@@ -103,19 +106,24 @@ sudo ifconfig enX inet 10.77.0.1 netmask 255.255.255.0 up
 ssh root@10.77.0.2
 ```
 
-## Diagnostics
+## Diagnostics & Bring-Up Commands
 
-The driver exports `extern void giulia_usb_ncm_status(void);` printing a single canonical status line:
+The driver exports `extern void giulia_usb_ncm_status(void);` and `extern int giulia_usb_ncm_command(const char *cmd);`:
 
-```text
-GIULIA NCM: enabled=1 altsetting=1 link_up=1 ifname=en1 failed=0 mps=512 crc=0 tx_pkts=... rx_pkts=... tx_ntb=... rx_ntb=... tx_drops=... rx_errors=...
-```
+- `usb.ncm.status`: Read-only status line reporting link, DWC3 speed notification ACK, byte/packet/NTB counters, and responder state:
+  ```text
+  GIULIA NCM: enabled=1 altsetting=1 link_up=1 ifname=en1 failed=0 mps=512 crc=0 tx_pkts=... rx_pkts=... tx_ntb=... rx_ntb=... tx_drops=0 rx_errors=0 tx_bytes=... rx_bytes=... speed_notified=1 notify_cnt=2 ipv4=10.77.0.2 responder=0 arp_replies=0 icmp_replies=0
+  ```
+- `usb.ncm.txtest [1..32]` (aliases `usb.ncm.ping`, `usb.ncm.probe`; requires `giulia_debug=1 giulia_usb_ncm=1`): Enqueues `1..32` (default `4`) 60-byte Gratuitous ARP frames through the real DWC3 NTB16 Bulk IN TX DMA path (`tx_pkts > 0, tx_ntb > 0, tx_drops = 0`) even before userland configures `en1`.
+- `usb.ncm.ipv4 [on|off|A.B.C.D]` (mutating forms require `giulia_debug=1 giulia_usb_ncm=1`): Enables/disables the opt-in in-kernel ARP + ICMPv4 Echo responder (default `off` so BSD `ifnet` owns all traffic once `ifconfig en1` is configured).
+- `usb.ncm.renotify` (requires `giulia_debug=1 giulia_usb_ncm=1`): Re-emits `CONNECTION_SPEED_CHANGE` followed by `NETWORK_CONNECTION(1)` on Interrupt IN EP `0x84`.
 
 ## Host & Profile Verification
 
 ```bash
 clang -std=c11 -Wall -Wextra -Werror -Wshorten-64-to-32 -fsanitize=address,undefined -fno-sanitize-recover=all tests/ios16_usb_ncm.c -o /tmp/usb-ncm-test && /tmp/usb-ncm-test
 clang -std=c11 -Wall -Wextra -Werror -Wshorten-64-to-32 -fsanitize=address,undefined -fno-sanitize-recover=all tests/ios16_usb_ncm_runtime.c -o /tmp/usb-ncm-runtime-test && /tmp/usb-ncm-runtime-test
+python3 -m unittest discover -s tests -p test_ncm_usb_net.py -v
 python3 scripts/check-driver-modules.py
 python3 tests/ios16_terminal_profile.py <generated-profile-dir>
 ```

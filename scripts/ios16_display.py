@@ -27,7 +27,7 @@ def native_display_patch(profile: Path, repository: Path):
         return text.replace(before, after)
 
     fb = replace(fb, '#include "SweetSurface.h"',
-                 '#include "SweetSurface.h"\n#include "giulia_display.h"')
+                 '#include "SweetSurface.h"\n#include "giulia_display.h"\n#include "giulia_display_compositor.h"')
     fb = replace(fb, '#include <kern/clock.h>\n',
                  '#include <kern/clock.h>\n'
                  '#include <kern/thread.h>\n'
@@ -44,6 +44,7 @@ def native_display_patch(profile: Path, repository: Path):
                  '#define GIULIA_FB_WAKE_VSYNC_US         1000u\n\n'
                  'struct GiuliaStripeJob {\n'
                  '\tconst struct gd_plan *plan;\n'
+                 '\tconst struct gcomp_frame_plan *comp;\n'
                  '\tvoid *panel;\n'
                  '};\n')
     fb = replace(fb, '\tint32_t       fOffX, fOffY; /* logical origin relative to the panel */\n', '')
@@ -63,6 +64,8 @@ def native_display_patch(profile: Path, repository: Path):
                  '\tbool          fPresentQueued; /* frame ready in fPresenting for worker */\n'
                  '\tbool          fPresentAsync;  /* dedicated presenter thread running */\n'
                  '\tstruct gd_plan *fPlan;        /* heap-allocated reusable scaling LUT */\n'
+                 '\tstruct gcomp_state *fComp;    /* Wave 9B persistent 4-layer + 3-slot dirty state */\n'
+                 '\tstruct gcomp_frame_plan *fCompPlan; /* heap-allocated multi-format frame plan */\n'
                  '\tuint32_t     *fStripeLines;   /* per-worker GD_WIDTH line buffers */\n'
                  '\tIOLock       *fStripeLock;\n'
                  '\tconst struct GiuliaStripeJob *fStripeJob;\n'
@@ -74,6 +77,8 @@ def native_display_patch(profile: Path, repository: Path):
                  '\tvoid          stripeHelperLoop();\n'
                  '\tvoid          presentPlan(const struct gd_plan *plan);\n'
                  '\tvoid          presentPlanTo(const struct gd_plan *plan, void *target);\n'
+                 '\tvoid          presentCompTo(const struct gcomp_frame_plan *plan, void *target);\n'
+                 '\tbool          presentComposite(const uint8_t *rec, unsigned targetSlot, unsigned activeSlot, uintptr_t target);\n'
                  '\tvoid          publishCapabilities();\n'
                  '\tvoid          wakeVsyncFast();\n')
     fb = replace(fb, 'OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);\n',
@@ -174,12 +179,19 @@ def native_display_patch(profile: Path, repository: Path):
                  '\t\tconst struct GiuliaStripeJob *job = fStripeJob;\n'
                  '\t\tuint32_t threads = fStripeThreads;\n'
                  '\t\tIOLockUnlock(fStripeLock);\n'
-                 '\t\tif (job != NULL && job->plan != NULL && threads > 1u) {\n'
-                 '\t\t\tuint32_t rows = job->plan->y1 - job->plan->y0;\n'
-                 '\t\t\tunsigned ys = job->plan->y0 + (unsigned)((uint64_t)rows * (idx + 1u) / threads);\n'
-                 '\t\t\tunsigned ye = (idx + 2u == threads) ? job->plan->y1 :\n'
-                 '\t\t\t    job->plan->y0 + (unsigned)((uint64_t)rows * (idx + 2u) / threads);\n'
-                 '\t\t\tgd_present_stripe(job->plan, job->panel, ys, ye, line);\n'
+                 '\t\tif (job != NULL && threads > 1u) {\n'
+                 '\t\t\tunsigned ys = 0u, ye = 0u;\n'
+                 '\t\t\tif (job->comp != NULL) {\n'
+                 '\t\t\t\tif (giulia_comp_stripe_bounds(job->comp->repair.y0, job->comp->repair.y1,\n'
+                 '\t\t\t\t    idx + 1u, threads, &ys, &ye)) {\n'
+                 '\t\t\t\t\tgcomp_render_stripe(job->comp, job->panel, ys, ye, line);\n'
+                 '\t\t\t\t}\n'
+                 '\t\t\t} else if (job->plan != NULL) {\n'
+                 '\t\t\t\tif (giulia_comp_stripe_bounds(job->plan->y0, job->plan->y1,\n'
+                 '\t\t\t\t    idx + 1u, threads, &ys, &ye)) {\n'
+                 '\t\t\t\t\tgd_present_stripe(job->plan, job->panel, ys, ye, line);\n'
+                 '\t\t\t\t}\n'
+                 '\t\t\t}\n'
                  '\t\t}\n'
                  '\t\tIOLockLock(fStripeLock);\n'
                  '\t\tif (fStripeBusy > 0u && --fStripeBusy == 0u) {\n'
@@ -199,15 +211,45 @@ def native_display_patch(profile: Path, repository: Path):
                  '\t\tgd_present_stripe(plan, target, plan->y0, plan->y1, fStripeLines);\n'
                  '\t\treturn;\n'
                  '\t}\n'
-                 '\tstruct GiuliaStripeJob job = { plan, target };\n'
+                 '\tstruct GiuliaStripeJob job = { plan, NULL, target };\n'
                  '\tIOLockLock(fStripeLock);\n'
                  '\tfStripeJob = &job;\n'
                  '\tfStripeBusy = fStripeThreads - 1u;\n'
                  '\tfStripeGen++;\n'
                  '\tIOLockWakeup(fStripeLock, &fStripeGen, false);\n'
                  '\tIOLockUnlock(fStripeLock);\n'
-                 '\tunsigned y1 = plan->y0 + (unsigned)((uint64_t)rows / fStripeThreads);\n'
-                 '\tgd_present_stripe(plan, target, plan->y0, y1, fStripeLines);\n'
+                 '\tunsigned ys = 0u, ye = 0u;\n'
+                 '\tif (giulia_comp_stripe_bounds(plan->y0, plan->y1, 0u, fStripeThreads, &ys, &ye)) {\n'
+                 '\t\tgd_present_stripe(plan, target, ys, ye, fStripeLines);\n'
+                 '\t}\n'
+                 '\tIOLockLock(fStripeLock);\n'
+                 '\twhile (fStripeBusy != 0u) {\n'
+                 '\t\tIOLockSleep(fStripeLock, &fStripeBusy, THREAD_UNINT);\n'
+                 '\t}\n'
+                 '\tIOLockUnlock(fStripeLock);\n'
+                 '}\n\n'
+                 'void\n'
+                 'AppleCLCD::presentCompTo(const struct gcomp_frame_plan *plan, void *target)\n'
+                 '{\n'
+                 '\tif (plan == NULL || target == NULL) return;\n'
+                 '\tuint32_t rows = plan->repair.y1 > plan->repair.y0 ? plan->repair.y1 - plan->repair.y0 : 0u;\n'
+                 '\tif (rows == 0u) return;\n'
+                 '\tif (fStripeThreads <= 1u || rows < 64u || fStripeLock == NULL ||\n'
+                 '\t    __atomic_load_n(&fStripeStarted, __ATOMIC_ACQUIRE) + 1u < fStripeThreads) {\n'
+                 '\t\tgcomp_render_stripe(plan, target, plan->repair.y0, plan->repair.y1, fStripeLines);\n'
+                 '\t\treturn;\n'
+                 '\t}\n'
+                 '\tstruct GiuliaStripeJob job = { NULL, plan, target };\n'
+                 '\tIOLockLock(fStripeLock);\n'
+                 '\tfStripeJob = &job;\n'
+                 '\tfStripeBusy = fStripeThreads - 1u;\n'
+                 '\tfStripeGen++;\n'
+                 '\tIOLockWakeup(fStripeLock, &fStripeGen, false);\n'
+                 '\tIOLockUnlock(fStripeLock);\n'
+                 '\tunsigned ys = 0u, ye = 0u;\n'
+                 '\tif (giulia_comp_stripe_bounds(plan->repair.y0, plan->repair.y1, 0u, fStripeThreads, &ys, &ye)) {\n'
+                 '\t\tgcomp_render_stripe(plan, target, ys, ye, fStripeLines);\n'
+                 '\t}\n'
                  '\tIOLockLock(fStripeLock);\n'
                  '\twhile (fStripeBusy != 0u) {\n'
                  '\t\tIOLockSleep(fStripeLock, &fStripeBusy, THREAD_UNINT);\n'
@@ -244,6 +286,8 @@ def native_display_patch(profile: Path, repository: Path):
                  '\tfPresentQueued = false;\n'
                  '\tfPresentAsync = false;\n'
                  '\tfPlan = (struct gd_plan *)IOMallocZeroData(sizeof(struct gd_plan));\n'
+                 '\tfComp = (struct gcomp_state *)IOMallocZeroData(sizeof(struct gcomp_state));\n'
+                 '\tfCompPlan = (struct gcomp_frame_plan *)IOMallocZeroData(sizeof(struct gcomp_frame_plan));\n'
                  '\tfStripeLines = (uint32_t *)IOMallocData(sizeof(uint32_t) * GD_WIDTH * GIULIA_FB_MAX_THREADS);\n'
                  '\tfStripeLock = IOLockAlloc();\n'
                  '\tfStripeJob = NULL;\n'
@@ -336,33 +380,130 @@ def native_display_patch(profile: Path, repository: Path):
                  '\t}\n')
     fb = replace(fb, '\tregisterService();\n',
                  '\tpublishCapabilities();\n\tgiulia_screen_register(this);\n\tregisterService();\n')
-    fb = replace(fb, 'AppleCLCD::present(const uint8_t *rec)\n{\n',
+    fb = replace(fb, 'void\nAppleCLCD::present(const uint8_t *rec)\n{\n',
+                 'bool\n'
+                 'AppleCLCD::presentComposite(const uint8_t *rec, unsigned targetSlot, unsigned activeSlot, uintptr_t target)\n'
+                 '{\n'
+                 '\tif (target == 0) return false;\n'
+                 '\tuint32_t mask = get32(rec, 0x104);\n'
+                 '\tSweetSurface *held[SWEET_FB_LAYERS] = { NULL, NULL, NULL, NULL };\n'
+                 '\tstruct gcomp_surface_desc descs[GCOMP_MAX_LAYERS];\n'
+                 '\tgcomp_zero_bytes(descs, sizeof(descs));\n'
+                 '\tbool drew = false;\n'
+                 '\tbool useComp = (fComp != NULL && fCompPlan != NULL && fStripeLines != NULL);\n'
+                 '\tfor (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {\n'
+                 '\t\tuint32_t id = get32(rec, 0x54 + 4 * layer);\n'
+                 '\t\tconst uint8_t *a = rec + 0x64 + 16 * layer;\n'
+                 '\t\tconst uint8_t *b = rec + 0xc4 + 16 * layer;\n'
+                 '\t\tint32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);\n'
+                 '\t\tint32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);\n'
+                 '\t\tint32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);\n'
+                 '\t\tif (!(mask & (1u << layer)) || id == 0) continue;\n'
+                 '\t\tSweetSurface *s = sweet_surface_copy(id);\n'
+                 '\t\tif (sweet_fb_swaps_logged < 16) {\n'
+                 '\t\t\tsweet_fb_swaps_logged++;\n'
+                 '\t\t\tIOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\\n",\n'
+                 '\t\t\t    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,\n'
+                 '\t\t\t    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),\n'
+                 '\t\t\t    get32(a, 12), dx, dy, w, h);\n'
+                 '\t\t}\n'
+                 '\t\tif (s == NULL || s == fSurface) { OSSafeReleaseNULL(s); continue; }\n'
+                 '\t\tuintptr_t address = s->kernelAddress();\n'
+                 '\t\tuint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;\n'
+                 '\t\tint32_t sw = (int32_t)get32(a, 8), sh = (int32_t)get32(a, 12);\n'
+                 '\t\tif (sw <= 0 || sh <= 0) { sw = (int32_t)s->width; sh = (int32_t)s->height; }\n'
+                 '\t\tif (w <= 0 || h <= 0) { w = sw; h = sh; }\n'
+                 '\t\tif (useComp) {\n'
+                 '\t\t\tif (!address || !s->memory || !gcomp_format_supported(s->pixelFormat)) {\n'
+                 '\t\t\t\ts->release(); continue;\n'
+                 '\t\t\t}\n'
+                 '\t\t\tstruct gcomp_surface_desc *d = &descs[layer];\n'
+                 '\t\t\td->surface_id = s->id;\n'
+                 '\t\t\td->pixel_format = s->pixelFormat;\n'
+                 '\t\t\tif (s->state != NULL && s->state->getBytesNoCopy() != NULL) {\n'
+                 '\t\t\t\tconst uint32_t *seedp = (const uint32_t *)(const void *)((const uint8_t *)s->state->getBytesNoCopy() + 0xcu);\n'
+                 '\t\t\t\td->surface_seed = __atomic_load_n(seedp, __ATOMIC_ACQUIRE);\n'
+                 '\t\t\t}\n'
+                 '\t\t\td->width = s->width; d->height = s->height;\n'
+                 '\t\t\td->src.x = sx; d->src.y = sy; d->src.w = sw; d->src.h = sh;\n'
+                 '\t\t\td->dst.x = dx; d->dst.y = dy; d->dst.w = w; d->dst.h = h;\n'
+                 '\t\t\td->matrix = GCOMP_MATRIX_BT709;\n'
+                 '\t\t\tif (gcomp_format_is_yuv(s->pixelFormat)) {\n'
+                 '\t\t\t\tsize_t memLen = s->memory->getLength();\n'
+                 '\t\t\t\td->plane0 = (const void *)address;\n'
+                 '\t\t\t\td->plane0_bytes = memLen;\n'
+                 '\t\t\t\tif (s->planeCount >= 2u) {\n'
+                 '\t\t\t\t\td->plane0_offset = s->planes[0].offset;\n'
+                 '\t\t\t\t\td->plane0_stride = s->planes[0].bytesPerRow;\n'
+                 '\t\t\t\t\td->plane1 = (const void *)address;\n'
+                 '\t\t\t\t\td->plane1_bytes = memLen;\n'
+                 '\t\t\t\t\td->plane1_offset = s->planes[1].offset;\n'
+                 '\t\t\t\t\td->plane1_stride = s->planes[1].bytesPerRow;\n'
+                 '\t\t\t\t} else {\n'
+                 '\t\t\t\t\td->plane0_offset = s->offset;\n'
+                 '\t\t\t\t\td->plane0_stride = s->bytesPerRow;\n'
+                 '\t\t\t\t}\n'
+                 '\t\t\t\td->blend = 0u;\n'
+                 '\t\t\t\td->enabled = 1u;\n'
+                 '\t\t\t\theld[layer] = s;\n'
+                 '\t\t\t} else if (bpe == 4u && s->elementWidth == 1u && s->elementHeight == 1u) {\n'
+                 '\t\t\t\td->plane0 = (const void *)address;\n'
+                 '\t\t\t\td->plane0_bytes = s->memory->getLength();\n'
+                 '\t\t\t\td->plane0_offset = s->offset;\n'
+                 '\t\t\t\td->plane0_stride = s->bytesPerRow;\n'
+                 '\t\t\t\td->blend = (layer > 0u && !gcomp_format_is_10bit(s->pixelFormat)) ? 1u : 0u;\n'
+                 '\t\t\t\td->enabled = 1u;\n'
+                 '\t\t\t\theld[layer] = s;\n'
+                 '\t\t\t} else {\n'
+                 '\t\t\t\ts->release();\n'
+                 '\t\t\t}\n'
+                 '\t\t} else {\n'
+                 '\t\t\tif (address && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&\n'
+                 '\t\t\t    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->memory) {\n'
+                 '\t\t\t\tstruct gd_rect source = { sx, sy, sw, sh }, destination = { dx, dy, w, h };\n'
+                 '\t\t\t\tif (gd_present((void *)target, (size_t)fRowBytes * fHeight,\n'
+                 '\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,\n'
+                 '\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination)) {\n'
+                 '\t\t\t\t\tdrew = true;\n'
+                 '\t\t\t\t}\n'
+                 '\t\t\t}\n'
+                 '\t\t\ts->release();\n'
+                 '\t\t}\n'
+                 '\t}\n'
+                 '\tif (useComp) {\n'
+                 '\t\tunsigned dec = gcomp_prepare_frame(fComp, fCompPlan, targetSlot, activeSlot,\n'
+                 '\t\t    descs, GCOMP_MAX_LAYERS, (size_t)fRowBytes * (size_t)fHeight);\n'
+                 '\t\tif (dec == GCOMP_DECISION_FULL || dec == GCOMP_DECISION_PARTIAL) {\n'
+                 '\t\t\tpresentCompTo(fCompPlan, (void *)target);\n'
+                 '\t\t\tgcomp_commit_frame(fComp, fCompPlan);\n'
+                 '\t\t\tdrew = true;\n'
+                 '\t\t} else if (dec == GCOMP_DECISION_SKIP) {\n'
+                 '\t\t\tgcomp_commit_frame(fComp, fCompPlan);\n'
+                 '\t\t}\n'
+                 '\t\tfor (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {\n'
+                 '\t\t\tOSSafeReleaseNULL(held[layer]);\n'
+                 '\t\t}\n'
+                 '\t}\n'
+                 '\treturn drew;\n'
+                 '}\n\n'
+                 'void\n'
                  'AppleCLCD::present(const uint8_t *rec)\n{\n'
                  '\tif (fCaptureLock == NULL || fPixels == 0) return;\n'
                  '\tIOLockLock(fCaptureLock);\n')
-    begin = fb.index('\t\tuintptr_t src = s->kernelAddress();')
-    end = fb.index('\t\ts->release();', begin)
-    fb = fb[:begin] + '''\t\tuintptr_t address = s->kernelAddress();
-\t\tuint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
-\t\tint32_t sw = (int32_t)get32(a, 8), sh = (int32_t)get32(a, 12);
-\t\tif (sw <= 0 || sh <= 0) { sw = (int32_t)s->width; sh = (int32_t)s->height; }
-\t\tif (w <= 0 || h <= 0) { w = sw; h = sh; }
-\t\tif (address && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 &&
-\t\t    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->memory) {
-\t\t\tstruct gd_rect source = { sx, sy, sw, sh }, destination = { dx, dy, w, h };
-\t\t\tif (fPlan != NULL && fStripeLines != NULL) {
-\t\t\t\tif (gd_present_prepare(fPlan, (void *)fPixels, (size_t)fRowBytes * fHeight,
-\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,
-\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination) && fPlan->valid) {
-\t\t\t\t\tpresentPlan(fPlan);
-\t\t\t\t}
-\t\t\t} else {
-\t\t\t\t(void)gd_present((void *)fPixels, (size_t)fRowBytes * fHeight,
-\t\t\t\t    (const void *)address, s->memory->getLength(), s->offset,
-\t\t\t\t    s->width, s->height, s->bytesPerRow, source, destination);
-\t\t\t}
+    begin = fb.index('\tuint32_t mask = get32(rec, 0x104);', fb.index('AppleCLCD::present(const uint8_t *rec)'))
+    end = fb.index('\n}\n\nbool\nIOMobileFramebufferUserClient::initWithTask', begin)
+    fb = fb[:begin] + '''\tif (!fConsolePaused) {
+\t\tint quiet = 0;
+\t\tfConsolePaused = true;
+\t\tif (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+\t\t\tIOLog("GIULIA FB: first present; muting panel text only\\n");
+\t\t\tvermeer_console_muted = 1;
+\t\t\t/* Clear stale console pixels before the first full-panel frame. */
+\t\t\tbzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+\t\t\tif (fComp != NULL) gcomp_invalidate_all(fComp);
 \t\t}
-''' + fb[end:]
+\t}
+\t(void)presentComposite(rec, 0u, 0u, fPixels);''' + fb[end:]
     fb = replace(fb, '\tuint32_t outCount = 0;\n',
                  '\tuint32_t outCount = 0;\n\tbool wroteStruct = false;\n')
     fb = replace(fb, '\tcase kSweetFBGetDotPitch:\n'
@@ -500,6 +641,10 @@ def native_display_patch(profile: Path, repository: Path):
     header = header.replace('#include <stdint.h>\n', '').replace('#include <stddef.h>\n', '')
     output += ''.join(difflib.unified_diff([], header.splitlines(True), fromfile='/dev/null',
                                          tofile='b/iokit/Kernel/arm/giulia_display.h'))
+    comp_header = kernel_source((repository / 'ios16/display/giulia_display_compositor.h').read_text())
+    comp_header = comp_header.replace('#include <stdint.h>\n', '').replace('#include <stddef.h>\n', '')
+    output += ''.join(difflib.unified_diff([], comp_header.splitlines(True), fromfile='/dev/null',
+                                         tofile='b/iokit/Kernel/arm/giulia_display_compositor.h'))
     capture = kernel_source((repository / 'ios16/display/giulia_screen_framebuffer.inc').read_text())
     output += ''.join(difflib.unified_diff([], capture.splitlines(True), fromfile='/dev/null',
                                          tofile='b/iokit/Kernel/arm/giulia_screen_framebuffer.inc'))

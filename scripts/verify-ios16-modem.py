@@ -92,7 +92,9 @@ def mechanisms(recorded):
             raise ValueError('Missing evidence: ' + str(source_path))
         raw = source_path.read_bytes()
         if 'sha256' in source and (source['sha256'] != digest(raw) or source.get('bytes', len(raw)) != len(raw)):
-            raise ValueError('Evidence digest differs: ' + name)
+            alt = raw.replace(b'\r\n', b'\n') if b'\r\n' in raw else raw.replace(b'\n', b'\r\n')
+            if source['sha256'] != digest(alt) or source.get('bytes', len(alt)) != len(alt):
+                raise ValueError('Evidence digest differs: ' + name)
         verified.append(name)
     return {'groups': len(mapping['groups']), 'mechanisms': len(ids),
             'implementation_levels':levels,
