@@ -179,10 +179,10 @@ class Terminal(unittest.TestCase):
                 capture.close()
 
     def test_bt_commands_validate_read_only_status_and_opt_in_probe(self):
-        for ok_cmd in ('bt.status', 'bt.probe', 'bt.start', 'bt.scan', 'bt.stop'):
+        for ok_cmd in ('bt.status', 'bt.probe', 'bt.start', 'bt.info', 'bt.scan', 'bt.stop'):
             self.assertEqual(terminal.wire_command(ok_cmd), (ok_cmd + '\n').encode('ascii'))
         for command in ('bt.status now', 'bt.probe now', 'bt.probe;ping', 'bt.status\nping',
-                        'bt.start now', 'bt.scan 5', 'bt.stop now', 'bt.reset'):
+                        'bt.start now', 'bt.info now', 'bt.scan 5', 'bt.stop now', 'bt.reset'):
             with self.assertRaises(ValueError): terminal.wire_command(command)
         with tempfile.TemporaryDirectory() as directory:
             capture = terminal.Capture(Path(directory))
@@ -191,12 +191,12 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(len(capture.filtered('bt')), 1)
                 commands = terminal.Commands(capture, 'fake')
                 self.assertEqual(commands.accept('watch bt.status 2'), 'Polling enabled.')
-                for no_watch in ('bt.probe', 'bt.start', 'bt.scan', 'bt.stop'):
+                for no_watch in ('bt.probe', 'bt.start', 'bt.info', 'bt.scan', 'bt.stop'):
                     with self.assertRaises(ValueError):
                         commands.accept('watch ' + no_watch + ' 2')
                 commands.watch = None
                 commands.accept('all')
-                for explicit in ('bt.probe', 'bt.start', 'bt.scan', 'bt.stop'):
+                for explicit in ('bt.probe', 'bt.start', 'bt.info', 'bt.scan', 'bt.stop'):
                     self.assertNotIn(explicit, commands.queue)
             finally:
                 capture.close()

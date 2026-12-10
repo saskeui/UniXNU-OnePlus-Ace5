@@ -10,7 +10,9 @@
  *   - bt.start:  double opt-in (requires giulia_debug=1 AND giulia_bt>=2); maps optional
  *     __BT_FW GBFWPK1 pack read-only, verifies SHA-256, downloads 3.2 Mbps bulk TLV rampatch
  *     (hmtbtfw20.tlv) + NVM (hmtnv20.bin), performs Stage-2 HCI_RESET resync + version/BD_ADDR/
- *     LE buffer queries, and keeps controller awake at 3.2 Mbps until bt.stop.
+ *     LE buffer/features queries, arms bidirectional QCA IBS (0xFE/0xFD/0xFC), and keeps session live.
+ *   - bt.info:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *     runs live HCI version/BD_ADDR/LE buffer/LE 5.4 feature queries with IBS wake & telemetry.
  *   - bt.scan:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
  *     runs bounded 2000 ms passive BLE scan (LE_Scan_Type=0x00, zero RF TX) and reports devices.
  *   - bt.stop:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2); cleanly quiesces
@@ -42,6 +44,7 @@ static struct {
     struct gbt_uart_state uart;
     struct gbt_uart_state ro_snap;
     struct gbt_qca_state qca;
+    struct gbt_ibs_state ibs;
     struct gbt_hw_bringup_state hw_br;
     struct gbt_fw_view fw_view;
     struct gbt_ble_scan_result scan;
@@ -253,9 +256,24 @@ static int gbt_hci_uart_set_baud(void *ctx, uint32_t baud)
     return err == GBT_UART_OK ? 0 : -1;
 }
 
+static int gbt_hci_uart_rx_poll_nb(void *ctx, uint8_t *buf, size_t cap, size_t *out_read)
+{
+    (void)ctx;
+    int err = gbt_uart_rx_poll(&gbt_uart_probe_ops, &gbt_rt.uart, buf, cap, out_read);
+    return err == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_IO;
+}
+
+static int gbt_hci_uart_rx_unget(void *ctx, uint8_t byte)
+{
+    (void)ctx;
+    int err = gbt_uart_rx_unget(&gbt_rt.uart, byte);
+    return err == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_BUFFER;
+}
+
 static const struct gbt_hci_io gbt_hci_ops = {
     NULL, gbt_hci_uart_tx, gbt_hci_uart_rx, gbt_hci_uart_drain,
-    gbt_hci_uart_set_baud, gbt_io_sleep_ms
+    gbt_hci_uart_set_baud, gbt_io_sleep_ms,
+    gbt_hci_uart_rx_poll_nb, gbt_hci_uart_rx_unget, &gbt_rt.ibs
 };
 
 static int gbt_optin_level(void)
@@ -293,9 +311,10 @@ static void gbt_log_status(const struct gbt_uart_state *u, int probe_err, unsign
     uint64_t fw_pa = 0ULL;
     size_t fw_bytes = 0u;
     int fw_rc = gbt_locate_bt_fw_segment(&fw_pa, &fw_bytes);
-    printf("GIULIA BT: status probe=%d giulia_bt=%d clocks_on=%u se_probed=%u hw_ready=%u running=%u fw_seg=%u fw_bytes=%lu writes=%u\n",
+    printf("GIULIA BT: status probe=%d giulia_bt=%d clocks_on=%u se_probed=%u hw_ready=%u running=%u ibs_en=%u fw_seg=%u fw_bytes=%lu writes=%u\n",
         probe_err, gbt_optin_level(), u->clocks_on, u->se_probed, u->hw_ready_for_fifo,
-        gbt_rt.running, fw_rc == GBT_FW_OK ? 1u : 0u, (unsigned long)fw_bytes, writes);
+        gbt_rt.running, gbt_rt.ibs.enabled, fw_rc == GBT_FW_OK ? 1u : 0u,
+        (unsigned long)fw_bytes, writes);
     printf("GIULIA BT: gpio wl_en16=0x%x/%u bt_en17=0x%x/%u sw_ctrl18=0x%x/%u pdc=%u/%u uart_mux=%u/%u/%u/%u mux_ok=%u\n",
         u->wl_en.cfg, u->wl_en.out_level, u->bt_en.cfg, u->bt_en.out_level,
         u->sw_ctrl.cfg, u->sw_ctrl.in_level, u->sw_ctrl_pdc_present, u->sw_ctrl_pdc_wake_en,
@@ -405,6 +424,54 @@ static int gbt_start_resolve_nvm(void *ctx, const char *nvm_name,
     return GBT_HCI_OK;
 }
 
+static const char *gbt_ble_addr_type_str(uint8_t t)
+{
+    switch (t) {
+    case 0u: return "pub";
+    case 1u: return "rnd";
+    case 2u: return "rpa-pub";
+    case 3u: return "rpa-rnd";
+    default: return "unk";
+    }
+}
+
+static const char *gbt_ble_evt_type_str(uint8_t e)
+{
+    switch (e) {
+    case 0x00u: return "ADV_IND";
+    case 0x01u: return "ADV_DIR";
+    case 0x02u: return "ADV_SCAN";
+    case 0x03u: return "ADV_NONCONN";
+    case 0x04u: return "SCAN_RSP";
+    case 0x13u: return "EXT_IND";
+    default:    return "ADV";
+    }
+}
+
+static void gbt_log_ibs_line(const char *tag)
+{
+    const struct gbt_ibs_state *b = &gbt_rt.ibs;
+    printf("GIULIA BT: %s ibs en=%u sleep_tx=%u sleep_rx=%u rx_fe=%u rx_fd=%u rx_fc=%u tx_fd=%u tx_fc=%u wake_ret=%u wake_to=%u cmd_ret=%u bad=0x%x(%u)\n",
+        tag, b->enabled, b->peer_tx_asleep, b->peer_rx_asleep,
+        b->rx_sleep_ind, b->rx_wake_ind, b->rx_wake_ack,
+        b->tx_wake_ind, b->tx_wake_ack, b->wake_retries,
+        b->wake_timeouts, b->cmd_wake_retries,
+        (unsigned)b->last_unexpected, (unsigned)b->has_unexpected);
+}
+
+static void gbt_log_le_features(uint64_t mask)
+{
+    printf("GIULIA BT: le_feat mask=0x%016llx le_2m=%u le_coded=%u ext_adv=%u per_adv=%u csa2=%u cis=%u bis=%u\n",
+        (unsigned long long)mask,
+        (unsigned)((mask >> 8) & 1ULL),
+        (unsigned)((mask >> 11) & 1ULL),
+        (unsigned)((mask >> 12) & 1ULL),
+        (unsigned)((mask >> 13) & 1ULL),
+        (unsigned)((mask >> 14) & 1ULL),
+        (unsigned)((mask >> 28) & 1ULL),
+        (unsigned)((mask >> 30) & 1ULL));
+}
+
 static void gbt_log_qca_summary(const char *tag, int hci_err, int shut_err, uint64_t boot_ms)
 {
     const struct gbt_qca_state *q = &gbt_rt.qca;
@@ -427,6 +494,8 @@ static void gbt_log_qca_summary(const char *tag, int hci_err, int shut_err, uint
             q->local_ver.lmp_ver, q->local_ver.lmp_subver, q->local_ver.manufacturer,
             q->le_buf_size.acl_pkt_len, q->le_buf_size.total_acl_pkts);
     }
+    if (q->has_le_features)
+        gbt_log_le_features(q->le_local_features);
     if (q->has_build_info)
         printf("GIULIA BT: build=%s\n", q->build_info);
     if (q->has_bdaddr)
@@ -455,6 +524,7 @@ static void gbt_worker(void *unused, wait_result_t wait)
         int opt_lvl = gbt_optin_level();
         uint64_t t0 = gbt_io_now_us(NULL);
         gbt_rt.used_fallback_nvm = 0u;
+        gbt_ibs_reset(&gbt_rt.ibs, 0u);
         if (gbt_hw_session_open() != GBT_UART_OK) goto probe_restore;
 
         struct gbt_qca_bringup_cfg cfg;
@@ -523,6 +593,7 @@ probe_restore:
             goto out;
         }
 
+        gbt_ibs_reset(&gbt_rt.ibs, 0u);
         struct gbt_qca_bringup_cfg cfg;
         gbt_hci_zero(&cfg, sizeof(cfg));
         cfg.oper_baud = 3200000u;
@@ -534,6 +605,8 @@ probe_restore:
         cfg.read_bd_addr = 1u;
         cfg.read_local_ver = 1u;
         cfg.read_le_buf_size = 1u;
+        cfg.read_le_features = 1u;
+        cfg.enable_ibs_after_resync = 1u;
         cfg.wcn7850_cc_mode = 1u;
         cfg.rampatch = patch_asset.data;
         cfg.rampatch_len = patch_asset.bytes;
@@ -549,8 +622,11 @@ probe_restore:
 
         if (hci_err == GBT_HCI_OK) {
             gbt_rt.running = 1u;
+            gbt_rt.ibs.enabled = 1u;
             gbt_log_qca_summary("start", hci_err, 0, boot_ms);
+            gbt_log_ibs_line("start");
         } else {
+            gbt_ibs_reset(&gbt_rt.ibs, 0u);
             gbt_log_qca_summary("start_fail", hci_err, 0, boot_ms);
             gbt_hw_session_close();
             printf("GIULIA BT: start cleanup restored=1 writes=%u\n", gbt_rt.write_count);
@@ -567,12 +643,16 @@ probe_restore:
             gbt_rt.scan.unique_count, gbt_rt.scan.invalid_events,
             gbt_rt.scan.scan_enable_ok, gbt_rt.scan.scan_disable_ok,
             gbt_rt.uart.rx_overflows);
+        gbt_log_ibs_line("scan");
         for (unsigned i = 0u; i < gbt_rt.scan.unique_count; i++) {
             const struct gbt_ble_adv_dev *d = &gbt_rt.scan.devs[i];
-            printf("GIULIA BT: adv[%u] addr=%02x:%02x:%02x:%02x:%02x:%02x type=%u evt=%u rssi=%d seen=%u name=%s\n",
+            printf("GIULIA BT: adv[%u] addr=%02x:%02x:%02x:%02x:%02x:%02x addr_type=%s(%u) evt=%s(0x%02x) rssi=%ddBm flags=0x%02x(%u) mfg=0x%04x(%u) seen=%u name=%s\n",
                 i, d->addr[5], d->addr[4], d->addr[3], d->addr[2], d->addr[1], d->addr[0],
-                d->addr_type, d->event_type, (int)d->last_rssi, d->seen_count,
-                d->has_name ? d->name : "-");
+                gbt_ble_addr_type_str(d->addr_type), (unsigned)d->addr_type,
+                gbt_ble_evt_type_str(d->event_type), (unsigned)d->event_type,
+                (int)d->last_rssi, (unsigned)d->ad_flags, (unsigned)d->has_flags,
+                (unsigned)d->mfg_company_id, (unsigned)d->has_mfg,
+                d->seen_count, d->has_name ? d->name : "-");
         }
     } else if (gbt_rt.mode == 5u) {
         if (!gbt_rt.running) {
@@ -580,11 +660,38 @@ probe_restore:
             goto out;
         }
         int rst_err = gbt_hci_reset(&gbt_hci_ops, 500000u, 16u);
+        gbt_log_ibs_line("stop");
+        gbt_rt.ibs.enabled = 0u;
         int shut_err = gbt_uart_shutdown(&gbt_uart_probe_ops, &gbt_rt.uart);
         gbt_hw_session_close();
         gbt_rt.running = 0u;
         printf("GIULIA BT: stop ok reset=%d shutdown=%d restored=1 rx_lost=%u writes=%u\n",
             rst_err, shut_err, gbt_rt.uart.rx_overflows, gbt_rt.write_count);
+    } else if (gbt_rt.mode == 6u) {
+        if (!gbt_rt.running || !gbt_rt.uart.initialized) {
+            printf("GIULIA BT: info rejected not_running=1 (run bt.start first)\n");
+            goto out;
+        }
+        struct gbt_hci_local_ver lv;
+        struct gbt_hci_le_buf_size lb;
+        uint8_t bd[6];
+        uint64_t lf = 0ULL;
+        gbt_hci_zero(&lv, sizeof(lv));
+        gbt_hci_zero(&lb, sizeof(lb));
+        gbt_hci_zero(bd, sizeof(bd));
+        int e_ver = gbt_hci_read_local_version(&gbt_hci_ops, &lv, 500000u);
+        int e_bd = gbt_hci_read_bd_addr(&gbt_hci_ops, bd, 500000u);
+        int e_buf = gbt_hci_le_read_buffer_size(&gbt_hci_ops, &lb, 500000u);
+        int e_feat = gbt_hci_le_read_local_features(&gbt_hci_ops, &lf, 500000u);
+        int first_err = e_ver ? e_ver : (e_bd ? e_bd : (e_buf ? e_buf : e_feat));
+        printf("GIULIA BT: info_live err=%d ver_err=%d bd_err=%d buf_err=%d feat_err=%d hci_ver=0x%x lmp_ver=0x%x lmp_sub=0x%x mfg=0x%x le_pkt=%u/%u bdaddr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+            first_err, e_ver, e_bd, e_buf, e_feat,
+            (unsigned)lv.hci_ver, (unsigned)lv.lmp_ver, (unsigned)lv.lmp_subver,
+            (unsigned)lv.manufacturer, (unsigned)lb.acl_pkt_len, (unsigned)lb.total_acl_pkts,
+            bd[5], bd[4], bd[3], bd[2], bd[1], bd[0]);
+        if (e_feat == GBT_HCI_OK)
+            gbt_log_le_features(lf);
+        gbt_log_ibs_line("info");
     }
 out:
     __atomic_store_n(&gbt_rt.pending, 0u, __ATOMIC_RELEASE);
@@ -619,6 +726,13 @@ static int gbt_command(const char *cmd)
         }
         mode = 4u;
         mode_name = "scan";
+    } else if (!strcmp(cmd, "bt.info")) {
+        if (!gs_enabled() || gbt_optin_level() < 2) {
+            printf("GIULIA BT: bt.info requires giulia_debug=1 giulia_bt=2\n");
+            return 1;
+        }
+        mode = 6u;
+        mode_name = "info";
     } else if (!strcmp(cmd, "bt.stop")) {
         if (!gs_enabled() || gbt_optin_level() < 2) {
             printf("GIULIA BT: bt.stop requires giulia_debug=1 giulia_bt=2\n");
@@ -627,7 +741,7 @@ static int gbt_command(const char *cmd)
         mode = 5u;
         mode_name = "stop";
     } else if (!strncmp(cmd, "bt.", 3)) {
-        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.scan,bt.stop\n");
+        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.stop\n");
         return 1;
     } else {
         return 0;

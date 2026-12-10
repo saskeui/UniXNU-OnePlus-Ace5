@@ -19,7 +19,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
                    'wifi.start','wifi.status','reboot.fastboot','reboot.status',
                    'haptics.status',
-                   'bt.status','bt.probe','bt.start','bt.scan','bt.stop',
+                   'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.stop',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status','idle.ret.probe',
                    'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe',
@@ -85,6 +85,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   bt.status               read-only WCN7850 GPIO 16..18/24..27 + GCC + GENI 0x00898000 + __BT_FW probe (no writes)
   bt.probe                opt-in WCN7850 H4 HCI/EDL probe (115200/3.2 Mbps; requires giulia_debug=1 giulia_bt>=1)
   bt.start                opt-in WCN7850 3.2 Mbps __BT_FW rampatch+NVM boot & HCI resync (requires giulia_debug=1 giulia_bt>=2)
+  bt.info                 opt-in live HCI version/BD_ADDR/LE 5.4 feature & IBS wake query after bt.start (giulia_debug=1 giulia_bt>=2)
   bt.scan                 opt-in 2s passive BLE scan after bt.start (zero RF TX; requires giulia_debug=1 giulia_bt>=2)
   bt.stop                 opt-in clean WCN7850 quiesce & BT_EN/pinmux/GCC restore (requires giulia_debug=1 giulia_bt>=2)
   screen.start            live screen with mouse/keyboard controls in browser
@@ -404,7 +405,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

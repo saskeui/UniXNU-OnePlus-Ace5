@@ -192,9 +192,61 @@ int main(void) {
         gwm_put32(rd+0x24000+0x340,0x00000000u);gwm_put32(rd+0x24000+0x344,0x018b4f18u);
     }
     assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
-    assert(s.rddm_elf_phnum==2 && s.rddm_bt_count==3);
+    assert(s.rddm_elf_phnum==2 && s.rddm_bt_mode==3 && s.rddm_bt_count==3);
     assert(s.rddm_bt[0]==0x018b0754u && s.rddm_bt[1]==0x018b67a4u && s.rddm_bt[2]==0x018b4f18u);
     assert(s.rddm_frame[0]==0x11u && s.rddm_frame[1]==0x22u && s.rddm_frame[2]==0x33u && s.rddm_frame[3]==0x44u);cases++;
+    /* Qualcomm WCN7850 BHIe rddm_header (version=1, header_size=0x208, 8x64B table):
+     * Q6-SFR at 0x208 + self-verified 4 MiB Q6-SRAM at 0x01400000 + 0x0140eaa8 err_fatal. */
+    init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
+    h.reg[0x48/4]=0xff05;h.reg[0x228/4]=3;h.reg[0x230/4]=0x5000du;h.reg[0x478/4]=0xb4037a68u;
+    {
+        unsigned char *rd=h.arena+GWM_RDDM_DATA;
+        memset(rd,0,0x420000);
+        gwm_put32(rd,1u);gwm_put32(rd+4,0x208u);
+        /* Entry 0: Q6-SFR (size=0x100) at offset 0x208. */
+        gwm_put64(rd+8,0x01564f60ull);gwm_put64(rd+16,0ull);gwm_put64(rd+24,0x100ull);
+        memcpy(rd+32,"Q6-SFR",7);memcpy(rd+52,"Q6-SFR.bin",11);
+        /* Entry 1: Q6-SRAM (vaddr=0x01400000, size=0x400000) padded to 0x1000 to exercise self-calibration! */
+        gwm_put64(rd+72,0x01400000ull);gwm_put64(rd+80,0x01400000ull);gwm_put64(rd+88,0x400000ull);
+        memcpy(rd+96,"Q6-SRAM",8);memcpy(rd+116,"Q6-SRAM.bin",12);
+        memcpy(rd+0x208,"Asserted in:0x1f26a9c:0x1f269ac, line#386\n",42);
+        /* Place Q6-SRAM payload at page-aligned 0x1000 with cmnos_thread_patch.c anchor + 0x0140eaa8 err words. */
+        unsigned char *sram=rd+0x1000;
+        memcpy(sram+0x100709,"cmnos_thread_patch.c",21);
+        gwm_put32(sram+0x00eaa8+132,0xaaaa0001u);gwm_put32(sram+0x00eaa8+136,0xbbbb0002u);
+        gwm_put32(sram+0x00eaa8+140,0xcccc0003u);gwm_put32(sram+0x00eaa8+156,0xdddd0004u);
+        /* Hexagon allocframe chain inside Q6-SRAM stack at 0x01580200. */
+        gwm_put32(sram+0x1801f0,0x4u);gwm_put32(sram+0x1801f4,0x0u);
+        gwm_put32(sram+0x1801f8,0x0u);gwm_put32(sram+0x1801fc,0x100u);
+        gwm_put32(sram+0x180200,0x01580240u);gwm_put32(sram+0x180204,0x01f269acu);
+        gwm_put32(sram+0x180240,0x01580280u);gwm_put32(sram+0x180244,0x018b0754u);
+        gwm_put32(sram+0x180280,0x00000000u);gwm_put32(sram+0x180284,0x018b67a4u);
+    }
+    assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
+    assert(s.rddm_elf_phnum==8 && s.rddm_bt_mode==1 && s.rddm_sram_verified==1);
+    assert(s.rddm_sfr_size==0x100u && s.rddm_sram_base==0x01400000u && s.rddm_sram_size==0x400000u && s.rddm_sram_off==0x1000u);
+    assert(s.rddm_bt_count==2 && s.rddm_bt[0]==0x018b0754u && s.rddm_bt[1]==0x018b67a4u);
+    assert(s.rddm_frame[0]==4u && s.rddm_frame[1]==0u && s.rddm_frame[2]==0u && s.rddm_frame[3]==0x100u);
+    assert(s.rddm_err[0]==0xaaaa0001u && s.rddm_err[1]==0xbbbb0002u && s.rddm_err[2]==0xcccc0003u && s.rddm_err[3]==0xdddd0004u);cases++;
+    /* Qualcomm rddm_header fallback scan (mode=2) when target_lr is saved without a valid FP link. */
+    init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
+    h.reg[0x48/4]=0xff05;h.reg[0x228/4]=3;h.reg[0x478/4]=0xb4037a68u;
+    {
+        unsigned char *rd=h.arena+GWM_RDDM_DATA;
+        memset(rd,0,0x420000);
+        gwm_put32(rd,1u);gwm_put32(rd+4,0x208u);
+        gwm_put64(rd+8,0x01564f60ull);gwm_put64(rd+24,0x100ull);
+        gwm_put64(rd+72,0x01400000ull);gwm_put64(rd+88,0x400000ull);
+        memcpy(rd+0x208,"Asserted in:0x1f26a9c:0x1f269ac, line#386\n",42);
+        unsigned char *sram=rd+0x308;
+        memcpy(sram+0x072278,"Q6-SFR",7);
+        gwm_put32(sram+0x190014,0x01f269acu);
+        gwm_put32(sram+0x190020,0x018ade28u);
+        gwm_put32(sram+0x190038,0x01d25584u);
+    }
+    assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
+    assert(s.rddm_sram_verified==1 && s.rddm_sram_off==0x308u && s.rddm_bt_mode==2);
+    assert(s.rddm_bt_count==2 && s.rddm_bt[0]==0x018ade28u && s.rddm_bt[1]==0x01d25584u);cases++;
     /* Malformed ELF32 RDDM (overflowing phnum) fails closed without OOB reads. */
     init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
     h.reg[0x48/4]=0xff05;h.reg[0x228/4]=3;h.reg[0x478/4]=0x80000002u;

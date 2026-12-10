@@ -80,6 +80,18 @@ struct mock_hw {
     unsigned peer_scan_params_seen;
     unsigned peer_scan_en_seen;
     unsigned peer_scan_dis_seen;
+    unsigned peer_le_feat_seen;
+    /* Strict QCA IBS simulation (reproduces live Ace 5 rx_fifo=1/48 0xFE / 0xFD storm). */
+    unsigned peer_ibs_strict;
+    unsigned peer_ibs_rx_asleep;
+    unsigned peer_ibs_tx_asleep;
+    unsigned peer_ibs_collide_once;
+    unsigned peer_ibs_retransmit_fd;
+    unsigned peer_ibs_fd_tx_count;
+    unsigned peer_ibs_fc_rx_count;
+    unsigned peer_ibs_fd_rx_count;
+    uint8_t  peer_hold_q[2048];
+    size_t   peer_hold_len;
     uint32_t peer_product_id, peer_soc_id;
     uint16_t peer_rom_ver, peer_patch_ver, peer_bid;
     uint8_t  peer_bdaddr[6];
@@ -105,6 +117,19 @@ static void rx_compact_if_empty(void)
     }
 }
 
+static void peer_emit_raw(const uint8_t *data, size_t n)
+{
+    if (hw.peer_ibs_strict && hw.peer_ibs_tx_asleep) {
+        assert(hw.peer_hold_len + n <= sizeof(hw.peer_hold_q));
+        if (n) memcpy(hw.peer_hold_q + hw.peer_hold_len, data, n);
+        hw.peer_hold_len += n;
+        rx_push_byte((uint8_t)GBT_IBS_WAKE_IND);
+        hw.peer_ibs_fd_tx_count++;
+        return;
+    }
+    rx_push(data, n);
+}
+
 static void peer_emit_cc(uint16_t op, const uint8_t *ret, size_t ret_len)
 {
     uint8_t pkt[260];
@@ -116,7 +141,7 @@ static void peer_emit_cc(uint16_t op, const uint8_t *ret, size_t ret_len)
     pkt[4] = (uint8_t)(op & 0xffu);
     pkt[5] = (uint8_t)((op >> 8) & 0xffu);
     if (ret_len) memcpy(pkt + 6u, ret, ret_len);
-    rx_push(pkt, 6u + ret_len);
+    peer_emit_raw(pkt, 6u + ret_len);
 }
 
 static void peer_emit_vse(const uint8_t *body, size_t len)
@@ -127,12 +152,42 @@ static void peer_emit_vse(const uint8_t *body, size_t len)
     pkt[1] = (uint8_t)GBT_HCI_EVT_VENDOR;
     pkt[2] = (uint8_t)len;
     if (len) memcpy(pkt + 3u, body, len);
-    rx_push(pkt, 3u + len);
+    peer_emit_raw(pkt, 3u + len);
 }
 
 static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
 {
-    if (!hw.peer_enabled || len < 4u || frame[0] != (uint8_t)GBT_H4_CMD) return;
+    if (!hw.peer_enabled || len == 0u) return;
+    if (len == 1u) {
+        if (frame[0] == (uint8_t)GBT_IBS_WAKE_IND) {
+            hw.peer_ibs_fd_rx_count++;
+            hw.peer_ibs_rx_asleep = 0u;
+            if (hw.peer_ibs_strict) {
+                if (hw.peer_ibs_collide_once) {
+                    hw.peer_ibs_collide_once = 0u;
+                    rx_push_byte((uint8_t)GBT_IBS_WAKE_IND);
+                    hw.peer_ibs_fd_tx_count++;
+                }
+                rx_push_byte((uint8_t)GBT_IBS_WAKE_ACK);
+            }
+            return;
+        }
+        if (frame[0] == (uint8_t)GBT_IBS_WAKE_ACK) {
+            hw.peer_ibs_fc_rx_count++;
+            hw.peer_ibs_tx_asleep = 0u;
+            if (hw.peer_hold_len > 0u) {
+                rx_push(hw.peer_hold_q, hw.peer_hold_len);
+                hw.peer_hold_len = 0u;
+            }
+            return;
+        }
+        return;
+    }
+    if (len < 4u || frame[0] != (uint8_t)GBT_H4_CMD) return;
+    if (hw.peer_ibs_strict && hw.peer_ibs_rx_asleep) {
+        /* While peer RX is asleep under strict IBS, commands without 0xFD wake are dropped! */
+        return;
+    }
     uint16_t op = gbt_le16(frame + 1u);
     uint8_t plen = frame[3];
     assert(len == (size_t)4u + (size_t)plen);
@@ -257,6 +312,14 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
     } else if (op == GBT_HCI_OP_LE_READ_BUF_SIZE) {
         uint8_t ret[4] = { GBT_HCI_STATUS_OK, 0xfbu, 0x00u, 0x08u }; /* 251 B x 8 pkts */
         peer_emit_cc(op, ret, sizeof(ret));
+    } else if (op == GBT_HCI_OP_LE_READ_LOCAL_FEAT) {
+        hw.peer_le_feat_seen++;
+        /* BT 5.4 WCN7850 feature bits: LE Enc, DLE, 2M, Coded, ExtAdv, PerAdv, CSA2, CIS, BIS. */
+        uint8_t ret[9] = {
+            GBT_HCI_STATUS_OK,
+            0x21u, 0x79u, 0x00u, 0x50u, 0x00u, 0x00u, 0x00u, 0x00u
+        };
+        peer_emit_cc(op, ret, sizeof(ret));
     } else if (op == GBT_HCI_OP_SET_EVENT_MASK && plen == 8u) {
         assert((p[7] & 0x20u) != 0u); /* bit 61 LE Meta Event must be enabled */
         hw.peer_evt_mask_seen++;
@@ -316,10 +379,10 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
                 8u,           /* data_len */
                 7u, 0x09u, 'E','x','t','B','T','5'
             };
-            rx_push(adv1, sizeof(adv1));
-            rx_push(adv1_dup, sizeof(adv1_dup));
-            rx_push(adv2, sizeof(adv2));
-            rx_push(adv3_ext, sizeof(adv3_ext));
+            peer_emit_raw(adv1, sizeof(adv1));
+            peer_emit_raw(adv1_dup, sizeof(adv1_dup));
+            peer_emit_raw(adv2, sizeof(adv2));
+            peer_emit_raw(adv3_ext, sizeof(adv3_ext));
         } else {
             hw.peer_scan_dis_seen++;
             /* Inject 6 queued trailing 0x3E LE Meta events right before 0x200C CC! */
@@ -327,7 +390,7 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
                 0x04u, 0x3eu, 12u, 0x02u, 0x01u, 0x00u, 0x01u,
                 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf1, 0u, (uint8_t)(int8_t)-50
             };
-            for (unsigned k = 0u; k < 6u; k++) rx_push(trailing, sizeof(trailing));
+            for (unsigned k = 0u; k < 6u; k++) peer_emit_raw(trailing, sizeof(trailing));
             uint8_t st = GBT_HCI_STATUS_OK;
             peer_emit_cc(op, &st, 1u);
         }
@@ -459,6 +522,14 @@ static uint32_t mock_read(void *ctx, unsigned space, unsigned off)
     case GBT_GENI_S_IRQ_STATUS:    return hw.s_irq_stat;
     case GBT_GENI_TX_FIFO_STATUS:  return 0u; /* FIFO ready to accept words */
     case GBT_GENI_RX_FIFO_STATUS: {
+        /* When strict IBS peer is holding queued HCI events waiting for host 0xFC,
+         * retransmit 0xFD just like real WCN7850 silicon whenever host drains rx_q! */
+        if (hw.peer_ibs_strict && hw.peer_ibs_tx_asleep &&
+            hw.peer_ibs_retransmit_fd && hw.peer_hold_len > 0u &&
+            hw.rx_head == hw.rx_tail) {
+            rx_push_byte((uint8_t)GBT_IBS_WAKE_IND);
+            hw.peer_ibs_fd_tx_count++;
+        }
         size_t avail = hw.rx_tail - hw.rx_head;
         if (avail == 0u) return 0u;
         unsigned max_words = (hw.hw_param1 >> 16) & 0xffu;
@@ -684,6 +755,7 @@ static const struct gbt_uart_io uart_io = {
 };
 
 static struct gbt_uart_state g_uart;
+static struct gbt_ibs_state g_ibs;
 
 static int hci_tx_cb(void *ctx, const uint8_t *buf, size_t len, unsigned timeout_us)
 {
@@ -712,8 +784,23 @@ static int hci_baud_cb(void *ctx, uint32_t baud)
     return gbt_uart_set_baud(&uart_io, &g_uart, baud) == GBT_UART_OK ? 0 : -1;
 }
 
+static int hci_rx_poll_nb_cb(void *ctx, uint8_t *buf, size_t cap, size_t *out_read)
+{
+    (void)ctx;
+    int e = gbt_uart_rx_poll(&uart_io, &g_uart, buf, cap, out_read);
+    return e == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_IO;
+}
+
+static int hci_rx_unget_cb(void *ctx, uint8_t byte)
+{
+    (void)ctx;
+    int e = gbt_uart_rx_unget(&g_uart, byte);
+    return e == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_BUFFER;
+}
+
 static const struct gbt_hci_io hci_io = {
-    &hw, hci_tx_cb, hci_rx_cb, hci_drain_cb, hci_baud_cb, mock_sleep_ms
+    &hw, hci_tx_cb, hci_rx_cb, hci_drain_cb, hci_baud_cb, mock_sleep_ms,
+    hci_rx_poll_nb_cb, hci_rx_unget_cb, &g_ibs
 };
 
 /* --- Suite 1: Strict read-only probe, zero-write proof & GCC clock gates --- */
@@ -1301,8 +1388,23 @@ static int live_hci_baud_cb(void *ctx, uint32_t baud)
     return e == GBT_UART_OK ? 0 : -1;
 }
 
+static int live_hci_rx_poll_nb_cb(void *ctx, uint8_t *buf, size_t cap, size_t *out_read)
+{
+    (void)ctx;
+    int e = gbt_uart_rx_poll(&live_probe_io, &g_uart, buf, cap, out_read);
+    return e == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_IO;
+}
+
+static int live_hci_rx_unget_cb(void *ctx, uint8_t byte)
+{
+    (void)ctx;
+    int e = gbt_uart_rx_unget(&g_uart, byte);
+    return e == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_BUFFER;
+}
+
 static const struct gbt_hci_io live_hci_io = {
-    &hw, live_hci_tx_cb, live_hci_rx_cb, live_hci_drain_cb, live_hci_baud_cb, mock_sleep_ms
+    &hw, live_hci_tx_cb, live_hci_rx_cb, live_hci_drain_cb, live_hci_baud_cb, mock_sleep_ms,
+    live_hci_rx_poll_nb_cb, live_hci_rx_unget_cb, &g_ibs
 };
 
 /* Load the exact Ace 5 live silicon snapshot from wave3-test1-wifi-battery-bt-audio-live.log. */
@@ -1831,6 +1933,216 @@ static void test_wave8e_rx_overflow_tracking(void)
     assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
 }
 
+/* --- Suite 18: Wave 10B QCA IBS Sleep/Wake & Live Silicon rx_fifo=1/48 Regression --- */
+static void test_wave10b_ibs_sleep_wake_and_rx_fifo_1_48_regression(void)
+{
+    /* Part A: Reproduce the EXACT Wave 8E live silicon failure (err=9 / GBT_HCI_RESYNC):
+     * 0xFE sits in rx_fifo=1/48, peer waits for host 0xFC before releasing HCI events,
+     * and with IBS disabled (old Wave 8E path) gbt_hci_set_event_mask hits GBT_HCI_RESYNC (9)! */
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 0u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    hw.peer_ibs_strict = 1u;
+    hw.peer_ibs_rx_asleep = 0u; /* WCN7850 woke RX on command, but TX needed host 0xFC! */
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_retransmit_fd = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND); /* exact rx_fifo=1/48 byte */
+    assert((mock_read(&hw, GBT_SPACE_UART_SE, GBT_GENI_RX_FIFO_STATUS) & GBT_RX_FIFO_WC_MASK) == 1u);
+    static const uint8_t evt_mask[8] = { 0xffu, 0xffu, 0xfbu, 0xffu, 0x07u, 0xf8u, 0xbfu, 0x3du };
+    assert(gbt_hci_set_event_mask(&hci_io, evt_mask, 5000u) == GBT_HCI_RESYNC);
+    assert(hw.peer_ibs_fc_rx_count == 0u && hw.peer_ibs_fd_tx_count == 255u);
+
+    /* Part B: Now enable Wave 10B bidirectional QCA IBS with the EXACT same rx_fifo=1/48
+     * 0xFE byte AND BOTH peer RX + TX asleep (strict bidirectional 0xFD <-> 0xFC)! */
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    hw.peer_ibs_strict = 1u;
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_retransmit_fd = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND); /* exact rx_fifo=1/48 */
+    assert((mock_read(&hw, GBT_SPACE_UART_SE, GBT_GENI_RX_FIFO_STATUS) & GBT_RX_FIFO_WC_MASK) == 1u);
+
+    /* bt.scan MUST succeed cleanly (err=0, NOT err=9!) and discover all 3 unique BLE devices! */
+    struct gbt_ble_scan_result sr;
+    assert(gbt_hci_ble_passive_scan(&hci_io, 200u, 5000u, mock_now_us, &hw, &sr) == GBT_HCI_OK);
+    assert(sr.scan_enable_ok == 1u && sr.scan_disable_ok == 1u);
+    assert(sr.total_reports == 4u && sr.unique_count == 3u && sr.invalid_events == 0u);
+    assert(g_ibs.rx_sleep_ind == 1u && g_ibs.tx_wake_ind >= 1u && g_ibs.rx_wake_ack >= 1u);
+    assert(g_ibs.rx_wake_ind >= 1u && g_ibs.tx_wake_ack >= 1u && g_ibs.wake_timeouts == 0u);
+    assert(hw.peer_ibs_fd_rx_count >= 1u && hw.peer_ibs_fc_rx_count >= 1u);
+
+    /* Part C: Simulate idle sleep between bt.scan and bt.info, INCLUDING simultaneous 0xFD collision! */
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_collide_once = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND);
+
+    struct gbt_hci_local_ver lv;
+    uint8_t bd[6];
+    struct gbt_hci_le_buf_size lb;
+    uint64_t lf = 0ULL;
+    assert(gbt_hci_read_local_version(&hci_io, &lv, 5000u) == GBT_HCI_OK);
+    assert(gbt_hci_read_bd_addr(&hci_io, bd, 5000u) == GBT_HCI_OK);
+    assert(gbt_hci_le_read_buffer_size(&hci_io, &lb, 5000u) == GBT_HCI_OK);
+    assert(gbt_hci_le_read_local_features(&hci_io, &lf, 5000u) == GBT_HCI_OK);
+    assert(lv.hci_ver == 0x0du && lv.manufacturer == 0x001du && lb.acl_pkt_len == 251u);
+    assert(memcmp(bd, hw.peer_bdaddr, 6u) == 0);
+    assert(lf == 0x0000000050007921ULL && hw.peer_le_feat_seen == 1u);
+
+    /* Part D: Silent peer RX sleep (NO 0xFE seen by host) -> automatic 1-time cmd_wake_retry recovers! */
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    g_ibs.peer_rx_asleep = 0u; /* host unaware peer slept */
+    uint32_t prev_retries = g_ibs.cmd_wake_retries;
+    assert(gbt_hci_reset(&hci_io, 5000u, 16u) == GBT_HCI_OK);
+    assert(g_ibs.cmd_wake_retries == prev_retries + 1u);
+
+    /* Part E: Unsolicited 0x04 H4 event already queued in RX FIFO before TX MUST NOT be dropped! */
+    hw.peer_ibs_rx_asleep = 0u;
+    hw.peer_ibs_tx_asleep = 0u;
+    g_ibs.peer_rx_asleep = 0u;
+    const uint8_t unsolicited_adv[] = {
+        0x04u, 0x3eu, 12u, 0x02u, 0x01u, 0x00u, 0x01u,
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf1, 0u, (uint8_t)(int8_t)-55
+    };
+    rx_push(unsolicited_adv, sizeof(unsolicited_adv));
+    /* Command sync drains IBS, pushes 0x04 back via rx_unget, skips the 0x3E event cleanly,
+     * and returns the matching Command Complete for HCI_RESET (0x0C03)! */
+    assert(gbt_hci_reset(&hci_io, 5000u, 0u) == GBT_HCI_OK);
+    assert(g_ibs.has_unexpected == 0u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
+/* --- Suite 19: Wave 10B BLE AD Flags / Mfg Company ID / Name Upgrade & LE 5.4 Features --- */
+static void test_wave10b_ble_ad_flags_mfg_and_le_features(void)
+{
+    struct gbt_ble_scan_result sr;
+    memset(&sr, 0, sizeof(sr));
+
+    /* Legacy ADV_IND with AD Flags (0x06), Apple Company ID (0x004c), and Shortened Name "iPh". */
+    struct gbt_hci_event ev1;
+    memset(&ev1, 0, sizeof(ev1));
+    ev1.evt_code = GBT_HCI_EVT_LE_META;
+    const uint8_t p1[] = {
+        0x02u, 0x01u,             /* subevt=0x02, num=1 */
+        0x00u, 0x01u,             /* ADV_IND, random addr */
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+        14u,                      /* ad_len */
+        2u, 0x01u, 0x06u,         /* AD Flags = 0x06 (LE General Disc + BR/EDR Not Supported) */
+        5u, 0xffu, 0x4cu, 0x00u, 0x10u, 0x05u, /* Apple Inc. (0x004c) mfg data */
+        4u, 0x08u, 'i', 'P', 'h', /* Shortened Local Name */
+        (uint8_t)(int8_t)-58
+    };
+    ev1.plen = (uint8_t)sizeof(p1);
+    memcpy(ev1.payload, p1, sizeof(p1));
+    assert(gbt_hci_parse_le_adv_report(&ev1, &sr) == GBT_HCI_OK);
+    assert(sr.unique_count == 1u && sr.total_reports == 1u);
+    assert(sr.devs[0].has_flags == 1u && sr.devs[0].ad_flags == 0x06u);
+    assert(sr.devs[0].has_mfg == 1u && sr.devs[0].mfg_company_id == 0x004cu);
+    assert(sr.devs[0].has_name == 1u && sr.devs[0].name_complete == 0u);
+    assert(strcmp(sr.devs[0].name, "iPh") == 0);
+
+    /* Follow-up SCAN_RSP for same address upgrades Shortened Name -> Complete Local Name! */
+    struct gbt_hci_event ev2;
+    memset(&ev2, 0, sizeof(ev2));
+    ev2.evt_code = GBT_HCI_EVT_LE_META;
+    const uint8_t p2[] = {
+        0x02u, 0x01u,
+        0x04u, 0x01u,             /* SCAN_RSP, random addr */
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+        11u,
+        10u, 0x09u, 'i','P','h','o','n','e',' ','1','6',
+        (uint8_t)(int8_t)-54
+    };
+    ev2.plen = (uint8_t)sizeof(p2);
+    memcpy(ev2.payload, p2, sizeof(p2));
+    assert(gbt_hci_parse_le_adv_report(&ev2, &sr) == GBT_HCI_OK);
+    assert(sr.unique_count == 1u && sr.total_reports == 2u && sr.devs[0].seen_count == 2u);
+    assert(sr.devs[0].has_name == 1u && sr.devs[0].name_complete == 1u);
+    assert(strcmp(sr.devs[0].name, "iPhone 16") == 0);
+    assert(sr.devs[0].last_rssi == -54 && sr.devs[0].mfg_company_id == 0x004cu);
+
+    /* Extended Adv Report (subevt 0x0D) with Google Company ID (0x00e0) and no local name. */
+    struct gbt_hci_event ev3;
+    memset(&ev3, 0, sizeof(ev3));
+    ev3.evt_code = GBT_HCI_EVT_LE_META;
+    const uint8_t p3[] = {
+        0x0du, 0x01u,
+        0x13u, 0x00u,
+        0x01u,
+        0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33,
+        0x01u, 0x00u, 0x00u, 0x7fu,
+        (uint8_t)(int8_t)-67,
+        0x00u, 0x00u, 0x00u, 0,0,0,0,0,0,
+        6u,
+        5u, 0xffu, 0xe0u, 0x00u, 0x01u, 0x02u
+    };
+    ev3.plen = (uint8_t)sizeof(p3);
+    memcpy(ev3.payload, p3, sizeof(p3));
+    assert(gbt_hci_parse_le_adv_report(&ev3, &sr) == GBT_HCI_OK);
+    assert(sr.unique_count == 2u && sr.devs[1].has_mfg == 1u && sr.devs[1].mfg_company_id == 0x00e0u);
+    assert(sr.devs[1].has_name == 0u && sr.devs[1].last_rssi == -67);
+
+    /* End-to-end bring-up with enable_ibs_after_resync=1 & read_le_features=1. */
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 0u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    struct gbt_qca_bringup_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cmd_timeout_us = 2000u;
+    cfg.resync_attempts = 2u;
+    cfg.read_local_ver = 1u;
+    cfg.read_bd_addr = 1u;
+    cfg.read_le_buf_size = 1u;
+    cfg.read_le_features = 1u;
+    cfg.enable_ibs_after_resync = 1u;
+    cfg.wcn7850_cc_mode = 1u;
+    struct gbt_qca_state st;
+    assert(gbt_qca_bringup(&hci_io, &cfg, &st) == GBT_HCI_OK);
+    assert(g_ibs.enabled == 1u);
+    assert(st.has_le_features == 1u && st.le_local_features == 0x0000000050007921ULL);
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
+/* --- Suite 20: Wave 10B UART rx_unget Ordering & Stash Capacity Bounds --- */
+static void test_wave10b_uart_rx_unget_and_stash_bounds(void)
+{
+    reset_hw();
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    /* Push a 4-byte word, read 1 byte (3 bytes land in rx_stash), unget byte 0 -> order intact! */
+    const uint8_t seq[4] = { 0x04u, 0x3eu, 0x1du, 0x02u };
+    rx_push(seq, sizeof(seq));
+    uint8_t b = 0u;
+    size_t got = 0u;
+    assert(gbt_uart_rx_poll(&uart_io, &g_uart, &b, 1u, &got) == GBT_UART_OK);
+    assert(got == 1u && b == 0x04u && g_uart.rx_stash_len == 3u && g_uart.rx_bytes == 1u);
+    assert(gbt_uart_rx_unget(&g_uart, b) == GBT_UART_OK);
+    assert(g_uart.rx_stash_len == 4u && g_uart.rx_bytes == 0u);
+
+    uint8_t out[4];
+    assert(gbt_uart_rx_exact(&uart_io, &g_uart, out, sizeof(out), 1000u) == GBT_UART_OK);
+    assert(memcmp(out, seq, sizeof(seq)) == 0 && g_uart.rx_bytes == 4u);
+
+    /* Fill stash to exact GBT_UART_RX_STASH_CAP (8) and verify 9th unget returns GBT_UART_BUSY! */
+    for (unsigned i = 0u; i < GBT_UART_RX_STASH_CAP; i++)
+        assert(gbt_uart_rx_unget(&g_uart, (uint8_t)(0xa0u + i)) == GBT_UART_OK);
+    assert(gbt_uart_rx_unget(&g_uart, 0xffu) == GBT_UART_BUSY);
+    uint8_t popped[GBT_UART_RX_STASH_CAP];
+    assert(gbt_uart_rx_exact(&uart_io, &g_uart, popped, sizeof(popped), 1000u) == GBT_UART_OK);
+    /* LIFO unget order: last unget (0xa7) pops first. */
+    for (unsigned i = 0u; i < GBT_UART_RX_STASH_CAP; i++)
+        assert(popped[i] == (uint8_t)(0xa0u + (GBT_UART_RX_STASH_CAP - 1u - i)));
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    assert(gbt_uart_rx_unget(&g_uart, 0x00u) == GBT_UART_ARGUMENT);
+}
+
 int main(void)
 {
     test_ro_probe_zero_writes_and_clock_gates();
@@ -1850,6 +2162,9 @@ int main(void)
     test_wave8e_bulk_rampatch_nvm_and_hci_info();
     test_wave8e_passive_ble_scan_and_adv_parser();
     test_wave8e_rx_overflow_tracking();
-    printf("ios16_bt_hci: all 17 suites passed\n");
+    test_wave10b_ibs_sleep_wake_and_rx_fifo_1_48_regression();
+    test_wave10b_ble_ad_flags_mfg_and_le_features();
+    test_wave10b_uart_rx_unget_and_stash_bounds();
+    printf("ios16_bt_hci: all 20 suites passed\n");
     return 0;
 }
