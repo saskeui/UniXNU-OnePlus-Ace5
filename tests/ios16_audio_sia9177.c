@@ -440,6 +440,72 @@ static void test_geni_i2c4_clock_gated_probe(void)
            rep.stage == GSIA9177_PROBE_IO_ERROR && m.i2c4_reads == 0u);
 }
 
+static void test_pinmux_clk_formatter(void)
+{
+    struct mock_mmio m;
+    struct gsia9177_mmio_io io = { &m, mock_mmio_read32 };
+    struct gsia9177_geni_report rep;
+    char buf[512];
+
+    /* 1. Healthy clocks + released resets -> gate_l=0x0, gate_r=0x0, full hex/pinmux. */
+    init_healthy_mmio(&m);
+    m.gcc_s7_cmd = 0x80000000u;
+    m.gcc_s7_cfg = 0x00000105u;
+    m.tlmm_io[GSIA9177_GPIO_RST_LEFT] = 0x0u;
+    m.tlmm_io[GSIA9177_GPIO_RST_RIGHT] = 0x0u;
+    m.tlmm_cfg[GSIA9177_GPIO_WCD939X_RST] = 0x00000203u; /* OE=1, pull-up */
+    m.tlmm_io[GSIA9177_GPIO_WCD939X_RST] = 0x3u;
+    assert(gsia9177_probe_geni_i2c(&io, &rep) == GSIA9177_OK);
+
+    size_t n = gsia9177_format_pinmux_clk_status(&rep, buf, sizeof(buf));
+    assert(n > 100u && n < sizeof(buf) && buf[n] == '\0');
+    assert(strstr(buf, "GIULIA AUDIO: sia9177_pins ") != NULL);
+    assert(strstr(buf, "clk(s7_cbcr=0x1,s7_cmd=0x80000000,s7_cfg=0x105,s_ahb=0x80000002,core=0x1,vote1=0x20180)") != NULL);
+    assert(strstr(buf, "sda78(v=1,mux=1,oe=0,in=1,cfg=0x7)") != NULL);
+    assert(strstr(buf, "scl79(v=1,mux=1,oe=0,in=1,cfg=0x7)") != NULL);
+    assert(strstr(buf, "rst_l173(v=1,mux=0,oe=1,in=0,out=0,cfg=0x200)") != NULL);
+    assert(strstr(buf, "rst_r178(v=1,mux=0,oe=1,in=0,out=0,cfg=0x200)") != NULL);
+    assert(strstr(buf, "wcd107(v=1,mux=0,oe=1,in=1,out=1,cfg=0x203)") != NULL);
+    assert(strstr(buf, "gate_l=0x0 gate_r=0x0 writes=0") != NULL);
+
+    /* 2. Wave 5 live silicon state (s_ahb=1, core=1, s7=0) -> ZERO I2C4 reads,
+     *    exact GCC s7_cbcr/s7_cmd/s7_cfg hex and TLMM GPIO 78/79/173/178/107 cfg shown. */
+    init_healthy_mmio(&m);
+    m.gcc_s7 = GSIA9177_CBCR_CLK_OFF;
+    m.gcc_s7_cmd = 0x80000000u;
+    m.gcc_s7_cfg = 0x00000000u;
+    m.tlmm_cfg[GSIA9177_GPIO_SDA] = 0x000000c7u;
+    m.tlmm_io[GSIA9177_GPIO_SDA] = 0x1u;
+    m.tlmm_cfg[GSIA9177_GPIO_SCL] = 0x000000c7u;
+    m.tlmm_io[GSIA9177_GPIO_SCL] = 0x1u;
+    m.tlmm_io[GSIA9177_GPIO_RST_LEFT] = 0x0u;
+    m.tlmm_io[GSIA9177_GPIO_RST_RIGHT] = 0x0u;
+    m.tlmm_io[GSIA9177_GPIO_WCD939X_RST] = 0x0u;
+    assert(gsia9177_probe_geni_i2c(&io, &rep) == GSIA9177_ECLOCK);
+    assert(m.i2c4_reads == 0u);
+    assert(rep.s_ahb_on == 1u && rep.core_on == 1u && rep.s7_on == 0u);
+
+    n = gsia9177_format_pinmux_clk_status(&rep, buf, sizeof(buf));
+    assert(n > 100u && n < sizeof(buf) && buf[n] == '\0');
+    assert(strstr(buf, "s7_cbcr=0x80000000,s7_cmd=0x80000000,s7_cfg=0x0") != NULL);
+    assert(strstr(buf, "sda78(v=1,mux=1,oe=0,in=1,cfg=0xc7)") != NULL);
+    assert(strstr(buf, "scl79(v=1,mux=1,oe=0,in=1,cfg=0xc7)") != NULL);
+    assert(strstr(buf, "rst_l173(v=1,mux=0,oe=1,in=0,out=0,cfg=0x200)") != NULL);
+    assert(strstr(buf, "rst_r178(v=1,mux=0,oe=1,in=0,out=0,cfg=0x200)") != NULL);
+    assert(strstr(buf, "wcd107(v=1,mux=0,oe=1,in=0,out=0,cfg=0x200)") != NULL);
+    assert(strstr(buf, "writes=0") != NULL);
+
+    /* 3. Truncation, cap=1, cap=0, and NULL report edge cases. */
+    char tiny[20];
+    size_t tn = gsia9177_format_pinmux_clk_status(&rep, tiny, sizeof(tiny));
+    assert(tn == 19u && tiny[19] == '\0');
+    char one[1];
+    assert(gsia9177_format_pinmux_clk_status(&rep, one, sizeof(one)) == 0u && one[0] == '\0');
+    assert(gsia9177_format_pinmux_clk_status(&rep, tiny, 0u) == 0u);
+    assert(gsia9177_format_pinmux_clk_status(NULL, buf, sizeof(buf)) > 0u);
+    assert(strstr(buf, "report=null writes=0") != NULL);
+}
+
 int main(void)
 {
     test_topology_and_dump_table();
@@ -447,6 +513,7 @@ int main(void)
     test_faults_pvdd_volume_and_codec();
     test_chip_ro_probe_and_soft_mute();
     test_geni_i2c4_clock_gated_probe();
+    test_pinmux_clk_formatter();
     puts("Ace 5 SIA9177 register map, soft-mute/volume tables, and clock-gated GENI I2C4 probe passed");
     return 0;
 }

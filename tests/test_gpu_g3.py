@@ -106,6 +106,8 @@ static void sync_aon_window()
     g_gmu_win[0x2204 / 4] = (uint32_t)(g_aon_ticks >> 32);
 }
 
+static void IOSleep(unsigned) {}
+
 static void IODelay(unsigned us)
 {
     ++g_delay_calls;
@@ -251,7 +253,7 @@ struct IOMemoryDescriptor {
             va = (uint64_t)(uintptr_t)g_a750_pdc;
         } else if (pa == 0x03d00000ULL && (bytes == 0x10000ULL || bytes == 0x40000ULL)) {
             va = (uint64_t)(uintptr_t)g_a750_gpu;
-        } else if (pa == 0x9b09a000ULL && bytes == 0x2000ULL) {
+        } else if (pa == 0x9b09a000ULL && (bytes == 0x1000ULL || bytes == 0x2000ULL)) {
             va = (uint64_t)(uintptr_t)g_a750_zap_carveout;
         } else {
             assert(false && "unexpected physical map");
@@ -328,6 +330,8 @@ struct GiuliaGPU {
     static int a750RingRead64(void *, unsigned, uint32_t, uint64_t *);
     static int a750RingWrite64(void *, unsigned, uint32_t, uint64_t);
     static int a750RingZapLoad(void *, int *);
+    static int a750RingSmmuAperture(void *, int *);
+    static void a750RingCheckpoint(void *, const char *, uint32_t, uint32_t);
     static int a750Barrier(void *);
     static int a750DelayUs(void *, unsigned);
     static int a750ScmCall(void *, struct ggs_regs *);
@@ -617,6 +621,11 @@ int main()
         assert(gpu.a750RingCommand() == 0);
         assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
         assert(!gpu.gmuFaulted);
+        assert(has_log("GIULIA GPU A750 RING: step=enter"));
+        assert(has_log("GIULIA GPU A750 RING: step=cb0_switch_ok"));
+        assert(has_log("GIULIA GPU A750 RING: step=gx_cfg_ok"));
+        assert(has_log("GIULIA GPU A750 RING: step=cp_init_ok"));
+        assert(has_log("GIULIA GPU A750 RING: step=fence_done"));
         assert(has_log("GIULIA GPU A750 RING: map cb0=1 restored=1 tbl=3"));
         assert(has_log("GIULIA GPU A750 RING: rb0 wptr=25 rptr=25 sh=25 fence=0xa750beef(ok=1) ts=0xa7500001(ok=1)"));
         assert(has_log("GIULIA GPU A750 RING: result=ok phase=done err=0 sub=0 halt=1 rb=0 fence_ok=1 acceleration=0"));
@@ -633,7 +642,9 @@ int main()
         assert(gpu.a750RingCommand() == 0);
         assert(gpu.zapAuthenticated);
         assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
-        assert(has_log("GIULIA GPU A750 RING: cp gx=107 cgc=1 unhalt=1 init=1 zap=1/1/1 secvid=0x1->0"));
+        assert(has_log("GIULIA GPU A750 RING: step=zap_init_img"));
+        assert(has_log("GIULIA GPU A750 RING: step=zap_auth_reset"));
+        assert(has_log("GIULIA GPU A750 RING: cp gx=102 cgc=1 unhalt=1 init=1 zap=1/1/1 secvid=0x1->0"));
         assert(has_log("GIULIA GPU A750 RING: rb0 wptr=27 rptr=27 sh=27 fence=0xa750beef(ok=1) ts=0xa7500001(ok=1)"));
         assert(has_log("GIULIA GPU A750 RING: result=ok phase=done err=0 sub=0 halt=1 rb=0 fence_ok=1 acceleration=0"));
     }

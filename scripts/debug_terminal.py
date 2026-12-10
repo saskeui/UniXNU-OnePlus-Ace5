@@ -22,7 +22,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'bt.status','bt.probe',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status',
-                   'platform.pas.probe','platform.smem.status',
+                   'platform.pas.probe','platform.smem.status','platform.media.status',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
                    'audio.status','audio.map','audio.preflight','audio.start','audio.stop','audio.test',
@@ -46,7 +46,7 @@ TOPICS = {
     'power': r'GIULIA POWER:|GIULIA CPUFREQ:|GIULIA BATTERY:|GIULIA IDLE:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
     'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
     'bt': r'GIULIA BT:|WCN7850|BT_KIWI|GENI.*898000|\bHCI\b|\bEDL\b',
-    'platform': r'GIULIA PLATFORM:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
+    'platform': r'GIULIA PLATFORM:|GIULIA MEDIA:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
     'all': r'.',
 }
 HELP = '''Device commands (new kernel needed except help/ping/status/replay/sample):
@@ -65,7 +65,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.a750.start          opt-in Adreno 750v2 G3 GMU+SMMU+3-queue HFI+GX start (giulia_debug=1, mode 3)
   gpu.a750.ring           opt-in Adreno 750v2 G4 CP/SQE/ZAP + RB0 CP_MEM_WRITE fence proof (after gpu.a750.start)
   usb.ncm.status          USB CDC-NCM en1 480 Mbps Ethernet link/ring/counter status (giulia_usb_ncm=1)
-  audio.status           audio implementation stage; no live hardware query
+  audio.status           audio stage + read-only SIA9177 I2C4 GCC/TLMM pinmux probe (writes=0)
   audio.map              firmware/source board metadata; does not map MMIO
   audio.preflight        opted-in runtime firmware/provider status
   audio.start / audio.stop   require native platform lease (not yet supplied)
@@ -90,6 +90,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   idle.status             PSCI CPU_SUSPEND probe, screen-off EPSS floor & Prime cluster gating stats
   platform.pas.probe      read-only SM8650 SCM64 PAS_IS_SUPPORTED probe for 9 subsystems (writes=0)
   platform.smem.status    read-only SM8650 SMEM 0x81d00000 TOC/SMP2P/GLINK & IPCC MPROC probe (writes=0)
+  platform.media.status   read-only SM8650 Iris VPU/Titan 880 Cam/SN220T NFC clock-gated probe (writes=0)
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)

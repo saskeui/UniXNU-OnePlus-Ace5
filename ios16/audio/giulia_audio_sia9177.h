@@ -918,4 +918,136 @@ static inline size_t gsia9177_format_geni_status(
     buf[written] = '\0';
     return written;
 }
+
+struct gsia9177_fmt {
+    char *buf;
+    size_t cap;
+    size_t len;
+};
+
+static inline void gsia9177_fmt_putc(struct gsia9177_fmt *f, char c)
+{
+    if (f->buf && f->cap > 0u && f->len + 1u < f->cap) {
+        f->buf[f->len] = c;
+    }
+    f->len++;
+}
+
+static inline void gsia9177_fmt_puts(struct gsia9177_fmt *f, const char *s)
+{
+    if (!s) {
+        return;
+    }
+    while (*s != '\0') {
+        gsia9177_fmt_putc(f, *s++);
+    }
+}
+
+static inline void gsia9177_fmt_u32(struct gsia9177_fmt *f, uint32_t v)
+{
+    char tmp[16];
+    unsigned n = 0u;
+    if (v == 0u) {
+        gsia9177_fmt_putc(f, '0');
+        return;
+    }
+    while (v > 0u && n < 16u) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0u) {
+        gsia9177_fmt_putc(f, tmp[--n]);
+    }
+}
+
+static inline void gsia9177_fmt_hex32(struct gsia9177_fmt *f, uint32_t v)
+{
+    static const char hex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+    char tmp[16];
+    unsigned n = 0u;
+    gsia9177_fmt_puts(f, "0x");
+    if (v == 0u) {
+        gsia9177_fmt_putc(f, '0');
+        return;
+    }
+    while (v > 0u && n < 16u) {
+        tmp[n++] = hex[v & 0xfu];
+        v >>= 4;
+    }
+    while (n > 0u) {
+        gsia9177_fmt_putc(f, tmp[--n]);
+    }
+}
+
+static inline void gsia9177_fmt_gpio(struct gsia9177_fmt *f, const char *label,
+    const struct gsia9177_gpio_snap *pin, unsigned include_out)
+{
+    gsia9177_fmt_puts(f, label);
+    gsia9177_fmt_puts(f, "(v=");
+    gsia9177_fmt_u32(f, pin ? (uint32_t)pin->valid : 0u);
+    gsia9177_fmt_puts(f, ",mux=");
+    gsia9177_fmt_u32(f, pin ? (uint32_t)pin->func_sel : 0u);
+    gsia9177_fmt_puts(f, ",oe=");
+    gsia9177_fmt_u32(f, pin ? (uint32_t)pin->oe : 0u);
+    gsia9177_fmt_puts(f, ",in=");
+    gsia9177_fmt_u32(f, pin ? (uint32_t)pin->in_level : 0u);
+    if (include_out) {
+        gsia9177_fmt_puts(f, ",out=");
+        gsia9177_fmt_u32(f, pin ? (uint32_t)pin->out_level : 0u);
+    }
+    gsia9177_fmt_puts(f, ",cfg=");
+    gsia9177_fmt_hex32(f, pin ? pin->cfg : 0u);
+    gsia9177_fmt_putc(f, ')');
+}
+
+/* Freestanding read-only formatter for GCC SE7 clock hex (0x170c8/0x170cc/0x170d0)
+ * and TLMM GPIO 78/79 (I2C4 SDA/SCL), 173/178 (SIA9177 L/R reset), and 107
+ * (WCD939x reset) pinmux/cfg snapshots. Zero hardware writes.
+ */
+static inline size_t gsia9177_format_pinmux_clk_status(
+    const struct gsia9177_geni_report *r, char *buf, size_t cap)
+{
+    struct gsia9177_fmt f = { buf, cap, 0u };
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    if (!r) {
+        gsia9177_fmt_puts(&f, "GIULIA AUDIO: sia9177_pins report=null writes=0");
+        size_t written = f.len < (cap - 1u) ? f.len : (cap - 1u);
+        buf[written] = '\0';
+        return written;
+    }
+    gsia9177_fmt_puts(&f, "GIULIA AUDIO: sia9177_pins clk(s7_cbcr=");
+    gsia9177_fmt_hex32(&f, r->gcc_s7);
+    gsia9177_fmt_puts(&f, ",s7_cmd=");
+    gsia9177_fmt_hex32(&f, r->gcc_s7_cmd_rcgr);
+    gsia9177_fmt_puts(&f, ",s7_cfg=");
+    gsia9177_fmt_hex32(&f, r->gcc_s7_cfg_rcgr);
+    gsia9177_fmt_puts(&f, ",s_ahb=");
+    gsia9177_fmt_hex32(&f, r->gcc_s_ahb);
+    gsia9177_fmt_puts(&f, ",core=");
+    gsia9177_fmt_hex32(&f, r->gcc_core);
+    gsia9177_fmt_puts(&f, ",vote1=");
+    gsia9177_fmt_hex32(&f, r->gcc_vote1);
+    gsia9177_fmt_puts(&f, ") ");
+    gsia9177_fmt_gpio(&f, "sda78", &r->pin_sda, 0u);
+    gsia9177_fmt_putc(&f, ' ');
+    gsia9177_fmt_gpio(&f, "scl79", &r->pin_scl, 0u);
+    gsia9177_fmt_putc(&f, ' ');
+    gsia9177_fmt_gpio(&f, "rst_l173", &r->pin_rst_left, 1u);
+    gsia9177_fmt_putc(&f, ' ');
+    gsia9177_fmt_gpio(&f, "rst_r178", &r->pin_rst_right, 1u);
+    gsia9177_fmt_putc(&f, ' ');
+    gsia9177_fmt_gpio(&f, "wcd107", &r->pin_rst_wcd, 1u);
+    gsia9177_fmt_puts(&f, " gate_l=");
+    gsia9177_fmt_hex32(&f, gsia9177_se7_ready_for_i2c_read(r, 0u));
+    gsia9177_fmt_puts(&f, " gate_r=");
+    gsia9177_fmt_hex32(&f, gsia9177_se7_ready_for_i2c_read(r, 1u));
+    gsia9177_fmt_puts(&f, " writes=0");
+    size_t written = f.len < (cap - 1u) ? f.len : (cap - 1u);
+    buf[written] = '\0';
+    return written;
+}
 #endif

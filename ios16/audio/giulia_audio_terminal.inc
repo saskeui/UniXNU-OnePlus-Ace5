@@ -108,6 +108,7 @@ static void gaudio_print_sia9177_probe(void)
 {
     static const struct gsia9177_mmio_io io = { NULL, gaudio_i2c4_read32 };
     struct gsia9177_geni_report rep;
+    char detail[512];
     (void)gsia9177_probe_geni_i2c(&io, &rep);
     printf("GIULIA AUDIO: sia9177_i2c4 stage=%u clocks_ok=%u s_ahb=%u core=%u s7=%u proto=%u i2c=%u bus_idle=%u ios=0x%x fifo=%u tx_d=%u rx_d=%u rst_l=%u rst_r=%u wcd_rst=%u writes=0\n",
         (unsigned)rep.stage, (unsigned)rep.clocks_ok, (unsigned)rep.s_ahb_on,
@@ -116,6 +117,9 @@ static void gaudio_print_sia9177_probe(void)
         (unsigned)rep.fifo_enabled, (unsigned)rep.tx_fifo_depth, (unsigned)rep.rx_fifo_depth,
         (unsigned)rep.pin_rst_left.in_level, (unsigned)rep.pin_rst_right.in_level,
         (unsigned)rep.pin_rst_wcd.in_level);
+    if (gsia9177_format_pinmux_clk_status(&rep, detail, sizeof(detail)) > 0u) {
+        printf("%s\n", detail);
+    }
 }
 #else
 static void gaudio_print_sia9177_probe(void)

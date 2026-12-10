@@ -17,6 +17,7 @@
 #include "giulia_platform_resources.h"
 #if defined(KERNEL) || defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
 #include "giulia_scm_pas_probe.h"
+#include "giulia_media_sensors_probe.h"
 #endif
 
 static struct gpr_broker platformResources;
@@ -171,12 +172,14 @@ struct GiuliaIpccRoCtx {
     uint32_t  hwlock_bytes;
 };
 
+#if defined(__aarch64__) && !defined(GSPP_HOST_TEST)
 static int giulia_platform_smc_delay_ms(void *cookie, unsigned ms)
 {
     (void)cookie;
     IOSleep(ms);
     return 0;
 }
+#endif
 
 static int giulia_smem_ro_read_bytes(void *cookie, uint32_t offset, void *dst, uint32_t bytes)
 {
@@ -344,6 +347,177 @@ static void giulia_platform_smem_status_run(void)
     }
 }
 
+#define GIULIA_MEDIA_GCC_MAP_BYTES  0x54000u
+#define GIULIA_MEDIA_TLMM_PIN_COUNT 16u
+
+struct GiuliaRoAperture {
+    IOMemoryDescriptor *desc;
+    IOMemoryMap *map;
+    uintptr_t base;
+    uint32_t bytes;
+    uint8_t failed;
+};
+
+struct GiuliaMediaRoCtx {
+    struct GiuliaRoAperture spaces[GMSP_SPACE_COUNT];
+    struct GiuliaRoAperture tlmm_pins[GIULIA_MEDIA_TLMM_PIN_COUNT];
+};
+
+static int giulia_media_tlmm_slot(uint32_t gpio)
+{
+    static const uint8_t allowed[GIULIA_MEDIA_TLMM_PIN_COUNT] = {
+        GMSP_CAM0_GPIO_MCLK1, GMSP_CAM0_GPIO_RST1,
+        GMSP_CAM1_GPIO_MCLK2, GMSP_CAM1_GPIO_RST2,
+        GMSP_CAM2_GPIO_MCLK0, GMSP_CAM2_GPIO_RST5,
+        GMSP_CAM3_GPIO_MCLK4, GMSP_CAM3_GPIO_RST4,
+        GMSP_CAM3_GPIO_SDA,   GMSP_CAM3_GPIO_SCL,
+        GMSP_NFC_GPIO_SDA,    GMSP_NFC_GPIO_SCL,
+        GMSP_NFC_GPIO_VEN,    GMSP_NFC_GPIO_CLKREQ,
+        GMSP_NFC_GPIO_IRQ,    GMSP_NFC_GPIO_VBAT
+    };
+    for (unsigned i = 0u; i < GIULIA_MEDIA_TLMM_PIN_COUNT; i++) {
+        if ((uint32_t)allowed[i] == gpio) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void giulia_ro_aperture_close(struct GiuliaRoAperture *slot)
+{
+    if (!slot) {
+        return;
+    }
+    OSSafeReleaseNULL(slot->map);
+    OSSafeReleaseNULL(slot->desc);
+    slot->base = 0u;
+    slot->bytes = 0u;
+    slot->failed = 0u;
+}
+
+static int giulia_ro_aperture_open(struct GiuliaRoAperture *slot, uint64_t phys, uint32_t bytes)
+{
+    if (!slot || gmsp_validate_phys_span(phys, bytes) != GMSP_OK) {
+        return -1;
+    }
+    if (slot->base) {
+        return (slot->bytes >= bytes) ? 0 : -1;
+    }
+    if (slot->failed) {
+        return -1;
+    }
+    slot->desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)phys, (IOByteCount)bytes, kIODirectionIn);
+    slot->map = slot->desc
+        ? slot->desc->map(kIOMapReadOnly | kIOMapInhibitCache)
+        : NULL;
+    if (!slot->map || slot->map->getVirtualAddress() == 0 ||
+        slot->map->getLength() < (IOByteCount)bytes) {
+        giulia_ro_aperture_close(slot);
+        slot->failed = 1u;
+        return -1;
+    }
+    slot->base = (uintptr_t)slot->map->getVirtualAddress();
+    slot->bytes = bytes;
+    return 0;
+}
+
+static int giulia_media_ro_read32(void *cookie, unsigned space, uint32_t offset, uint32_t *value)
+{
+    struct GiuliaMediaRoCtx *ctx = (struct GiuliaMediaRoCtx *)cookie;
+    if (!ctx || !value || gmsp_validate_mmio_access(space, offset) != GMSP_OK) {
+        return -1;
+    }
+    struct GiuliaRoAperture *slot = NULL;
+    uint64_t phys = 0u;
+    uint32_t map_bytes = 0u;
+    uint32_t reg_off = 0u;
+    if (space == GMSP_SPACE_TLMM) {
+        uint32_t gpio = offset / GMSP_TLMM_STRIDE;
+        uint32_t pin_off = offset % GMSP_TLMM_STRIDE;
+        int pin_idx = giulia_media_tlmm_slot(gpio);
+        if (pin_idx < 0 ||
+            (pin_off != GMSP_TLMM_CFG_OFF && pin_off != GMSP_TLMM_IO_OFF)) {
+            return -1;
+        }
+        slot = &ctx->tlmm_pins[(unsigned)pin_idx];
+        phys = GMSP_TLMM_GPIO_PHYS + (uint64_t)gpio * (uint64_t)GMSP_TLMM_STRIDE;
+        map_bytes = GMSP_TLMM_STRIDE;
+        reg_off = pin_off;
+    } else {
+        const struct gmsp_aperture_info *info = gmsp_aperture_desc(space);
+        if (!info || space >= GMSP_SPACE_COUNT) {
+            return -1;
+        }
+        slot = &ctx->spaces[space];
+        phys = info->phys;
+        map_bytes = (space == GMSP_SPACE_GCC && info->bytes > GIULIA_MEDIA_GCC_MAP_BYTES)
+            ? GIULIA_MEDIA_GCC_MAP_BYTES
+            : info->bytes;
+        reg_off = offset;
+    }
+    if (map_bytes < 4u || reg_off > map_bytes - 4u) {
+        return -1;
+    }
+    if (giulia_ro_aperture_open(slot, phys, map_bytes) != 0) {
+        return -1;
+    }
+#if defined(__aarch64__) && !defined(GMSP_HOST_TEST)
+    *value = gmsp_aarch64_mmio_read32(slot->base, reg_off);
+#else
+    *value = *(const volatile uint32_t *)(slot->base + (uintptr_t)reg_off);
+#endif
+    return 0;
+}
+
+static void giulia_media_ro_ctx_release(struct GiuliaMediaRoCtx *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    for (unsigned i = 0u; i < GMSP_SPACE_COUNT; i++) {
+        giulia_ro_aperture_close(&ctx->spaces[i]);
+    }
+    for (unsigned i = 0u; i < GIULIA_MEDIA_TLMM_PIN_COUNT; i++) {
+        giulia_ro_aperture_close(&ctx->tlmm_pins[i]);
+    }
+}
+
+static void giulia_platform_media_status_run(void)
+{
+    struct GiuliaMediaRoCtx ctx;
+    gmsp_zero(&ctx, sizeof(ctx));
+    struct gmsp_report rep;
+    gmsp_zero(&rep, sizeof(rep));
+
+    const struct gmsp_mmio_ro_io mediaIo = {
+        &ctx,
+        giulia_media_ro_read32
+    };
+    (void)gmsp_probe_all_ro(&mediaIo, &rep);
+    giulia_media_ro_ctx_release(&ctx);
+
+    char line[512];
+    if (giulia_media_sensors_format_status(&rep, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA MEDIA: clks(vid_ahb=0x%x,cam_ahb=0x%x,qup1=0x%x/0x%x/0x%x,v1=0x%x,qup2=0x%x/0x%x/0x%x,v2=0x%x) nfc_pins(sda32=m%u/%u,scl33=m%u/%u,ven34=m%u/%u,irq75=%u,vbat177=%u) writes=0\n",
+        (unsigned)rep.iris.gcc_video_ahb,
+        (unsigned)rep.camera.gcc_cam_ahb,
+        (unsigned)rep.nfc.geni.gcc_m_ahb,
+        (unsigned)rep.nfc.geni.gcc_s_ahb,
+        (unsigned)rep.nfc.geni.gcc_se_clk,
+        (unsigned)rep.nfc.geni.gcc_vote,
+        (unsigned)rep.camera.front_i2c3.gcc_m_ahb,
+        (unsigned)rep.camera.front_i2c3.gcc_s_ahb,
+        (unsigned)rep.camera.front_i2c3.gcc_se_clk,
+        (unsigned)rep.camera.front_i2c3.gcc_vote,
+        (unsigned)rep.nfc.pin_sda.func_sel, (unsigned)rep.nfc.pin_sda.in_level,
+        (unsigned)rep.nfc.pin_scl.func_sel, (unsigned)rep.nfc.pin_scl.in_level,
+        (unsigned)rep.nfc.pin_ven.func_sel, (unsigned)rep.nfc.ven_high,
+        (unsigned)rep.nfc.irq_high, (unsigned)rep.nfc.vbat_high);
+}
+
 extern "C" int giulia_platform_terminal(const char *cmd)
 {
     if (!cmd) {
@@ -351,9 +525,10 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     }
     int is_pas = !strcmp(cmd, "platform.pas.probe");
     int is_smem = !strcmp(cmd, "platform.smem.status");
-    if (!is_pas && !is_smem) {
+    int is_media = !strcmp(cmd, "platform.media.status");
+    if (!is_pas && !is_smem && !is_media) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status writes=0\n");
             return 1;
         }
         return 0;
@@ -364,8 +539,10 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     }
     if (is_pas) {
         giulia_platform_pas_probe_run();
-    } else {
+    } else if (is_smem) {
         giulia_platform_smem_status_run();
+    } else {
+        giulia_platform_media_status_run();
     }
     __atomic_store_n(&platformTerminalBusy, 0u, __ATOMIC_RELEASE);
     return 1;

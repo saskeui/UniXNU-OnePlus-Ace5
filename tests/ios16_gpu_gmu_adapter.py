@@ -40,6 +40,7 @@ struct IOMemoryDescriptor {
 #define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
 int PE_parse_boot_argn(const char *, void *, int);
 void IODelay(unsigned);
+void IOSleep(unsigned);
 void *IOMalloc(size_t);
 void IOFree(void *, size_t);
 void IOLog(const char *, ...);
@@ -100,6 +101,8 @@ struct GiuliaGPU {
     static int a750RingRead64(void *, unsigned, uint32_t, uint64_t *);
     static int a750RingWrite64(void *, unsigned, uint32_t, uint64_t);
     static int a750RingZapLoad(void *, int *);
+    static int a750RingSmmuAperture(void *, int *);
+    static void a750RingCheckpoint(void *, const char *, uint32_t, uint32_t);
     static int a750Barrier(void *);
     static int a750DelayUs(void *, unsigned);
     static int a750ScmCall(void *, struct ggs_regs *);

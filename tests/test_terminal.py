@@ -89,8 +89,10 @@ class Terminal(unittest.TestCase):
     def test_platform_pas_probe_and_smem_status_commands(self):
         self.assertEqual(terminal.wire_command('platform.pas.probe'), b'platform.pas.probe\n')
         self.assertEqual(terminal.wire_command('platform.smem.status'), b'platform.smem.status\n')
-        for command in ('platform.pas.probe now', 'platform.smem.status now',
-                        'platform.pas.probe;ping', 'platform.smem.status\nping',
+        self.assertEqual(terminal.wire_command('platform.media.status'), b'platform.media.status\n')
+        for command in ('platform.pas.probe now', 'platform.smem.status now', 'platform.media.status now',
+                        'platform.pas.probe;ping', 'platform.smem.status\nping', 'platform.media.status;ping',
+                        'platform.media.status\nping', 'platform.media.write',
                         'platform.pas.reset', 'platform.smem.write', 'platform.unknown'):
             with self.assertRaises(ValueError):
                 terminal.wire_command(command)
@@ -98,16 +100,19 @@ class Terminal(unittest.TestCase):
             capture = terminal.Capture(Path(directory))
             try:
                 capture.feed(b'GIULIA PLATFORM: pas.probe rc=0 smc64=1 pil_avail=0x3f adsp=1 writes=0\n'
-                             b'GIULIA PLATFORM: smem.status pa=0x81d00000 smem_rc=0 toc=1 writes=0\n')
-                self.assertEqual(len(capture.filtered('platform')), 2)
+                             b'GIULIA PLATFORM: smem.status pa=0x81d00000 smem_rc=0 toc=1 writes=0\n'
+                             b'GIULIA MEDIA: iris(st=gcc-off,ahb=0,mvs0c=0,mvs0=0,fw=0) cam(st=gcc-off,ahb=0,titan=0,ver=-,icp=0,i2c3=0) nfc(st=clk-off,i2c=0,ven=0,irq=0,gate=0x63) reads=48 writes=0\n')
+                self.assertEqual(len(capture.filtered('platform')), 3)
                 commands = terminal.Commands(capture, 'fake')
                 with self.assertRaises(ValueError):
                     commands.accept('watch platform.pas.probe 2')
                 self.assertEqual(commands.accept('watch platform.smem.status 2'), 'Polling enabled.')
+                self.assertEqual(commands.accept('watch platform.media.status 2'), 'Polling enabled.')
                 commands.watch = None
                 commands.accept('all')
                 self.assertNotIn('platform.pas.probe', commands.queue)
                 self.assertNotIn('platform.smem.status', commands.queue)
+                self.assertNotIn('platform.media.status', commands.queue)
             finally:
                 capture.close()
 

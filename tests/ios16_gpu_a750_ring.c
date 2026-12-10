@@ -92,6 +92,12 @@ struct sim_ring_gpu {
     unsigned cp_wait_writes_seen;
     unsigned cp_event_write_seen;
     unsigned zap_calls;
+    unsigned aperture_calls;
+    unsigned checkpoints_seen;
+    unsigned cb0_bbm_disables;
+    unsigned cb0_resume_writes;
+    unsigned cgc_triggered;
+    unsigned rbbm_int0_gx_reads;
     unsigned secvid_direct_writes;
     unsigned total_writes;
     unsigned publish_calls;
@@ -234,7 +240,7 @@ static void sim_cp_execute(struct sim_ring_gpu *s)
                 return;
             }
             if (s->inject_cp_hw_fault) {
-                s->gpu[GG_A750_W_RBBM_INT_0_STATUS] |= (1u << 9); /* CP_HW_ERROR */
+                s->gmu[(GG_A750_W_GMU_RBBM_INT_UNMASKED * 4u - GG_A750_GMU_FIRST) / 4u] |= (1u << 9);
                 s->gpu[GG_A750_W_CP_INTERRUPT_STATUS] = (1u << 0) | (1u << 2) | (1u << 4);
                 s->gpu[GG_A750_W_CP_HW_FAULT] = 0x0000cafeu;
                 s->gpu[GG_A750_W_CP_PROTECT_STATUS] = (1u << 20) | 0x00800u;
@@ -243,7 +249,7 @@ static void sim_cp_execute(struct sim_ring_gpu *s)
             }
             if (s->inject_cb0_smmu_fault) {
                 uint64_t bad_far = GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_FENCE;
-                s->smmu[(cb0 + 0x58u) / 4u] = 0x40000002u; /* TF | MULTI */
+                s->smmu[(cb0 + 0x58u) / 4u] = 0x40000002u; /* TF | SS (bit 30 stalled) */
                 s->smmu[(cb0 + 0x60u) / 4u] = (uint32_t)(bad_far & 0xffffffffu);
                 s->smmu[(cb0 + 0x64u) / 4u] = (uint32_t)(bad_far >> 32);
                 s->gpu[GG_A750_W_RBBM_STATUS3] = (1u << 24);
@@ -264,8 +270,19 @@ static void sim_cp_execute(struct sim_ring_gpu *s)
             }
 
             if (op == (uint32_t)GG_PM4_CP_ME_INIT) {
+                uint64_t pwrup_iova;
+                uint8_t *pwrup_ptr;
+                uint32_t lock_words[4];
                 assert(cnt == 7u);
                 assert(args[0] == (uint32_t)GG_PM4_ME_INIT_MASK_A7XX);
+                assert(args[6] == GG_A750_RING_PWRUP_LEN_FLAG);
+                pwrup_iova = (uint64_t)args[4] | ((uint64_t)args[5] << 32);
+                assert(pwrup_iova == (uint64_t)GG_A750_RING_IOVA_PWRUP);
+                pwrup_ptr = sim_cb0_translate(s, pwrup_iova, 16u, 1, 0, 1);
+                assert(pwrup_ptr != NULL);
+                memcpy(lock_words, pwrup_ptr, 16u);
+                assert(lock_words[0] == 0u && lock_words[1] == 0u &&
+                       lock_words[2] == 0u && lock_words[3] == 0u);
                 s->cp_init_seen++;
             } else if (op == (uint32_t)GG_PM4_CP_SET_SECURE_MODE) {
                 assert(cnt == 1u && args[0] == 0u);
@@ -319,6 +336,8 @@ static int sim_read32(void *cookie, unsigned win, uint32_t off, uint32_t *val)
     uint32_t *p = sim_win_ptr(s, win, off, 4u);
     if (!p)
         return 1;
+    if (win == GG_A750_RING_WIN_GPU && (off / 4u) == 0x201u)
+        s->rbbm_int0_gx_reads++;
     *val = *p;
     return 0;
 }
@@ -334,6 +353,23 @@ static int sim_write32(void *cookie, unsigned win, uint32_t off, uint32_t val)
     if (win == GG_A750_RING_WIN_SMMU) {
         uint32_t cb0 = (uint32_t)GG_A750_SMMU_CB_BASE +
                        (uint32_t)GG_A750_SMMU_GPU_BANK * (uint32_t)GG_A750_SMMU_CB_STRIDE;
+        if (off == cb0 + 0x00u) {
+            if (val == 0u)
+                s->cb0_bbm_disables++;
+            *p = (val == 0x1027u) ? 0x27u : val;
+            return 0;
+        }
+        if (off == cb0 + 0x08u && val == 1u) {
+            s->cb0_resume_writes++;
+            *p = val;
+            return 0;
+        }
+        if (off == cb0 + 0x20u || off == cb0 + 0x24u || off == cb0 + 0x28u || off == cb0 + 0x2cu) {
+            /* Enforce break-before-make: CB0 must be disabled when writing TTBR0/TTBR1 */
+            assert((s->smmu[cb0 / 4u] & 1u) == 0u);
+            *p = val;
+            return 0;
+        }
         if (off == cb0 + 0x58u) {
             *p &= ~val;
             return 0;
@@ -349,13 +385,20 @@ static int sim_write32(void *cookie, unsigned win, uint32_t off, uint32_t val)
     if (win == GG_A750_RING_WIN_GPU) {
         uint32_t word = off / 4u;
         if (word == (uint32_t)GG_A750_W_RBBM_INT_CLEAR_CMD) {
-            s->gpu[GG_A750_W_RBBM_INT_0_STATUS] &= ~val;
+            s->gmu[(GG_A750_W_GMU_RBBM_INT_UNMASKED * 4u - GG_A750_GMU_FIRST) / 4u] &= ~val;
             return 0;
         }
         if (word == (uint32_t)GG_A750_W_RBBM_CGC_P2S_TRIG_CMD) {
+            s->cgc_triggered = 1u;
             if (!s->fail_cgc)
                 s->gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 1u;
             return 0;
+        }
+        /* Verify NO UBWC/UCHE/GBIF/PROTECT/TSB write happens after CGC clock gating is enabled */
+        if (s->cgc_triggered) {
+            assert(word == (uint32_t)GG_A750_W_RBBM_CLOCK_CNTL_GLOBAL ||
+                   word == (uint32_t)GG_A750_W_RBBM_SECVID_TRUST_CNTL ||
+                   (word >= 0x800u && word <= 0xb78u));
         }
         if (word == (uint32_t)GG_A750_W_CP_RB_CNTL) {
             s->rptr_wr_en_active = (val & (1u << 31)) ? 1 : 0;
@@ -426,6 +469,23 @@ static int sim_zap_load(void *cookie, int *zap_rc)
     }
     *zap_rc = 0;
     return 0;
+}
+
+static int sim_aperture(void *cookie, int *scm_rc)
+{
+    struct sim_ring_gpu *s = (struct sim_ring_gpu *)cookie;
+    s->aperture_calls++;
+    *scm_rc = 0;
+    return 0;
+}
+
+static void sim_checkpoint(void *cookie, const char *stage, uint32_t a, uint32_t b)
+{
+    struct sim_ring_gpu *s = (struct sim_ring_gpu *)cookie;
+    assert(stage != NULL && stage[0] != '\0');
+    (void)a;
+    (void)b;
+    s->checkpoints_seen++;
 }
 
 static void sim_init_post_g3(struct sim_ring_gpu *s, uint64_t prev_gpu_root_pa)
@@ -548,6 +608,8 @@ int main(int argc, char **argv)
     ops.delay_us = sim_delay_us;
     ops.cache_publish = sim_publish;
     ops.zap_load = sim_zap_load;
+    ops.smmu_aperture = sim_aperture;
+    ops.checkpoint = sim_checkpoint;
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.prev_gpu_root_pa = prev_root;
@@ -572,9 +634,11 @@ int main(int argc, char **argv)
     assert(res.phase == GG_A750_RING_PH_DONE);
     assert(res.zap_plan_valid == 1u && res.zap_load_bytes == 0x200u && res.zap_mem_bytes == 0x1000u);
     assert(res.zap_mode == GG_A750_RING_ZAP_NOT_NEEDED && sim->zap_calls == 0u);
-    assert(res.table_pages == 3u && res.leaf_pages == (1u + 1u + 8u + 1u));
+    assert(res.table_pages == 3u && res.leaf_pages == (1u + 1u + 8u + 2u));
     assert(res.cb0_switched == 1u && res.cb0_restored == 1u);
-    assert(res.cgc_txdone == 1u && res.sqe_unhalted == 1u && res.cp_init_done == 1u);
+    assert(res.gx_regs_programmed == 102u && res.cgc_txdone == 1u && res.sqe_unhalted == 1u && res.cp_init_done == 1u);
+    assert(sim->rbbm_int0_gx_reads == 0u && sim->cb0_bbm_disables == 2u &&
+           sim->aperture_calls == 1u && sim->checkpoints_seen >= 10u);
     assert(res.cp_init_rptr == 10u);
     assert(res.wptr_submitted == 25u && res.rptr_observed == 25u && res.rptr_shadow == 25u);
     assert(res.rptr_shadow_ok == 1u);
@@ -752,6 +816,7 @@ int main(int argc, char **argv)
     assert(res.cb0_fsr == 0x40000002u);
     assert(res.cb0_far == (uint64_t)(GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_FENCE));
     assert(res.rbbm_status3 == (1u << 24));
+    assert(sim->cb0_resume_writes == 1u);
     assert(res.cp_halted == 1u && res.rolled_back == 1u && res.cb0_restored == 0u);
 
     /* 14. Null/argument guard */
@@ -788,9 +853,9 @@ int main(int argc, char **argv)
         assert(res.sqe_payload_bytes == 85360u);
         assert(res.aqe_payload_bytes == 33172u);
         assert(res.zap_plan_valid == 1u && res.zap_authenticated == 1u);
-        assert(res.table_pages == 3u && res.leaf_pages == (21u + 9u + 8u + 1u));
+        assert(res.table_pages == 3u && res.leaf_pages == (21u + 9u + 8u + 2u));
         assert(res.fence_ok == 1u && res.event_ts_ok == 1u && res.rptr_shadow_ok == 1u);
-        assert(res.cb0_restored == 1u);
+        assert(res.cb0_restored == 1u && sim->rbbm_int0_gx_reads == 0u);
 
         free(real_zap);
         free(real_aqe);

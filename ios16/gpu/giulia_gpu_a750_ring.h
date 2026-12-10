@@ -5,12 +5,28 @@
  * Verified against:
  *   - OnePlus SM8650 pinned adreno_gen7.c + gen7_reg.h + adreno-gpulist.h
  *     + adreno_gen7_hwsched.c + adreno.c (gen7_9_1 / gen70900)
+ *   - Ace 5 live-verified register sequence (scripts/gpu_terminal_gen7_config.py,
+ *     scripts/gpu_terminal_diagnostics.py, scripts/gpu-native-hwsched.py)
  *   - Mainline Linux v6.12 drivers/gpu/drm/msm/adreno/a6xx_gpu.c +
  *     a6xx_catalog.c (0x43051401) + adreno_gpu.h + msm_gpu.h +
  *     registers/adreno/{a6xx,adreno_pm4,adreno_common}.xml
  *
  * Precondition: Milestone G3-LIVE (`gpu.a750.start`) has already achieved
  * `gmuActive == 1`, `smmuActive == 1`, `GX_ON == 1`, and `AHB_FENCE_CTRL == 0`.
+ *
+ * Wave 6C silicon hardenings:
+ *   1. Exact Ace-5-proven GX register set and order: global CGC P2S handshake
+ *      runs LAST (matching adreno_gen7.c:878 & gpu_terminal_gen7_config.py:59)
+ *      so sub-block clocks are never gated while programming UBWC/RB/TPL1/SP.
+ *   2. Uses always-on mirror GEN7_GMU_RBBM_INT_UNMASKED_STATUS (0x23b15)
+ *      instead of GX RBBM_INT_0_STATUS (0x201) to prevent GX collapse.
+ *   3. Maps a real zeroed cpu_gpu_lock pwrup_reglist page at 0x40091000 and
+ *      passes DMS-disabled CP_ME_INIT mask 0x0000094b (matching adreno_gen7.c).
+ *   4. Clean QSMMU-500 CB0 break-before-make switch (S2CR FAULT -> SCTLR=0 ->
+ *      TLBIALL/SYNC -> TTBR0/1 -> TLBIALL/SYNC -> SCTLR=0x1027 -> S2CR=0) plus
+ *      CB0_RESUME terminate on stalled fault.
+ *   5. Optional SCM SMMU aperture (0x42000c1b) and step-by-step checkpoint
+ *      callback for flushed COM7 visibility before every risky hardware step.
  *
  * Zero kernel headers, zero floating point, zero implicit global state.
  * Every MMIO access goes through caller-supplied ESR.ISV=1 callbacks.
@@ -30,6 +46,7 @@
 #define GG_A750_RING_EVENT_TS_INIT  0xdead0001u
 #define GG_A750_RING_FENCE_MAGIC    0xa750beefu
 #define GG_A750_RING_EVENT_TS_MAGIC 0xa7500001u
+#define GG_A750_RING_PWRUP_LEN_FLAG 0x80000000u
 
 enum {
     /* MMIO window identifiers */
@@ -50,18 +67,20 @@ enum {
     GG_A750_RING_IOVA_SQE       = 0x40000000u, /* max 256 KiB RO+X */
     GG_A750_RING_IOVA_AQE       = 0x40040000u, /* max 256 KiB RO+X */
     GG_A750_RING_IOVA_RB0       = 0x40080000u, /* 32 KiB Priv RW+XN */
-    GG_A750_RING_IOVA_FENCE     = 0x40090000u, /* 4 KiB RW+XN */
+    GG_A750_RING_IOVA_FENCE     = 0x40090000u, /* 8 KiB RW+XN (page0=RPTR/fence, page1=pwrup_reglist) */
+    GG_A750_RING_IOVA_PWRUP     = 0x40091000u, /* mapped zeroed cpu_gpu_lock */
     GG_A750_RING_MAX_UCODE_BYTES = 0x00040000u,
 
-    /* RB0 geometry & fence page layout */
+    /* RB0 geometry & fence/pwrup layout */
     GG_A750_RING_RB0_BYTES      = 0x00008000u, /* 32 KiB (MSM_GPU_RINGBUFFER_SZ) */
     GG_A750_RING_RB0_DWORDS     = 0x00002000u, /* 8192 dwords */
-    GG_A750_RING_FENCE_BYTES    = 0x00001000u, /* 4 KiB mapped */
+    GG_A750_RING_FENCE_BYTES    = 0x00002000u, /* 8 KiB mapped (RPTR/fence + pwrup_reglist) */
     GG_A750_RING_TABLE_MIN_BYTES = 0x00004000u, /* 4 pages (3 required + headroom) */
     GG_A750_RING_OFF_RPTR       = 0x00000000u, /* BR RPTR shadow (written by HW) */
     GG_A750_RING_OFF_BV_RPTR    = 0x00000040u, /* BV RPTR shadow (written by HW) */
     GG_A750_RING_OFF_FENCE      = 0x00000100u, /* CP_MEM_WRITE target */
     GG_A750_RING_OFF_EVENT_TS   = 0x00000140u, /* CP_EVENT_WRITE7 CACHE_CLEAN target */
+    GG_A750_RING_OFF_PWRUP      = 0x00001000u, /* cpu_gpu_lock header (16 bytes, all zero) */
 
     /* CB0 SMMU ASID used during G4 ring proof (restored to 0x752 on idle exit) */
     GG_A750_RING_CB0_ASID       = 0x00000754u,
@@ -69,9 +88,8 @@ enum {
     /* CP_RB_CNTL: BUFSZ=ilog2(32768/8)=12 (0x0c) | BLKSZ=ilog2(32/8)=2 (0x02 << 8) */
     GG_A750_RING_RB_CNTL_VAL    = 0x0000020cu,
 
-    /* GPU register word offsets (relative to 0x03d00000; exact gen7_reg.h / a6xx.xml) */
+    /* GPU register word offsets (relative to 0x03d00000; exact gen7_reg.h) */
     GG_A750_W_RBBM_GBIF_CLIENT_QOS      = 0x00011u,
-    GG_A750_W_RBBM_GBIF_HALT            = 0x00016u,
     GG_A750_W_RBBM_INTERFACE_HANG_CNTL  = 0x0001fu,
     GG_A750_W_RBBM_INT_CLEAR_CMD        = 0x00037u,
     GG_A750_W_RBBM_INT_0_MASK           = 0x00038u,
@@ -79,12 +97,9 @@ enum {
     GG_A750_W_RBBM_CGC_GLOBAL_LOAD_CMD  = 0x0011eu,
     GG_A750_W_RBBM_CGC_P2S_TRIG_CMD     = 0x0011fu,
     GG_A750_W_RBBM_CGC_P2S_STATUS       = 0x00122u,
-    GG_A750_W_RBBM_INT_0_STATUS         = 0x00201u,
     GG_A750_W_RBBM_STATUS               = 0x00210u,
     GG_A750_W_RBBM_STATUS3              = 0x00213u,
-    GG_A750_W_RBBM_PERFCTR_CNTL         = 0x00500u,
     GG_A750_W_RBBM_PERFCTR_GPU_BUSY     = 0x0050bu,
-    GG_A750_W_RBBM_NC_MODE_CNTL         = 0x00534u,
 
     GG_A750_W_CP_RB_BASE                = 0x00800u,
     GG_A750_W_CP_RB_BASE_HI             = 0x00801u,
@@ -103,10 +118,8 @@ enum {
     GG_A750_W_CP_APRIV_CNTL             = 0x00844u,
     GG_A750_W_CP_PROTECT_CNTL           = 0x0084fu,
     GG_A750_W_CP_PROTECT_REG            = 0x00850u,
-    GG_A750_W_CP_PERFCTR_CP_SEL_0       = 0x008d0u,
     GG_A750_W_CP_SQE_STAT_ADDR          = 0x00908u,
     GG_A750_W_CP_SQE_STAT_DATA          = 0x00909u,
-    GG_A750_W_CP_AHB_CNTL               = 0x0098du,
     GG_A750_W_CP_BV_RB_RPTR_ADDR_LO     = 0x00a98u,
     GG_A750_W_CP_BV_RB_RPTR_ADDR_HI     = 0x00a99u,
     GG_A750_W_CP_BV_APRIV_CNTL          = 0x00ad0u,
@@ -153,7 +166,7 @@ enum {
     GG_A750_W_RBBM_SECVID_TSB_SIZE      = 0x0f802u,
     GG_A750_W_RBBM_SECVID_TSB_CNTL      = 0x0f803u,
 
-    /* GMU word offsets inside 0x03d68000..0x03d9f000 */
+    /* GMU word offsets inside 0x03d68000..0x03d9f000 (CX / AO domain) */
     GG_A750_W_GMU_PWR_CNTR_EN           = 0x1f840u,
     GG_A750_W_GMU_PWR_CNTR_SEL_0        = 0x1f841u,
     GG_A750_W_GMU_PWR_CNTR_SEL_1        = 0x1f842u,
@@ -163,6 +176,7 @@ enum {
     GG_A750_W_AO_CGC_HYST_CNTL          = 0x23b0bu,
     GG_A750_W_AO_GPU_CX_BUSY_STATUS     = 0x23b0cu,
     GG_A750_W_AO_GPU_CX_BUSY_MASK       = 0x23b0eu,
+    GG_A750_W_GMU_RBBM_INT_UNMASKED     = 0x23b15u, /* AO mirror of RBBM_INT_0_STATUS */
 
     /* Key hardware bitmasks (exact a6xx.xml / adreno_gen7.c) */
     GG_A750_RING_SQE_RUN                = 0x00000001u,
@@ -171,7 +185,7 @@ enum {
     GG_A750_RING_RBBM_ERR_MASK          = 0x33c002c2u, /* AHB|ATB|GPC|CP_HW|HANG|UCHE|TSB|SWFUSE */
     GG_A750_RING_CP_PROTECT_CNT         = 48u,
 
-    /* PM4 Type-7 opcodes & event values (exact adreno_pm4.xml) */
+    /* PM4 Type-7 opcodes & event values (exact adreno_pm4.xml / adreno_gen7.c) */
     GG_PM4_CP_NOP                       = 0x10u,
     GG_PM4_CP_WAIT_MEM_WRITES           = 0x12u,
     GG_PM4_CP_THREAD_CONTROL            = 0x17u,
@@ -182,7 +196,8 @@ enum {
 
     GG_PM4_THREAD_BR                    = 0x00000001u,
     GG_PM4_THREAD_CONCURRENT_BIN_DIS    = (1u << 27),
-    GG_PM4_ME_INIT_MASK_A7XX            = 0x0000014bu, /* BIT(0)|BIT(1)|BIT(3)|BIT(6)|BIT(8) */
+    /* BIT(0)|BIT(1)|BIT(3)|BIT(6)|BIT(8)|BIT(11) = 0x94b (adreno_gen7.c:233-249, DMS disabled) */
+    GG_PM4_ME_INIT_MASK_A7XX            = 0x0000094bu,
     GG_PM4_EVENT_CACHE_CLEAN            = 0x00000031u, /* 49 (A7XX CACHE_CLEAN) */
     GG_PM4_EVENT_WRITE_ENABLED          = (1u << 27),
 
@@ -239,6 +254,10 @@ struct gg_a750_ring_ops {
     int (*cache_publish)(void *cookie, const void *ptr, size_t bytes);
     /* Optional: authenticate ZAP PAS 13 when RBBM_SECVID_TRUST_CNTL != 0. */
     int (*zap_load)(void *cookie, int *zap_rc);
+    /* Optional: configure SM8650 GPU SMMU aperture via SCM 0x42000c1b. */
+    int (*smmu_aperture)(void *cookie, int *scm_rc);
+    /* Optional: flushed step-by-step live telemetry checkpoint. */
+    void (*checkpoint)(void *cookie, const char *stage, uint32_t a, uint32_t b);
 };
 
 struct gg_a750_ring_config {
@@ -278,6 +297,7 @@ struct gg_a750_ring_result {
     uint32_t zap_mode;
     uint32_t zap_authenticated;
     int      zap_scm_rc;
+    int      aperture_rc;
     uint32_t table_pages;
     uint32_t leaf_pages;
     uint32_t sqe_payload_bytes;
@@ -325,6 +345,13 @@ static inline const char *gg_a750_ring_phase_name(unsigned phase)
         "cp-init", "secvid", "fence-submit", "fence-wait", "done"
     };
     return phase < (unsigned)(sizeof(names) / sizeof(names[0])) ? names[phase] : "invalid";
+}
+
+static inline void gg_a750_ring_ckpt(const struct gg_a750_ring_ops *ops,
+                                     const char *stage, uint32_t a, uint32_t b)
+{
+    if (ops && ops->checkpoint)
+        ops->checkpoint(ops->cookie, stage, a, b);
 }
 
 /* Adreno PM4 odd-parity helper (matches Linux adreno_gpu.h PM4_PARITY). */
@@ -417,11 +444,14 @@ static inline int gg_a750_ring_poll32(const struct gg_a750_ring_ops *ops,
     return GG_A750_RING_ERR_FENCE_TIMEOUT;
 }
 
+/* Clean QSMMU-500 CB0 break-before-make switch (only called while SQE is halted & idle). */
 static inline int gg_a750_ring_cb0_switch(const struct gg_a750_ring_ops *ops,
                                           uint64_t root_pa, uint32_t asid)
 {
     uint32_t cb = (uint32_t)GG_A750_SMMU_CB_BASE +
                   (uint32_t)GG_A750_SMMU_GPU_BANK * (uint32_t)GG_A750_SMMU_CB_STRIDE;
+    uint32_t s2cr_off = (uint32_t)GG_A750_SMMU_S2CR_BASE +
+                        4u * (uint32_t)GG_A750_SMMU_GPU_SLOT;
     uint64_t ttbr0 = ((uint64_t)asid << 48) | root_pa;
     uint64_t ttbr1 = ((uint64_t)asid << 48);
     uint64_t rb64 = 0u;
@@ -430,6 +460,18 @@ static inline int gg_a750_ring_cb0_switch(const struct gg_a750_ring_ops *ops,
     if (!gg_a750_pa_valid(root_pa))
         return GG_A750_RING_ERR_ARG;
 
+    /* 1. Detach SID 0 -> FAULT, disable CB0, invalidate old TLB entries */
+    if (ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, s2cr_off, 0x20000u) ||
+        ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x00u, 0u) ||
+        ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x618u, 0u) ||
+        ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x7f0u, 0xffffffffu) ||
+        ops->barrier(ops->cookie))
+        return GG_A750_RING_ERR_IO;
+    if (gg_a750_ring_poll32(ops, GG_A750_RING_WIN_SMMU, cb + 0x7f4u, 1u, 0u,
+                            GG_A750_RING_POLL_TLB_ITERS, 10u, &v) != GG_A750_RING_OK)
+        return GG_A750_RING_ERR_MAP;
+
+    /* 2. Program new 64-bit TTBR0/TTBR1 while CB0 is disabled & verify readback */
     if (ops->write64(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x20u, ttbr0) ||
         ops->write64(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x28u, ttbr1) ||
         ops->barrier(ops->cookie))
@@ -440,15 +482,27 @@ static inline int gg_a750_ring_cb0_switch(const struct gg_a750_ring_ops *ops,
     if (ops->read64(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x28u, &rb64) || rb64 != ttbr1)
         return GG_A750_RING_ERR_MAP;
 
-    /* Clear stale CB0 faults, invalidate all CB0 TLB entries, sync */
+    /* 3. Clear stale CB0 faults, invalidate all CB0 TLB entries, sync */
     if (ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x58u, 0xffffffffu) ||
         ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x618u, 0u) ||
         ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x7f0u, 0xffffffffu) ||
         ops->barrier(ops->cookie))
         return GG_A750_RING_ERR_IO;
-
     if (gg_a750_ring_poll32(ops, GG_A750_RING_WIN_SMMU, cb + 0x7f4u, 1u, 0u,
                             GG_A750_RING_POLL_TLB_ITERS, 10u, &v) != GG_A750_RING_OK)
+        return GG_A750_RING_ERR_MAP;
+
+    /* 4. Re-enable CB0 (SCTLR=0x1027 -> readback 0x27) and re-attach SID 0 -> CB0 */
+    if (ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x00u, 0x1027u) ||
+        ops->barrier(ops->cookie) ||
+        ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb + 0x00u, &v) ||
+        (v & 0x27u) != 0x27u)
+        return GG_A750_RING_ERR_MAP;
+
+    if (ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, s2cr_off, GG_A750_SMMU_GPU_BANK) ||
+        ops->barrier(ops->cookie) ||
+        ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, s2cr_off, &v) ||
+        v != (uint32_t)GG_A750_SMMU_GPU_BANK)
         return GG_A750_RING_ERR_MAP;
 
     return GG_A750_RING_OK;
@@ -457,7 +511,7 @@ static inline int gg_a750_ring_cb0_switch(const struct gg_a750_ring_ops *ops,
 static inline void gg_a750_ring_snapshot(const struct gg_a750_ring_ops *ops,
                                          struct gg_a750_ring_result *res)
 {
-    uint32_t v = 0u;
+    uint32_t v = 0u, gx_pwr = 3u, fence = 1u;
     uint64_t far64 = 0u;
     uint32_t cb0 = (uint32_t)GG_A750_SMMU_CB_BASE +
                    (uint32_t)GG_A750_SMMU_GPU_BANK * (uint32_t)GG_A750_SMMU_CB_STRIDE;
@@ -476,12 +530,20 @@ static inline void gg_a750_ring_snapshot(const struct gg_a750_ring_ops *ops,
     if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb2 + 0x58u, &v) == 0)
         res->cb2_fsr = v;
 
+    /* Read AO unmasked RBBM interrupt mirror (always safe even if GX collapsed). */
+    if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU_RBBM_INT_UNMASKED, &v) == 0)
+        res->rbbm_int_0_status = v;
+
+    /* Guard all GX diagnostic reads on live GX_ON=1 and AHB_FENCE=ALLOW (0). */
+    if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GFX_PWR_CLK, &gx_pwr) != 0 ||
+        gg_a750_ring_gmu_rd(ops, GG_A750_W_AHB_FENCE_CTRL, &fence) != 0 ||
+        (gx_pwr & 3u) != 0u || fence != 0u)
+        return;
+
     if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS, &v) == 0)
         res->rbbm_status_after = v;
     if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS3, &v) == 0)
         res->rbbm_status3 = v;
-    if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_INT_0_STATUS, &v) == 0)
-        res->rbbm_int_0_status = v;
     if (gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_INTERRUPT_STATUS, &v) == 0) {
         res->cp_int_status = v;
         if ((v & 1u) != 0u) { /* CP_INT_OPCODEERROR */
@@ -526,12 +588,9 @@ static inline int gg_a750_ring_check_faults(const struct gg_a750_ring_ops *ops,
         res->sub_error = (int)v;
         return 1;
     }
-    if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_INT_0_STATUS, &v) == 0 &&
+    /* Always-on mirror of RBBM_INT_0_STATUS (never causes GX collapse). */
+    if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU_RBBM_INT_UNMASKED, &v) == 0 &&
         (v & (uint32_t)GG_A750_RING_RBBM_ERR_MASK) != 0u) {
-        res->sub_error = (int)v;
-        return 1;
-    }
-    if (gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_INTERRUPT_STATUS, &v) == 0 && v != 0u) {
         res->sub_error = (int)v;
         return 1;
     }
@@ -545,6 +604,10 @@ static inline int gg_a750_ring_check_faults(const struct gg_a750_ring_ops *ops,
         res->sub_error = (int)v;
         return 1;
     }
+    if (gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_INTERRUPT_STATUS, &v) == 0 && v != 0u) {
+        res->sub_error = (int)v;
+        return 1;
+    }
     return 0;
 }
 
@@ -555,9 +618,20 @@ static inline int gg_a750_ring_quiesce_and_restore(const struct gg_a750_ring_ops
 {
     unsigned i;
     int idle = 1;
-    uint32_t busy = 0u;
+    uint32_t busy = 0u, gx_pwr = 0u, fence = 0u;
+    uint32_t cb0 = (uint32_t)GG_A750_SMMU_CB_BASE +
+                   (uint32_t)GG_A750_SMMU_GPU_BANK * (uint32_t)GG_A750_SMMU_CB_STRIDE;
 
-    if (cp_unhalted) {
+    /* If CB0 stalled on a fault (FSR.SS bit 30), terminate it so NOC cannot hang. */
+    if ((res->cb0_fsr & (1u << 30)) != 0u) {
+        (void)ops->write32(ops->cookie, GG_A750_RING_WIN_SMMU, cb0 + 0x08u, 1u);
+        (void)ops->barrier(ops->cookie);
+    }
+
+    if (cp_unhalted &&
+        gg_a750_ring_gmu_rd(ops, GG_A750_W_GFX_PWR_CLK, &gx_pwr) == 0 &&
+        gg_a750_ring_gmu_rd(ops, GG_A750_W_AHB_FENCE_CTRL, &fence) == 0 &&
+        (gx_pwr & 3u) == 0u && fence == 0u) {
         (void)gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_SQE_CNTL, GG_A750_RING_SQE_HALT);
         (void)ops->barrier(ops->cookie);
         res->cp_halted = 1u;
@@ -573,7 +647,7 @@ static inline int gg_a750_ring_quiesce_and_restore(const struct gg_a750_ring_ops
         }
     }
 
-    /* Only restore CB0 TTBR0 if GPU is confirmed idle and CB0 is not stalled on a fault. */
+    /* Only restore CB0 TTBR0 if GPU is confirmed idle and CB0 has no fault. */
     if (res->cb0_switched && idle &&
         (res->cb0_fsr & (uint32_t)GG_A750_SMMU_FAULT_MASK) == 0u &&
         gg_a750_ring_cb0_switch(ops, cfg->prev_gpu_root_pa, GG_A750_SMMU_GPU_ASID) == GG_A750_RING_OK) {
@@ -585,6 +659,7 @@ static inline int gg_a750_ring_quiesce_and_restore(const struct gg_a750_ring_ops
         (void)ops->barrier(ops->cookie);
     }
 
+    gg_a750_ring_ckpt(ops, "teardown_done", res->cp_halted, res->cb0_restored);
     return idle;
 }
 
@@ -711,6 +786,7 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
 
     /* Phase 1: Pre-flight validation (ZERO device writes) */
     res->phase = GG_A750_RING_PH_PREFLIGHT;
+    gg_a750_ring_ckpt(ops, "preflight_begin", (uint32_t)cfg->sqe_fw_bytes, (uint32_t)cfg->aqe_fw_bytes);
     if (!gg_a750_pa_valid(cfg->prev_gpu_root_pa) ||
         !cfg->table_cpu || ((uintptr_t)cfg->table_cpu & 7u) ||
         !gg_a750_pa_valid(cfg->table_pa) ||
@@ -807,8 +883,9 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             return GG_A750_RING_ERR_PREFLIGHT;
         }
     }
+    gg_a750_ring_ckpt(ops, "preflight_ok", res->rbbm_status_before, res->sqe_cntl_before);
 
-    /* Phase 2: Populate SQE/AQE/RB0/Fence RAM, build CB0 ArmSmmu4K page table & switch CB0 */
+    /* Phase 2: Populate SQE/AQE/RB0/Fence+Pwrup RAM, build CB0 ArmSmmu4K page table & switch CB0 */
     res->phase = GG_A750_RING_PH_MAP_CB0;
     {
         uint8_t *sqe_dst = (uint8_t *)cfg->sqe_cpu;
@@ -883,6 +960,7 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         ranges[nranges].shareability = 2u;
         nranges++;
 
+        /* Zero 8 KiB: page 0 = RPTR shadow + HW fence, page 1 = cpu_gpu_lock pwrup_reglist */
         for (i = 0u; i < (size_t)GG_A750_RING_FENCE_BYTES; ++i)
             fence_dst[i] = 0u;
         fence_words = (volatile uint32_t *)cfg->fence_cpu;
@@ -925,54 +1003,48 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             return GG_A750_RING_ERR_IO;
         }
 
+        gg_a750_ring_ckpt(ops, "cb0_switch_begin", (uint32_t)(cfg->table_pa & 0xffffffffu), res->leaf_pages);
         rc = gg_a750_ring_cb0_switch(ops, cfg->table_pa, GG_A750_RING_CB0_ASID);
         if (rc != GG_A750_RING_OK) {
             res->error = rc;
             return rc;
         }
         res->cb0_switched = 1u;
+        gg_a750_ring_ckpt(ops, "cb0_switch_ok", res->table_pages, GG_A750_RING_CB0_ASID);
     }
 
-    /* Phase 3: Adreno 750v2 (gen7_9_1) GX / GBIF / UCHE / UBWC / CGC / CP_PROTECT / APRIV setup */
+    /* Optional SM8650 SCM SMMU aperture configuration (0x42000c1b, best-effort) */
+    if (ops->smmu_aperture != NULL) {
+        int ap_rc = 0;
+        (void)ops->smmu_aperture(ops->cookie, &ap_rc);
+        res->aperture_rc = ap_rc;
+        gg_a750_ring_ckpt(ops, "aperture_done", (uint32_t)ap_rc, 0u);
+    }
+
+    /* Phase 3: Exact Ace-5-verified Adreno 750v2 (gen7_9_1) GX register setup.
+     * Matches adreno_gen7.c:gen7_start() + scripts/gpu_terminal_gen7_config.py;
+     * hardware clock gating (CGC P2S) runs LAST after all GX sub-blocks are programmed. */
     res->phase = GG_A750_RING_PH_GX_CONFIG;
     if (gg_a750_ring_gmu_wr(ops, GG_A750_W_GMU_PWR_COL_KEEPALIVE, 1u) ||
         ops->barrier(ops->cookie))
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
     keepalive_set = 1;
 
-    /* Clear GBIF halts, mask all GPU IRQs (pure polling mode), clear stale IRQ status */
+    if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GFX_PWR_CLK, &v) ||
+        gg_a750_ring_gmu_rd(ops, GG_A750_W_AHB_FENCE_CTRL, &v2) ||
+        (v & 3u) != 0u || v2 != 0u)
+        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_PREFLIGHT, cp_unhalted, keepalive_set);
+    gg_a750_ring_ckpt(ops, "gx_cfg_begin", v, v2);
+
+    /* Clear GBIF halt, mask all GPU IRQs (pure polling mode), clear stale IRQ status */
     if (gg_a750_ring_gpu_wr(ops, GG_A750_W_GBIF_HALT, 0u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_GBIF_HALT, 0u) ||
         gg_a750_ring_gpu_wr_verify(ops, GG_A750_W_RBBM_INT_0_MASK, 0u) ||
         gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_INT_CLEAR_CMD, 0xffffffffu) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_CNTL, 0u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_BASE_LO, 0u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_BASE_HI, 0u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_SIZE, 0u) ||
         ops->barrier(ops->cookie))
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
-    res->gx_regs_programmed += 8u;
+    res->gx_regs_programmed += 3u;
 
-    /* GMU AO CGC & A750v2 global CGC P2S load handshake (a6xx_gpu.c:433-455, adreno_gen7.c:482-505) */
-    if (gg_a750_ring_gmu_wr(ops, GG_A750_W_AO_CGC_MODE_CNTL, 0x00020202u) ||
-        gg_a750_ring_gmu_wr(ops, GG_A750_W_AO_CGC_DELAY_CNTL, 0x00010111u) ||
-        gg_a750_ring_gmu_wr(ops, GG_A750_W_AO_CGC_HYST_CNTL, 0x00005555u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CLOCK_CNTL_GLOBAL, 1u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CGC_GLOBAL_LOAD_CMD, 1u) ||
-        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CGC_P2S_TRIG_CMD, 1u) ||
-        ops->barrier(ops->cookie))
-        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
-    if (gg_a750_ring_poll32(ops, GG_A750_RING_WIN_GPU,
-                            (uint32_t)GG_A750_W_RBBM_CGC_P2S_STATUS * 4u, 1u, 1u,
-                            GG_A750_RING_POLL_CGC_ITERS, 10u, &v) != GG_A750_RING_OK)
-        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_CGC, cp_unhalted, keepalive_set);
-    res->cgc_txdone = 1u;
-    if (gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CLOCK_CNTL_GLOBAL, 0u) ||
-        ops->barrier(ops->cookie))
-        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
-    res->gx_regs_programmed += 7u;
-
-    /* Core GBIF, UCHE, RBBM, UBWC (HBB=16, MAL=32, UBWC4), ECO & APRIV registers */
+    /* Exact Ace-5-proven GBIF, UCHE, UBWC (HBB=16, MAL=32, UBWC4), ECO & APRIV registers */
     {
         static const struct { uint32_t word, val; } gx_table[] = {
             { GG_A750_W_GBIF_QSB_SIDE0,            0x00071620u },
@@ -992,19 +1064,15 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             { GG_A750_W_UCHE_GMEM_RANGE_MAX_HI,    0x00000000u },
             { GG_A750_W_UCHE_CACHE_WAYS,           0x00800000u },
             { GG_A750_W_UCHE_CMDQ_CONFIG,          0x0006690eu },
-            { GG_A750_W_CP_AHB_CNTL,               0x00000001u },
-            { GG_A750_W_RBBM_PERFCTR_CNTL,         0x00000001u },
-            { GG_A750_W_CP_PERFCTR_CP_SEL_0,       0x00000000u },
             { GG_A750_W_RB_NC_MODE_CNTL,           0x00000816u },
             { GG_A750_W_TPL1_NC_MODE_CNTL,         0x00000006u },
-            { GG_A750_W_SP_NC_MODE_CNTL,           0x00000026u },
-            { GG_A750_W_GRAS_NC_MODE_CNTL,         0x00000060u },
-            { GG_A750_W_UCHE_MODE_CNTL,            0x00600000u },
-            { GG_A750_W_RBBM_NC_MODE_CNTL,         0x00000001u },
             { GG_A750_W_TPL1_BICUBIC_TABLE_1,      0x3fe05ff4u },
             { GG_A750_W_TPL1_BICUBIC_TABLE_2,      0x3fa0ebeeu },
             { GG_A750_W_TPL1_BICUBIC_TABLE_3,      0x3f5193edu },
             { GG_A750_W_TPL1_BICUBIC_TABLE_4,      0x3f0243f0u },
+            { GG_A750_W_SP_NC_MODE_CNTL,           0x00000026u },
+            { GG_A750_W_GRAS_NC_MODE_CNTL,         0x00000060u },
+            { GG_A750_W_UCHE_MODE_CNTL,            0x00600000u },
             { GG_A750_W_RBBM_INTERFACE_HANG_CNTL,  0x40cfffffu },
             { GG_A750_W_UCHE_CLIENT_PF,            0x00000081u },
             { GG_A750_W_TPL1_DBG_ECO_CNTL1,        0x000c0700u },
@@ -1038,8 +1106,39 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         ops->barrier(ops->cookie))
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_CP_REG, cp_unhalted, keepalive_set);
 
+    /* Exact adreno_gen7.c:_set_secvid() / gpu_terminal_gen7_config.py TSB aperture */
+    if (gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_CNTL, 0u) ||
+        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_BASE_LO, 0xf0000000u) ||
+        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_BASE_HI, 0u) ||
+        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_SECVID_TSB_SIZE, 0x10000000u) ||
+        ops->barrier(ops->cookie))
+        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+    res->gx_regs_programmed += 4u;
+
+    /* LAST in GX_CONFIG: GMU AO CGC & A750v2 global CGC P2S handshake (adreno_gen7.c:878) */
+    gg_a750_ring_ckpt(ops, "gx_cgc_begin", res->gx_regs_programmed, 0u);
+    if (gg_a750_ring_gmu_wr(ops, GG_A750_W_AO_CGC_MODE_CNTL, 0x00020202u) ||
+        gg_a750_ring_gmu_wr(ops, GG_A750_W_AO_CGC_DELAY_CNTL, 0x00010111u) ||
+        gg_a750_ring_gmu_wr(ops, GG_A750_W_AO_CGC_HYST_CNTL, 0x00005555u) ||
+        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CLOCK_CNTL_GLOBAL, 1u) ||
+        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CGC_GLOBAL_LOAD_CMD, 1u) ||
+        gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CGC_P2S_TRIG_CMD, 1u) ||
+        ops->barrier(ops->cookie))
+        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+    if (gg_a750_ring_poll32(ops, GG_A750_RING_WIN_GPU,
+                            (uint32_t)GG_A750_W_RBBM_CGC_P2S_STATUS * 4u, 1u, 1u,
+                            GG_A750_RING_POLL_CGC_ITERS, 10u, &v) != GG_A750_RING_OK)
+        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_CGC, cp_unhalted, keepalive_set);
+    res->cgc_txdone = 1u;
+    if (gg_a750_ring_gpu_wr(ops, GG_A750_W_RBBM_CLOCK_CNTL_GLOBAL, 0u) ||
+        ops->barrier(ops->cookie))
+        return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+    res->gx_regs_programmed += 7u;
+    gg_a750_ring_ckpt(ops, "gx_cfg_ok", res->gx_regs_programmed, res->cgc_txdone);
+
     /* Phase 4: Program RB0 / RPTR / SQE / AQE bases and unhalt SQE */
     res->phase = GG_A750_RING_PH_CP_SETUP;
+    gg_a750_ring_ckpt(ops, "cp_setup_begin", GG_A750_RING_IOVA_SQE, GG_A750_RING_IOVA_RB0);
     if (gg_a750_ring_gpu_wr_verify(ops, GG_A750_W_CP_RB_RPTR_ADDR_LO,
                                    GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_RPTR) ||
         gg_a750_ring_gpu_wr_verify(ops, GG_A750_W_CP_RB_RPTR_ADDR_HI, 0u) ||
@@ -1072,15 +1171,17 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             gg_a750_ring_gpu_wr_verify(ops, GG_A750_W_CP_AQE_INSTR_BASE_HI_0, 0u))
             return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_CP_REG, cp_unhalted, keepalive_set);
     }
+    gg_a750_ring_ckpt(ops, "cp_setup_ok", GG_A750_RING_RB_CNTL_VAL, wptr);
 
     /* Unhalt SQE (GEN7_CP_SQE_CNTL = 1, matching a6xx_gpu.c:1151 & adreno_gen7.c:1124) */
+    gg_a750_ring_ckpt(ops, "sqe_unhalt", GG_A750_RING_IOVA_PWRUP, GG_PM4_ME_INIT_MASK_A7XX);
     cp_unhalted = 1;
     res->sqe_unhalted = 1u;
     if (gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_SQE_CNTL, GG_A750_RING_SQE_RUN) ||
         ops->barrier(ops->cookie))
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
 
-    /* Phase 5: Submit a7xx_cp_init (CP_THREAD_CONTROL + CP_ME_INIT) on RB0 and wait idle */
+    /* Phase 5: Submit gen7_cp_init_cmds (CP_THREAD_CONTROL + CP_ME_INIT with mapped pwrup_reglist) */
     res->phase = GG_A750_RING_PH_CP_INIT;
     {
         uint32_t init_cmds[10];
@@ -1091,11 +1192,12 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         init_cmds[4] = 0x00000003u; /* multiple HW contexts */
         init_cmds[5] = 0x20000000u; /* error detection */
         init_cmds[6] = 0x00000002u; /* operation mode mask */
-        init_cmds[7] = 0x00000000u; /* pwrup_reglist lo */
-        init_cmds[8] = 0x00000000u; /* pwrup_reglist hi */
-        init_cmds[9] = 0x00000000u; /* pwrup_reglist len = 0 */
+        init_cmds[7] = (uint32_t)GG_A750_RING_IOVA_PWRUP; /* mapped zeroed cpu_gpu_lock */
+        init_cmds[8] = 0x00000000u;
+        init_cmds[9] = GG_A750_RING_PWRUP_LEN_FLAG;       /* BIT(31): triplet format, 0 entries */
 
         (void)gg_a750_ring_emit((uint32_t *)cfg->rb0_cpu, &wptr, init_cmds, 10u);
+        gg_a750_ring_ckpt(ops, "cp_init_submit", wptr, init_cmds[3]);
         if (!ops->cache_publish(ops->cookie, cfg->rb0_cpu, GG_A750_RING_RB0_BYTES) ||
             ops->barrier(ops->cookie) ||
             gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_RB_WPTR, wptr) ||
@@ -1108,17 +1210,21 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             return gg_a750_ring_rollback(ops, cfg, res, rc, cp_unhalted, keepalive_set);
         res->cp_init_done = 1u;
         res->cp_init_rptr = res->rptr_observed;
+        fence_words = (volatile uint32_t *)cfg->fence_cpu;
+        gg_a750_ring_ckpt(ops, "cp_init_ok", res->cp_init_rptr, fence_words[GG_A750_RING_OFF_RPTR / 4u]);
     }
 
     /* Phase 6: Check RBBM_SECVID_TRUST_CNTL; exit secure mode via ZAP PAS 13 if required */
     res->phase = GG_A750_RING_PH_SECVID;
     if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_SECVID_TRUST_CNTL, &res->secvid_trust_before))
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+    gg_a750_ring_ckpt(ops, "secvid_check", res->secvid_trust_before, res->zap_plan_valid);
 
     if (res->secvid_trust_before == 0u) {
         res->secvid_trust_after = 0u;
         res->zap_mode = GG_A750_RING_ZAP_NOT_NEEDED;
     } else if (ops->zap_load != NULL && res->zap_plan_valid) {
+        gg_a750_ring_ckpt(ops, "zap_pas13_begin", res->zap_mem_bytes, res->zap_load_bytes);
         rc = ops->zap_load(ops->cookie, &res->zap_scm_rc);
         if (rc != 0) {
             res->sub_error = rc;
@@ -1131,6 +1237,7 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             sec_cmds[0] = gg_a750_pm4_pkt7(GG_PM4_CP_SET_SECURE_MODE, 1u);
             sec_cmds[1] = 0x00000000u;
             (void)gg_a750_ring_emit((uint32_t *)cfg->rb0_cpu, &wptr, sec_cmds, 2u);
+            gg_a750_ring_ckpt(ops, "sec_mode_submit", wptr, 0u);
             if (!ops->cache_publish(ops->cookie, cfg->rb0_cpu, GG_A750_RING_RB0_BYTES) ||
                 ops->barrier(ops->cookie) ||
                 gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_RB_WPTR, wptr) ||
@@ -1144,6 +1251,7 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         }
         if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_SECVID_TRUST_CNTL, &res->secvid_trust_after))
             return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+        gg_a750_ring_ckpt(ops, "zap_pas13_ok", (uint32_t)res->zap_scm_rc, res->secvid_trust_after);
         if (res->secvid_trust_after != 0u)
             return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_SECVID, cp_unhalted, keepalive_set);
     } else if (cfg->allow_direct_secvid_write) {
@@ -1188,6 +1296,7 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
 
         (void)gg_a750_ring_emit((uint32_t *)cfg->rb0_cpu, &wptr, cmds, 15u);
         res->wptr_submitted = wptr;
+        gg_a750_ring_ckpt(ops, "fence_submit", wptr, fence_lo);
 
         if (!ops->cache_publish(ops->cookie, cfg->rb0_cpu, GG_A750_RING_RB0_BYTES) ||
             ops->barrier(ops->cookie) ||
@@ -1235,6 +1344,8 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
 
     if (!res->fence_ok)
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_FENCE_TIMEOUT, cp_unhalted, keepalive_set);
+
+    gg_a750_ring_ckpt(ops, "fence_done", res->rptr_observed, res->fence_val);
 
     /* Phase 9: Snapshot final healthy telemetry, cleanly halt CP & restore CB0 */
     gg_a750_ring_snapshot(ops, res);
