@@ -247,9 +247,12 @@ def main():
         if a.fb_threads is not None:result['fb_threads']=a.fb_threads
         if a.keys is not None:result['physical_keys_worker']=bool(a.keys)
         if a.display_sleep:result['display_deep_sleep']=True
+        if a.dpu_zerocopy:result['dpu_zerocopy']=True
         if a.quiet_tracers:result['quiet_tracers']=True
     if a.cpus!=1:result['cpus']=a.cpus
     if a.cpufreq:result['cpufreq']=a.cpufreq
+    if a.core_idle:result['core_idle']=a.core_idle
+    if a.usb_ncm:result['usb_ncm']=True
     if catalog:
         result['trust_catalog']={k:catalog[k] for k in ('sha256','bytes','build','source_ipsw_sha256','unique_hashes')}
     if wifi:result['wifi_bringup']=wifi

@@ -118,6 +118,16 @@ with tempfile.TemporaryDirectory() as directory:
         kbytes=(temporary/'kernel.macho').read_bytes()
         if b'GIULIA CPUFREQ:' not in kbytes or (report['cpufreq']==3 and b'GIULIA POWER:' not in kbytes):
             raise SystemExit('CPUFreq mode missing matching kernel implementation')
+    if report.get('core_idle'):
+        if report['core_idle'] not in (1,2) or f"giulia_core_idle={report['core_idle']}" not in debug_args:
+            raise SystemExit('Core-idle boot argument/report mismatch')
+        if b'giulia_core_idle' not in (temporary/'kernel.macho').read_bytes():
+            raise SystemExit('Core-idle mode missing matching kernel implementation')
+    if report.get('usb_ncm'):
+        if 'giulia_usb_ncm=1' not in debug_args:
+            raise SystemExit('USB NCM boot argument/report mismatch')
+        if b'GIULIA NCM:' not in (temporary/'kernel.macho').read_bytes():
+            raise SystemExit('USB NCM mode missing matching kernel implementation')
     entry=next(e for e in config['entry'] if e['id']=='xnu')
     if entry['type']!='xnu' or entry['args']!=report['kernel_args']:
         raise SystemExit('Unexpected boot entry')
@@ -141,6 +151,10 @@ with tempfile.TemporaryDirectory() as directory:
                 if b'GiuliaDisplayPowerSleep' not in (temporary/'kernel.macho').read_bytes():
                     raise SystemExit('Display deep-sleep support missing from the GUI kernel')
                 expected+=' giulia_display_sleep=1'
+            if report.get('dpu_zerocopy'):
+                if b'GIULIA DPU ZC:' not in (temporary/'kernel.macho').read_bytes():
+                    raise SystemExit('Zero-copy DPU support missing from the GUI kernel')
+                expected+=' giulia_dpu_zerocopy=1'
         if report.get('trace_services'):
             if not report.get('platform_match',{}).get('gui') or b'sweetsample\0' not in (temporary/'kernel.macho').read_bytes():
                 raise SystemExit('Service sampler is not present in the GUI kernel')
