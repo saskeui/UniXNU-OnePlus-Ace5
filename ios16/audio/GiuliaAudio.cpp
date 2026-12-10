@@ -1079,12 +1079,16 @@ int GiuliaAudio::adspToneAmpOpen(void *cookie)
 {
     GiuliaAudio *s = (GiuliaAudio *)cookie;
     if (!s || !gaap_kernel_amp_map(&s->adspAmpCtx)) {
+        IOLog("GIULIA AUDIO ADSP: amp_open map failed\n");
         return -1;
     }
     const struct gsia9177_live_io live_io = {
         &s->adspAmpCtx, gaap_kernel_amp_read32, gaap_kernel_amp_write32, gaap_kernel_amp_delay_us
     };
-    if (gsia9177_i2c4_session_open(&live_io, 0u, &s->adspAmpCtx.session) != GSIA9177_OK) {
+    int rc = gsia9177_i2c4_session_open(&live_io, 0u, &s->adspAmpCtx.session);
+    if (rc != GSIA9177_OK) {
+        IOLog("GIULIA AUDIO ADSP: amp_open i2c4 session failed rc=%d irq=%#x\n",
+              rc, (unsigned)s->adspAmpCtx.session.last_m_irq);
         gaap_kernel_amp_unmap(&s->adspAmpCtx);
         return -1;
     }

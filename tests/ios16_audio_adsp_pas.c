@@ -174,6 +174,7 @@ struct mock_adsp_hw {
     unsigned peer_stopped_seen;
     unsigned peer_closed_seen;
     unsigned peer_unmapped_seen;
+    unsigned peer_extra_intent_batches;
 };
 
 static void hw_barrier(void *cookie)
@@ -523,14 +524,17 @@ static void hw_peer_process_ace5_glink(struct mock_adsp_hw *hw)
             frame = gat_align8(8u + (size_t)(p2 & 0xffffu));
             hw_peer_push_rx(hw, 2u, 9u, 10u, (const uint8_t *)"adsp_apps", 10u);
             hw_peer_push_rx(hw, 4u, cid, 0u, NULL, 0u);
-            /* Advertise Ace 5 DT exact batch: 20 remote intents of 512 bytes (0x200 x 0x14)! */
+            /* Advertise Ace 5 remote intent batches (1 + extra_batches) x 20 x 512 B! */
             {
-                uint8_t batch[20u * 8u];
-                for (unsigned i = 0u; i < 20u; i++) {
-                    put32(batch + i * 8u, 512u);
-                    put32(batch + i * 8u + 4u, hw->peer_next_intent_id++);
+                unsigned total_batches = 1u + hw->peer_extra_intent_batches;
+                for (unsigned b = 0u; b < total_batches; b++) {
+                    uint8_t batch[20u * 8u];
+                    for (unsigned i = 0u; i < 20u; i++) {
+                        put32(batch + i * 8u, 512u);
+                        put32(batch + i * 8u + 4u, hw->peer_next_intent_id++);
+                    }
+                    hw_peer_push_rx(hw, 5u, 9u, 20u, batch, sizeof(batch));
                 }
-                hw_peer_push_rx(hw, 5u, 9u, 20u, batch, sizeof(batch));
             }
         } else if (cmd == 5u) {
             frame = 8u + 8u * (size_t)p2;
@@ -1203,6 +1207,7 @@ static void test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback(void)
     hw_init(&hw);
     hw.emulate_glink_spf = 0;
     hw.peer_mode_ace5_gpr = 1;
+    hw.peer_extra_intent_batches = 5u; /* 6 x 20 = 120 remote intents (> 64 old cap!) */
     hw.emulate_smp2p_stop_ack = 1;
     hw.spf_not_ready_replies = 2u; /* SPF replies status=0 twice before status=1! */
     ops = hw_ops(&hw);
@@ -1212,18 +1217,21 @@ static void test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback(void)
     cfg.ready_timeout_ms = 50u;
     cfg.glink_timeout_ms = 300u;
 
-    /* 1. Boot with live-faithful 20 x 512 B remote intents + 2x status=0 retries -> spf=1! */
+    /* 1. Boot with live-faithful 120 x 512 B remote intents + 2x status=0 retries -> spf=1! */
     assert(gaap_start(&ops, &cfg, &mm, test_pack, sizeof(test_pack), st) == GAAP_OK);
     assert(st->glink_channel_ready == 1u && st->spf_ready == 1u && st->spf_status == 1u);
-    assert(st->glink_remote_intents == 20u && st->glink_last_err == 0);
+    assert(st->glink_remote_intents == 120u && st->glink_last_err == 0);
     assert(st->spf_queries_sent == 3u);
 
     /* 2. Explicit `audio.adsp.spf` fresh live round-trip probe. */
     assert(gaap_spf_handshake(&ops, st, 500u, &spf_rep) == GAAP_OK);
     assert(spf_rep.rc == GAAP_OK && spf_rep.glink_ready == 1u && spf_rep.spf_ready == 1u &&
-           spf_rep.spf_status == 1u && spf_rep.remote_intents == 20u && spf_rep.queries_sent == 1u);
+           spf_rep.spf_status == 1u && spf_rep.remote_intents == 120u && spf_rep.queries_sent == 1u &&
+           spf_rep.max_intent_bytes == 512u && spf_rep.rx_frames >= 10u && (spf_rep.rx_cmd_mask & (1u << 5)) != 0u);
     assert(giulia_audio_adsp_format_spf(&spf_rep, line, sizeof(line)) > 40u);
     assert(strstr(line, "GIULIA AUDIO ADSP SPF: rc=0 glink=1 spf=1 spf_st=1") != NULL);
+    assert(strstr(line, "intents=120 imax=512 terr=0") != NULL);
+    assert(strstr(line, "cmask=") != NULL && strstr(line, "lcmd=") != NULL);
 
     /* 3. Full `audio.adsp.tone`: 1.5 s (72,000 frames = 75 x 20 ms), -24 dBFS, dynamic 520 B intent! */
     td_init(&td);

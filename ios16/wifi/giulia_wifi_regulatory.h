@@ -7,11 +7,22 @@
 #define GIULIA_WIFI_REGULATORY_H
 #include "giulia_wifi_qmi.h"
 #define GWREG_RULES 20u
+enum gwreg_reason {
+    GWREG_REASON_NONE=0,GWREG_REASON_HEADER,GWREG_REASON_FIXED_LEN,GWREG_REASON_NO_ARRAY,
+    GWREG_REASON_STATUS,GWREG_REASON_NUM_PHY,GWREG_REASON_COUNTRY,GWREG_REASON_COUNTS,
+    GWREG_REASON_6G_COUNT,GWREG_REASON_ARRAY_SIZE,GWREG_REASON_BW,GWREG_REASON_RULE_HDR,
+    GWREG_REASON_RULE_VAL
+};
 struct gwreg_rule {unsigned start,end,bandwidth,power,gain,flags;};
 struct gwreg_state {
     unsigned valid,error,count,min_bw[2],max_bw[2],generation;
-    uint8_t country[2];struct gwreg_rule rules[GWREG_RULES];
+    unsigned last_reason,last_fixed,last_array,last_status,last_num_phy,last_n2,last_n5;
+    unsigned last_tag0,last_len0,last_bad_idx,last_bad_val;
+    uint8_t country[2],last_cc[2];struct gwreg_rule rules[GWREG_RULES];
 };
+static inline int gwreg_fail_at(struct gwreg_state *s,unsigned reason,unsigned idx,unsigned val) {
+    s->last_reason=reason;s->last_bad_idx=idx;s->last_bad_val=val;return 0;
+}
 static inline const uint8_t *gwreg_field(const uint8_t *p,size_t n,unsigned wanted,size_t *bytes) {
     const uint8_t *result=NULL;*bytes=0;
     while(n){if(n<4)return NULL;unsigned len=gwq_u16(p),tag=gwq_u16(p+2);if(len>n-4)return NULL;
@@ -35,40 +46,67 @@ static inline int gwreg_receive(struct gwreg_state *s,unsigned event,const uint8
     /* This driver owns only PHY 0; events for another PHY do not replace it. */
     if(header && fixed>=8 && gwq_u32(header+4))return 0;
     s->valid=0;s->error=1;s->generation++;
-    if(!header || fixed<(ext?312u:56u) || !rules || gwq_u32(header) ||
-       !gwq_u32(header+12) || gwq_u32(header+12)>8 || header[8]!='C' || header[9]!='N')return 0;
-    unsigned n2=gwq_u32(header+48),n5=gwq_u32(header+52),total=n2+n5;
-    if(n2>10 || n5>10 || !total)return 0;
+    s->last_reason=GWREG_REASON_NONE;s->last_fixed=(unsigned)fixed;s->last_array=(unsigned)array;
+    s->last_status=0;s->last_num_phy=0;s->last_n2=0;s->last_n5=0;
+    s->last_tag0=0;s->last_len0=0;s->last_bad_idx=0;s->last_bad_val=0;
+    s->last_cc[0]=0;s->last_cc[1]=0;
+    if(!header)return gwreg_fail_at(s,GWREG_REASON_HEADER,0,(unsigned)n);
+    if(fixed>=16u) {
+        s->last_status=gwq_u32(header);s->last_cc[0]=header[8];s->last_cc[1]=header[9];
+        s->last_num_phy=gwq_u32(header+12);
+    }
+    if(fixed<(ext?312u:56u))return gwreg_fail_at(s,GWREG_REASON_FIXED_LEN,0,(unsigned)fixed);
+    s->last_n2=gwq_u32(header+48);s->last_n5=gwq_u32(header+52);
+    if(!rules)return gwreg_fail_at(s,GWREG_REASON_NO_ARRAY,0,(unsigned)n);
+    if(s->last_status)return gwreg_fail_at(s,GWREG_REASON_STATUS,0,s->last_status);
+    if(!s->last_num_phy || s->last_num_phy>8)return gwreg_fail_at(s,GWREG_REASON_NUM_PHY,0,s->last_num_phy);
+    if(header[8]!='C' || header[9]!='N')return gwreg_fail_at(s,GWREG_REASON_COUNTRY,0,(unsigned)header[8]|((unsigned)header[9]<<8));
+    unsigned n2=s->last_n2,n5=s->last_n5,total=n2+n5;
+    if(n2>10 || n5>10 || !total)return gwreg_fail_at(s,GWREG_REASON_COUNTS,n2,n5);
     if(ext) {
         for(unsigned at=252;at<312;at+=4) {
             unsigned count=gwq_u32(header+at);
-            if(count>5)return 0;
+            if(count>5)return gwreg_fail_at(s,GWREG_REASON_6G_COUNT,at,count);
             total+=count;
         }
     }
     unsigned stride=ext?20:16;
-    if(total>95 || array<(size_t)total*stride || (array%stride)!=0)return 0;
+    if(total>95 || array<(size_t)total*stride || (array%stride)!=0)return gwreg_fail_at(s,GWREG_REASON_ARRAY_SIZE,total,(unsigned)array);
     unsigned array_count=(unsigned)(array/stride);
-    if(array_count>128)return 0;
+    if(array_count>128)return gwreg_fail_at(s,GWREG_REASON_ARRAY_SIZE,total,array_count);
     struct gwreg_state candidate;
     for(size_t i=0;i<sizeof(candidate);i++)((uint8_t *)&candidate)[i]=0;
     candidate.generation=s->generation;
+    candidate.last_fixed=s->last_fixed;candidate.last_array=s->last_array;
+    candidate.last_status=s->last_status;candidate.last_num_phy=s->last_num_phy;
+    candidate.last_n2=n2;candidate.last_n5=n5;
+    candidate.last_cc[0]=s->last_cc[0];candidate.last_cc[1]=s->last_cc[1];
     candidate.country[0]='C';candidate.country[1]='N';candidate.count=n2+n5;
     for(unsigned band=0;band<2;band++) {
         candidate.min_bw[band]=gwq_u32(header+32+band*8);candidate.max_bw[band]=gwq_u32(header+36+band*8);
-        if((band?n5:n2) && (!candidate.min_bw[band] || candidate.min_bw[band]>candidate.max_bw[band]))return 0;
+        if((band?n5:n2) && (!candidate.min_bw[band] || candidate.min_bw[band]>candidate.max_bw[band]))
+            return gwreg_fail_at(s,GWREG_REASON_BW,band,(candidate.min_bw[band]<<16)|(candidate.max_bw[band]&0xffffu));
     }
     for(unsigned i=0;i<array_count;i++) {
         const uint8_t *r=rules+i*stride;
-        if(gwq_u16(r)!=stride-4 || gwq_u16(r+2)!=(ext?937:608))return 0;
+        unsigned rlen=gwq_u16(r),rtag=gwq_u16(r+2);
+        if(i==0){s->last_len0=rlen;s->last_tag0=rtag;candidate.last_len0=rlen;candidate.last_tag0=rtag;}
+        /* WCN7850 kiwi_v2 amss20.bin (0x019ab9e0) stamps tag 608 (0x260) with
+         * len=16 on wmi_regulatory_rule_ext_struct entries inside 0x3a003,
+         * whereas upstream headers define tag 937 (0x3a9). Accept both for ext
+         * while strictly enforcing stride-4 length and tag 608 for 0x3a001. */
+        if(rlen!=stride-4 || (rtag!=608 && (!ext || rtag!=937)))
+            return gwreg_fail_at(s,GWREG_REASON_RULE_HDR,i,(rtag<<16)|rlen);
         if(i>=candidate.count)continue; /* 6 GHz is validated, never enabled. */
         struct gwreg_rule *out=&candidate.rules[i];uint32_t freq=gwq_u32(r+4),power=gwq_u32(r+8);
         out->start=freq&0xffff;out->end=freq>>16;out->bandwidth=power&0xffff;
         out->power=(power>>16)&255;out->gain=power>>24;out->flags=gwq_u32(r+12)&0xffff;
-        if(out->start>=out->end || !out->bandwidth || out->power>127 || out->gain>127)return 0;
+        if(out->start>=out->end || !out->bandwidth || out->power>127 || out->gain>127)
+            return gwreg_fail_at(s,GWREG_REASON_RULE_VAL,i,power);
         /* PSD-only constraints require additional calculations; no 6 GHz
-         * rule or PSD constraint can authorize this legacy transmit path. */
-        if(ext && (gwq_u32(r+16)&4))out->flags|=1;
+         * rule or PSD constraint can authorize this legacy transmit path.
+         * OnePlus fw-api defines WMI_REG_RULE_PSD_FLAG at bit 0. */
+        if(ext && (gwq_u32(r+16)&5u))out->flags|=1;
     }
     candidate.valid=1;candidate.error=0;*s=candidate;return 1;
 }

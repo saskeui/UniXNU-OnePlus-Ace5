@@ -249,4 +249,42 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
     /* Zero credit_total or zero credit_size still fails with GWW_CREDITS. */
     f=make();{uint8_t zc[8]={1,0,0,0,0,8,8,0};assert(rx(f,0,zc,sizeof(zc))==GWW_CREDITS);}free(f);
     f=make();{uint8_t zs[8]={1,0,2,0,0,0,8,0};assert(rx(f,0,zs,sizeof(zs))==GWW_CREDITS);}free(f);
+    /* Real Ace 5 WCN7850 kiwi_v2 amss20.bin (0x019ab9e0) encodes 0x3a003 with
+     * inner element tag 608 (0x260) and len 16 (0x10), followed by priority
+     * (tag 1062) and FCC arrays. Accept both tag 608 and spec tag 937 on
+     * 0x3a003, reject bad tags/lengths, and enforce PSD flag bit 0. */
+    {
+        struct gwreg_state reg;memset(&reg,0,sizeof(reg));
+        uint8_t ev[420]={0};size_t at=0;
+        gww_tlv(ev+at,938,312);at+=4;
+        ev[4+8]='C';ev[4+9]='N';gwq_w32(ev+4+12,2);
+        gwq_w32(ev+4+32,20);gwq_w32(ev+4+36,40);gwq_w32(ev+4+40,20);gwq_w32(ev+4+44,160);
+        gwq_w32(ev+4+48,1);gwq_w32(ev+4+52,1);gwq_w32(ev+4+252,1); /* 1x 2G + 1x 5G + 1x 6G */
+        at=316;
+        gww_tlv(ev+at,18,3*20);at+=4;
+        gww_tlv(ev+at,608,16);gwq_w32(ev+at+4,2402|(2482u<<16));gwq_w32(ev+at+8,40|(20u<<16)|(6u<<24));at+=20;
+        gww_tlv(ev+at,608,16);gwq_w32(ev+at+4,5170|(5250u<<16));gwq_w32(ev+at+8,80|(23u<<16)|(6u<<24));at+=20;
+        gww_tlv(ev+at,608,16);gwq_w32(ev+at+4,5945|(6425u<<16));gwq_w32(ev+at+8,160|(24u<<16));gwq_w32(ev+at+16,1);at+=20;
+        gww_tlv(ev+at,18,8);at+=4;gww_tlv(ev+at,1062,4);at+=8;
+        gww_tlv(ev+at,18,0);at+=4;
+        assert(gwreg_receive(&reg,0x3a003,ev,at) && reg.valid && !reg.error && reg.count==2);
+        assert(reg.last_reason==GWREG_REASON_NONE && reg.last_tag0==608 && reg.last_len0==16);
+        unsigned pwr=0,gain=0;
+        assert(gwreg_channel(&reg,2412,&pwr,&gain) && pwr==40 && gain==12);
+        assert(gwreg_channel(&reg,5180,&pwr,&gain) && pwr==46 && gain==12);
+        /* PSD bit 0 in psd_power_info disables legacy TX even on 2.4 GHz. */
+        gwq_w32(ev+320+16,1);
+        assert(gwreg_receive(&reg,0x3a003,ev,at) && reg.valid && !gwreg_channel(&reg,2412,&pwr,&gain));
+        gwq_w32(ev+320+16,0);
+        /* Wrong inner tag (609) or wrong inner length fails closed with diagnostics. */
+        gww_tlv(ev+320,609,16);
+        assert(!gwreg_receive(&reg,0x3a003,ev,at) && !reg.valid && reg.error && reg.last_reason==GWREG_REASON_RULE_HDR && reg.last_tag0==609);
+        gww_tlv(ev+320,608,12);
+        assert(!gwreg_receive(&reg,0x3a003,ev,at) && !reg.valid && reg.last_reason==GWREG_REASON_RULE_HDR && reg.last_len0==12);
+        /* Legacy 0x3a001 still rejects tag 937. */
+        uint8_t leg[80]={0};gww_tlv(leg,609,56);leg[4+8]='C';leg[4+9]='N';gwq_w32(leg+4+12,2);
+        gwq_w32(leg+4+32,20);gwq_w32(leg+4+36,40);gwq_w32(leg+4+48,1);
+        gww_tlv(leg+60,18,16);gww_tlv(leg+64,937,12);gwq_w32(leg+68,2402|(2482u<<16));gwq_w32(leg+72,40|(20u<<16));
+        assert(!gwreg_receive(&reg,0x3a001,leg,sizeof(leg)) && !reg.valid && reg.last_reason==GWREG_REASON_RULE_HDR);
+    }
     puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

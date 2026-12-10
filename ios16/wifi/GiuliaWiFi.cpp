@@ -718,9 +718,20 @@ static int gw_bringup(giulia_wifi_runtime *r) {
         r->wmi.hw_mode,r->wmi.peer_metadata_ver);
     r->operation="regulatory-country";
     e=gww_set_country_cn(&r->wmi,&r->wio);
-    if(e){IOLog("GIULIA WMI: reg fail err=%u valid=%u reg_err=%u gen=%u count=%u le=0x%x\n",
+    if(e){IOLog("GIULIA WMI: reg fail err=%u valid=%u reg_err=%u gen=%u count=%u le=0x%x reason=%u fix=%u arr=%u st=%u nphy=%u n2=%u n5=%u cc=%02x%02x t0=%u:%u bad=%u:0x%x\n",
         (unsigned)e,r->wmi.regulatory.valid,r->wmi.regulatory.error,r->wmi.regulatory.generation,
-        r->wmi.regulatory.count,r->wmi.last_event);return e;}
+        r->wmi.regulatory.count,r->wmi.last_event,
+        r->wmi.regulatory.last_reason,r->wmi.regulatory.last_fixed,r->wmi.regulatory.last_array,
+        r->wmi.regulatory.last_status,r->wmi.regulatory.last_num_phy,r->wmi.regulatory.last_n2,r->wmi.regulatory.last_n5,
+        (unsigned)r->wmi.regulatory.last_cc[0],(unsigned)r->wmi.regulatory.last_cc[1],
+        r->wmi.regulatory.last_tag0,r->wmi.regulatory.last_len0,
+        r->wmi.regulatory.last_bad_idx,r->wmi.regulatory.last_bad_val);return e;}
+    IOLog("GIULIA WMI: reg ok cc=%c%c gen=%u count=%u n2=%u n5=%u bw2=%u:%u bw5=%u:%u t0=%u:%u\n",
+        r->wmi.regulatory.country[0],r->wmi.regulatory.country[1],r->wmi.regulatory.generation,
+        r->wmi.regulatory.count,r->wmi.regulatory.last_n2,r->wmi.regulatory.last_n5,
+        r->wmi.regulatory.min_bw[0],r->wmi.regulatory.max_bw[0],
+        r->wmi.regulatory.min_bw[1],r->wmi.regulatory.max_bw[1],
+        r->wmi.regulatory.last_tag0,r->wmi.regulatory.last_len0);
     r->error_domain="DATA";r->operation="datapath-start";
     e=gn_start(r);
     if(e){IOLog("GIULIA DP: start fail err=%u stage=%u ep=%u ver=0x%x\n",
