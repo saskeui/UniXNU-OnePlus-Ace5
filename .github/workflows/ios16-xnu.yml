@@ -205,8 +205,14 @@ jobs:
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
       - name: Select compatible Xcode and dependencies
         run: |
-          for pkg in jq gum bash cmake ninja; do
-            if ! brew list --versions "$pkg" >/dev/null 2>&1; then
+          # Avoid 30-min Intel Homebrew source builds (bottles deprecated Sep 2026):
+          # jq, cmake, ninja and openssl@3 are preinstalled; provide a lightweight gum shim.
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\necho "$*"\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
+          for pkg in jq cmake ninja; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
               brew install "$pkg"
             fi
           done

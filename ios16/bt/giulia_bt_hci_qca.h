@@ -812,8 +812,21 @@ static inline int gbt_qca_bringup(const struct gbt_hci_io *io,
         st->drained_bytes += d;
     }
 
-    /* Stage 1A: Query SoC & ROM version at 115200 bps. */
-    int err = gbt_qca_read_soc_version(io, cfg->wcn7850_cc_mode, &st->ver, timeout_us);
+    /* Stage 1A: Query SoC & ROM version at 115200 bps (bounded 1-retry for cold ROM settle). */
+    int err = GBT_HCI_TIMEOUT;
+    unsigned ver_attempts = (cfg->resync_attempts > 1u) ? 2u : 1u;
+    for (unsigned attempt = 0u; attempt < ver_attempts; attempt++) {
+        err = gbt_qca_read_soc_version(io, cfg->wcn7850_cc_mode, &st->ver, timeout_us);
+        if (err == GBT_HCI_OK) break;
+        if ((err != GBT_HCI_TIMEOUT && err != GBT_HCI_PROTOCOL) || attempt + 1u >= ver_attempts)
+            return (st->error = err);
+        if (io->drain_rx) {
+            size_t d_retry = 0u;
+            (void)io->drain_rx(io->context, 128u, 2000u, &d_retry);
+            st->drained_bytes += d_retry;
+        }
+        if (io->sleep_ms) io->sleep_ms(io->context, 30u);
+    }
     if (err != GBT_HCI_OK) return (st->error = err);
     gbt_qca_wcn7850_fw_names(st->ver.fw_rom_ver, 0u, st->rampatch_name, st->nvm_name);
 

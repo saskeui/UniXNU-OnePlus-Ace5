@@ -20,12 +20,15 @@ struct mock_hw {
     uint32_t gpio_cfg[7], gpio_io[7], gpio_intr[7];
     /* GCC registers */
     uint32_t gcc_m_ahb, gcc_s_ahb, gcc_se6, gcc_vote2;
-    uint32_t gcc_cmd_rcgr, gcc_cfg_rcgr, gcc_rcg_m, gcc_rcg_n;
+    uint32_t gcc_cmd_rcgr, gcc_cfg_rcgr, gcc_rcg_m, gcc_rcg_n, gcc_rcg_d;
+    uint32_t gcc_cmd_dfsr, gcc_gpll0_mode, gcc_gpll0_vote;
+    uint32_t dfs_cfg[8], dfs_m[8], dfs_n[8];
     uint32_t ser_clk_hz;
     unsigned set_clk_calls, set_clk_fail;
     /* QUPv3 wrap + GENI SE14 registers */
     uint32_t qup_hw_ver;
     uint32_t fw_rev, if_disable, status;
+    uint32_t cgc_ctrl, output_ctrl, dma_gen_cfg, clk_sel, gsi_event_en, se_irq_en;
     uint32_t ser_m_clk_cfg, ser_s_clk_cfg;
     uint32_t dma_mode_en, dma_tx_irq, dma_rx_irq, dma_debug;
     uint32_t hw_param0, hw_param1, ios;
@@ -38,8 +41,12 @@ struct mock_hw {
 
     /* Counters & fault injectors */
     unsigned total_writes, se_reads, ensure_se_calls, ensure_se_fail;
+    unsigned gcc_writes, pinmux_writes, bt_en_writes, force_default_writes;
+    unsigned allow_hw_writes;
     unsigned m_aborts, s_aborts;
     unsigned inject_tx_timeout, inject_tx_irq_err;
+    unsigned inject_rcg_root_timeout, inject_rcg_update_timeout, inject_cbcr_timeout;
+    unsigned inject_pinmux_stuck, inject_bt_en_stuck_low;
     uint64_t now_us;
     unsigned sleep_ms_total;
 
@@ -61,6 +68,7 @@ struct mock_hw {
     /* Simulated WCN7850 BT SoC behavior */
     unsigned peer_enabled;
     unsigned peer_cc_mode;
+    unsigned peer_drop_ver;    /* drop this many initial EDL_PATCH_VER_REQ replies */
     unsigned peer_drop_resets; /* drop this many HCI_RESET replies */
     unsigned peer_inject_stage2_noise;
     unsigned peer_fail_tlv_chunk; /* 1-based chunk index to return cresp=1 */
@@ -126,6 +134,11 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
     if (op == GBT_QCA_OP_EDL_PATCH && plen >= 1u) {
         uint8_t sub = p[0];
         if (sub == GBT_EDL_PATCH_VER_REQ) {
+            if (hw.peer_drop_ver > 0u) {
+                hw.peer_drop_ver--;
+                rx_push_byte(0x00u); /* cold-boot stray byte */
+                return;
+            }
             uint8_t ver[12];
             ver[0] = (uint8_t)(hw.peer_product_id & 0xffu);
             ver[1] = (uint8_t)((hw.peer_product_id >> 8) & 0xffu);
@@ -248,9 +261,13 @@ static void reset_hw(void)
     hw.gcc_vote2 = GBT_GCC_VOTE2_M_AHB_BIT | GBT_GCC_VOTE2_S_AHB_BIT | GBT_GCC_VOTE2_S6_BIT;
     /* 7,372,800 Hz = 300 MHz (GPLL0_OUT_EVEN src_sel=6) * 384 / 15625, dual-edge mode=2. */
     hw.gcc_cmd_rcgr = 0u;
-    hw.gcc_cfg_rcgr = (2u << 12) | (6u << 8) | 1u;
+    hw.gcc_cfg_rcgr = GBT_GCC_RCG_CFG_HW_CLK_CTRL | (2u << 12) | (6u << 8) | 1u;
     hw.gcc_rcg_m = 384u;
     hw.gcc_rcg_n = (~(15625u - 384u)) & 0xffffu;
+    hw.gcc_rcg_d = (~15625u) & 0xffffu;
+    hw.gcc_cmd_dfsr = 0u;
+    hw.gcc_gpll0_mode = GBT_GCC_PLL_LOCK_DET | GBT_GCC_PLL_ACTIVE_FLAG | 1u;
+    hw.gcc_gpll0_vote = GBT_GCC_GPLL0_VOTE_BIT;
     hw.ser_clk_hz = 7372800u;
 
     /* QUPv3 v3.2 (>= 2.5 => oversampling=16), UART FW rev 2.1, 16x32-bit FIFOs, CTS asserted. */
@@ -287,7 +304,15 @@ static uint32_t mock_read(void *ctx, unsigned space, unsigned off)
         assert(0 && "unexpected TLMM offset");
     }
     if (space == GBT_SPACE_GCC) {
+        if (off >= GBT_GCC_WRAP2_S6_PERF_DFSR(0u) && off < GBT_GCC_WRAP2_S6_PERF_DFSR(8u))
+            return hw.dfs_cfg[(off - GBT_GCC_WRAP2_S6_PERF_DFSR(0u)) / 4u];
+        if (off >= GBT_GCC_WRAP2_S6_PERF_M_DFSR(0u) && off < GBT_GCC_WRAP2_S6_PERF_M_DFSR(8u))
+            return hw.dfs_m[(off - GBT_GCC_WRAP2_S6_PERF_M_DFSR(0u)) / 4u];
+        if (off >= GBT_GCC_WRAP2_S6_PERF_N_DFSR(0u) && off < GBT_GCC_WRAP2_S6_PERF_N_DFSR(8u))
+            return hw.dfs_n[(off - GBT_GCC_WRAP2_S6_PERF_N_DFSR(0u)) / 4u];
         switch (off) {
+        case GBT_GCC_GPLL0_MODE:        return hw.gcc_gpll0_mode;
+        case GBT_GCC_APCS_GPLL_VOTE:    return hw.gcc_gpll0_vote;
         case GBT_GCC_WRAP2_M_AHB_CBCR:  return hw.gcc_m_ahb;
         case GBT_GCC_WRAP2_S_AHB_CBCR:  return hw.gcc_s_ahb;
         case GBT_GCC_WRAP2_S6_CBCR:     return hw.gcc_se6;
@@ -296,6 +321,8 @@ static uint32_t mock_read(void *ctx, unsigned space, unsigned off)
         case GBT_GCC_WRAP2_S6_CFG_RCGR: return hw.gcc_cfg_rcgr;
         case GBT_GCC_WRAP2_S6_M:        return hw.gcc_rcg_m;
         case GBT_GCC_WRAP2_S6_N:        return hw.gcc_rcg_n;
+        case GBT_GCC_WRAP2_S6_D:        return hw.gcc_rcg_d;
+        case GBT_GCC_WRAP2_S6_CMD_DFSR: return hw.gcc_cmd_dfsr;
         default: assert(0 && "unexpected GCC offset");
         }
     }
@@ -307,14 +334,20 @@ static uint32_t mock_read(void *ctx, unsigned space, unsigned off)
     assert(space == GBT_SPACE_UART_SE);
     hw.se_reads++;
     switch (off) {
+    case GBT_GENI_OUTPUT_CTRL:     return hw.output_ctrl;
+    case GBT_GENI_CGC_CTRL:        return hw.cgc_ctrl;
     case GBT_GENI_STATUS:          return hw.status;
     case GBT_GENI_SER_M_CLK_CFG:   return hw.ser_m_clk_cfg;
     case GBT_GENI_SER_S_CLK_CFG:   return hw.ser_s_clk_cfg;
     case GBT_GENI_IF_DISABLE_RO:   return hw.if_disable;
     case GBT_GENI_FW_REVISION_RO:  return hw.fw_rev;
+    case GBT_GENI_CLK_SEL:         return hw.clk_sel;
     case GBT_GENI_DMA_MODE_EN:     return hw.dma_mode_en;
     case GBT_SE_DMA_TX_IRQ_STAT:   return hw.dma_tx_irq;
     case GBT_SE_DMA_RX_IRQ_STAT:   return hw.dma_rx_irq;
+    case GBT_SE_GSI_EVENT_EN:      return hw.gsi_event_en;
+    case GBT_SE_IRQ_EN:            return hw.se_irq_en;
+    case GBT_SE_DMA_GENERAL_CFG:   return hw.dma_gen_cfg;
     case GBT_SE_DMA_DEBUG_REG0:    return hw.dma_debug;
     case GBT_SE_HW_PARAM_0:        return hw.hw_param0;
     case GBT_SE_HW_PARAM_1:        return hw.hw_param1;
@@ -357,9 +390,81 @@ static uint32_t mock_read(void *ctx, unsigned space, unsigned off)
 static void mock_write(void *ctx, unsigned space, unsigned off, uint32_t val)
 {
     assert(ctx == &hw);
-    assert(space == GBT_SPACE_UART_SE); /* Never allow GCC or TLMM writes in this layer! */
+    /* WL_EN (GPIO 16), SW_CTRL (GPIO 18), and QUP wrapper are NEVER writable! */
+    assert(space != GBT_SPACE_GPIO_WL_EN && space != GBT_SPACE_GPIO_SW_CTRL &&
+           space != GBT_SPACE_QUP_WRAP);
     hw.total_writes++;
+
+    if (space == GBT_SPACE_GCC) {
+        assert(hw.allow_hw_writes);
+        hw.gcc_writes++;
+        switch (off) {
+        case GBT_GCC_APCS_VOTE2:
+            hw.gcc_vote2 = val;
+            if (val & GBT_GCC_VOTE2_S6_BIT) {
+                if (!hw.inject_cbcr_timeout) hw.gcc_se6 = 0x00004000u;
+            } else {
+                hw.gcc_se6 = GBT_GCC_CBCR_CLK_OFF | 0x00004000u;
+            }
+            return;
+        case GBT_GCC_WRAP2_S6_CMD_RCGR: {
+            uint32_t next = val & (GBT_GCC_RCG_CMD_ROOT_EN | GBT_GCC_RCG_CMD_UPDATE);
+            if (val & GBT_GCC_RCG_CMD_ROOT_EN) {
+                if (hw.inject_rcg_root_timeout) next |= GBT_GCC_RCG_CMD_ROOT_OFF;
+            } else if (!(hw.gcc_vote2 & GBT_GCC_VOTE2_S6_BIT)) {
+                next |= GBT_GCC_RCG_CMD_ROOT_OFF;
+            }
+            if ((val & GBT_GCC_RCG_CMD_UPDATE) && !hw.inject_rcg_update_timeout) {
+                next &= ~GBT_GCC_RCG_CMD_UPDATE;
+                hw.ser_clk_hz = gbt_gcc_decode_rcg_hz(hw.gcc_cfg_rcgr, hw.gcc_rcg_m, hw.gcc_rcg_n);
+            }
+            hw.gcc_cmd_rcgr = next;
+            return;
+        }
+        case GBT_GCC_WRAP2_S6_CFG_RCGR: hw.gcc_cfg_rcgr = val; return;
+        case GBT_GCC_WRAP2_S6_M:        hw.gcc_rcg_m = val & 0xffffu; return;
+        case GBT_GCC_WRAP2_S6_N:        hw.gcc_rcg_n = val & 0xffffu; return;
+        case GBT_GCC_WRAP2_S6_D:        hw.gcc_rcg_d = val & 0xffffu; return;
+        default: assert(0 && "unexpected GCC write offset");
+        }
+    }
+
+    if (space >= GBT_SPACE_GPIO_CTS && space <= GBT_SPACE_GPIO_RX) {
+        assert(hw.allow_hw_writes && off == GBT_TLMM_CFG_OFF);
+        hw.pinmux_writes++;
+        if (!hw.inject_pinmux_stuck)
+            hw.gpio_cfg[space - GBT_SPACE_GPIO_WL_EN] = val;
+        return;
+    }
+
+    if (space == GBT_SPACE_GPIO_BT_EN) {
+        assert(hw.allow_hw_writes && (off == GBT_TLMM_CFG_OFF || off == GBT_TLMM_IO_OFF));
+        hw.bt_en_writes++;
+        if (off == GBT_TLMM_CFG_OFF) {
+            hw.gpio_cfg[1] = val;
+        } else if (!hw.inject_bt_en_stuck_low) {
+            hw.gpio_io[1] = val;
+        }
+        if ((hw.gpio_cfg[1] & GBT_TLMM_OE_BIT) && (hw.gpio_io[1] & GBT_TLMM_IO_OUT_BIT) &&
+            !hw.inject_bt_en_stuck_low) {
+            hw.gpio_io[1] |= GBT_TLMM_IO_IN_BIT;
+        } else {
+            hw.gpio_io[1] &= ~GBT_TLMM_IO_IN_BIT;
+        }
+        return;
+    }
+
+    assert(space == GBT_SPACE_UART_SE);
     switch (off) {
+    case GBT_GENI_FORCE_DEFAULT:    hw.force_default_writes++; break;
+    case GBT_GENI_OUTPUT_CTRL:      hw.output_ctrl = val; break;
+    case GBT_GENI_CGC_CTRL:         hw.cgc_ctrl = val; break;
+    case GBT_GENI_CLK_SEL:          hw.clk_sel = val; break;
+    case GBT_SE_DMA_TX_IRQ_CLR:     hw.dma_tx_irq &= ~val; break;
+    case GBT_SE_DMA_RX_IRQ_CLR:     hw.dma_rx_irq &= ~val; break;
+    case GBT_SE_GSI_EVENT_EN:       hw.gsi_event_en = val; break;
+    case GBT_SE_IRQ_EN:             hw.se_irq_en = val; break;
+    case GBT_SE_DMA_GENERAL_CFG:    hw.dma_gen_cfg = val; break;
     case GBT_GENI_SER_M_CLK_CFG:    hw.ser_m_clk_cfg = val; break;
     case GBT_GENI_SER_S_CLK_CFG:    hw.ser_s_clk_cfg = val; break;
     case GBT_GENI_DMA_MODE_EN:      hw.dma_mode_en = val; break;
@@ -1036,6 +1141,295 @@ static void test_end_to_end_wcn7850_geni_bringup(void)
     assert(g_uart.initialized == 0u);
 }
 
+/* Helpers connecting mock GCC RCG2 live switching for Wave 7A end-to-end suites. */
+static struct gbt_hw_bringup_state g_hw_br;
+
+static const struct gbt_uart_io hw_bringup_io = {
+    &hw, mock_read, mock_write, mock_ensure_se,
+    NULL, NULL, mock_now_us, mock_delay_us
+};
+
+static int live_set_ser_clk_cb(void *ctx, uint32_t hz)
+{
+    (void)ctx;
+    if (!g_uart.gcc_dfs_enabled && g_hw_br.active_se_clk_hz == hz &&
+        g_uart.inferred_ser_clk_hz == hz)
+        return 0;
+    return gbt_gcc_set_se6_rate(&hw_bringup_io, &g_uart, &g_hw_br, hz) == GBT_UART_OK ? 0 : -1;
+}
+
+static uint32_t live_get_ser_clk_cb(void *ctx)
+{
+    (void)ctx;
+    return g_hw_br.active_se_clk_hz ? g_hw_br.active_se_clk_hz : g_uart.inferred_ser_clk_hz;
+}
+
+static const struct gbt_uart_io live_probe_io = {
+    &hw, mock_read, mock_write, mock_ensure_se,
+    live_set_ser_clk_cb, live_get_ser_clk_cb, mock_now_us, mock_delay_us
+};
+
+static int live_hci_tx_cb(void *ctx, const uint8_t *buf, size_t len, unsigned timeout_us)
+{
+    (void)ctx;
+    int e = gbt_uart_tx(&live_probe_io, &g_uart, buf, len, timeout_us);
+    return e == GBT_UART_OK ? GBT_HCI_OK : (e == GBT_UART_TIMEOUT ? GBT_HCI_TIMEOUT : GBT_HCI_IO);
+}
+
+static int live_hci_rx_cb(void *ctx, uint8_t *buf, size_t len, unsigned timeout_us)
+{
+    (void)ctx;
+    int e = gbt_uart_rx_exact(&live_probe_io, &g_uart, buf, len, timeout_us);
+    return e == GBT_UART_OK ? GBT_HCI_OK : (e == GBT_UART_TIMEOUT ? GBT_HCI_TIMEOUT : GBT_HCI_IO);
+}
+
+static int live_hci_drain_cb(void *ctx, size_t max_bytes, unsigned quiet_us, size_t *out_drained)
+{
+    (void)ctx;
+    int e = gbt_uart_drain_rx(&live_probe_io, &g_uart, max_bytes, quiet_us, out_drained);
+    return e == GBT_UART_OK ? GBT_HCI_OK : GBT_HCI_IO;
+}
+
+static int live_hci_baud_cb(void *ctx, uint32_t baud)
+{
+    (void)ctx;
+    (void)gbt_uart_set_manual_rfr(&live_probe_io, &g_uart, 1u);
+    int e = gbt_uart_set_baud(&live_probe_io, &g_uart, baud);
+    (void)gbt_uart_set_manual_rfr(&live_probe_io, &g_uart, 0u);
+    return e == GBT_UART_OK ? 0 : -1;
+}
+
+static const struct gbt_hci_io live_hci_io = {
+    &hw, live_hci_tx_cb, live_hci_rx_cb, live_hci_drain_cb, live_hci_baud_cb, mock_sleep_ms
+};
+
+/* Load the exact Ace 5 live silicon snapshot from wave3-test1-wifi-battery-bt-audio-live.log. */
+static void load_live_ace5_cold_snapshot(void)
+{
+    reset_hw();
+    hw.allow_hw_writes = 1u;
+    /* Live GPIO snapshot: wl_en16=0x3c3/1, bt_en17=0x1/0, sw_ctrl18=0x1/1, uart_mux=0/0/0/0. */
+    hw.gpio_cfg[0] = 0x3c3u;
+    hw.gpio_io[0]  = GBT_TLMM_IO_OUT_BIT | GBT_TLMM_IO_IN_BIT;
+    hw.gpio_cfg[1] = 0x001u;
+    hw.gpio_io[1]  = 0u;
+    hw.gpio_cfg[2] = 0x001u;
+    hw.gpio_io[2]  = GBT_TLMM_IO_IN_BIT;
+    hw.gpio_cfg[3] = 0x000u; /* runtime.dts qupv3_se14_default_cts */
+    hw.gpio_cfg[4] = 0x001u; /* runtime.dts qupv3_se14_default_rts */
+    hw.gpio_cfg[5] = 0x003u; /* runtime.dts qupv3_se14_default_tx  */
+    hw.gpio_cfg[6] = 0x001u; /* runtime.dts qupv3_se14_default_rx  */
+
+    /* Live GCC snapshot: m_ahb=0x0(1), s_ahb=0x0(1), se6=0x80004000(0), vote2=0xf2401f,
+     * cmd_rcgr=0x80000000, cfg_rcgr=0x00100000, m=0, n=0, d=0 -> 19.2 MHz BI_TCXO. */
+    hw.gcc_m_ahb = 0x00000000u;
+    hw.gcc_s_ahb = 0x00000000u;
+    hw.gcc_se6   = 0x80004000u;
+    hw.gcc_vote2 = 0x00f2401fu;
+    hw.gcc_cmd_rcgr = 0x80000000u;
+    hw.gcc_cfg_rcgr = 0x00100000u;
+    hw.gcc_rcg_m = 0u;
+    hw.gcc_rcg_n = 0u;
+    hw.gcc_rcg_d = 0u;
+    hw.gcc_cmd_dfsr = 0u;
+    hw.gcc_gpll0_mode = GBT_GCC_PLL_LOCK_DET | GBT_GCC_PLL_ACTIVE_FLAG | 1u;
+    hw.ser_clk_hz = 19200000u;
+}
+
+/* --- Suite 12: Wave 7A Live Ace 5 Cold-Boot Bring-Up (115200 -> 3.2 Mbps) & Full Restore --- */
+static void test_wave7a_live_ace5_cold_bringup_and_restore(void)
+{
+    load_live_ace5_cold_snapshot();
+    hw.peer_drop_ver = 1u; /* verify cold-boot Stage 1A 1-retry recovery */
+
+    /* 1. Strictly read-only bt.status reproduces live silicon snapshot with 0 writes. */
+    struct gbt_uart_io ro = live_probe_io;
+    ro.write = NULL;
+    assert(gbt_uart_probe_ro(&ro, &g_uart) == GBT_UART_CLOCK_OFF);
+    assert(hw.total_writes == 0u && hw.se_reads == 0u);
+    assert(g_uart.m_ahb_on == 1u && g_uart.s_ahb_on == 1u && g_uart.se6_on == 0u);
+    assert(g_uart.gpll0_locked == 1u && g_uart.gcc_dfs_enabled == 0u);
+    assert(g_uart.inferred_ser_clk_hz == 19200000u && g_uart.uart_pins_muxed == 0u);
+
+    /* 2. Enable GCC wrap2_s6 @ 7,372,800 Hz (M=384, N=0xc476, D=0xc2f6, CFG=0x102601, vote2|=BIT10). */
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_OK);
+    assert(g_hw_br.gcc_configured == 1u && g_hw_br.gcc_voted_by_us == 1u && g_hw_br.gcc_rcg_modified == 1u);
+    assert(hw.gcc_rcg_m == 384u && hw.gcc_rcg_n == 0xc476u && hw.gcc_rcg_d == 0xc2f6u);
+    assert(hw.gcc_cfg_rcgr == 0x00102601u);
+    assert(hw.gcc_vote2 == (0x00f2401fu | GBT_GCC_VOTE2_S6_BIT));
+    assert(!(hw.gcc_se6 & GBT_GCC_CBCR_CLK_OFF));
+    assert(!(hw.gcc_cmd_rcgr & GBT_GCC_RCG_CMD_ROOT_EN));
+
+    /* 3. Enable TLMM GPIO 24..27 active HS-UART pinmux matching runtime.dts qupv3_se14_*. */
+    assert(gbt_hw_enable_uart_pinmux(&hw_bringup_io, &g_hw_br) == GBT_UART_OK);
+    assert(g_hw_br.pinmux_configured == 1u);
+    assert(hw.gpio_cfg[3] == 0x004u); /* GPIO 24 CTS: mux=1, 2mA, bias-disable */
+    assert(hw.gpio_cfg[4] == 0x005u); /* GPIO 25 RTS: mux=1, 2mA, bias-pull-down */
+    assert(hw.gpio_cfg[5] == 0x007u); /* GPIO 26 TX:  mux=1, 2mA, bias-pull-up */
+    assert(hw.gpio_cfg[6] == 0x004u); /* GPIO 27 RX:  mux=1, 2mA, bias-disable */
+
+    /* 4. Re-probe SE14 read-only now that clocks & pinmux are live. */
+    assert(gbt_uart_probe_ro(&ro, &g_uart) == GBT_UART_OK);
+    assert(g_uart.clocks_on == 1u && g_uart.se_probed == 1u && g_uart.hw_ready_for_fifo == 1u);
+    assert(g_uart.uart_pins_muxed == 1u && g_uart.inferred_ser_clk_hz == 7372800u);
+
+    /* 5. Safe GPIO 17 (BT_EN) pulse verified via WL_EN=1 & SW_CTRL=1, waiting >= 150 ms. */
+    hw.sleep_ms_total = 0u;
+    assert(gbt_hw_bt_en_assert_safe(&hw_bringup_io, &g_uart, &g_hw_br, mock_sleep_ms, &hw, 1u) == GBT_UART_OK);
+    assert(g_hw_br.bt_en_pulsed == 1u && g_hw_br.bt_en_was_high == 0u && g_hw_br.bt_en_refused_unpowered == 0u);
+    assert(hw.gpio_cfg[1] == GBT_TLMM_BT_EN_HIGH_CFG);
+    assert((hw.gpio_io[1] & GBT_TLMM_IO_OUT_BIT) != 0u);
+    assert(hw.sleep_ms_total >= 150u);
+
+    /* 6. Cold-start GENI FIFO init (verifying geni_se_io_init + 10 us pad settle). */
+    assert(gbt_uart_init_fifo(&live_probe_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    assert((hw.cgc_ctrl & GBT_GENI_CGC_DEFAULT) == GBT_GENI_CGC_DEFAULT);
+    assert((hw.dma_gen_cfg & GBT_SE_DMA_GEN_CFG_DEFAULT) == GBT_SE_DMA_GEN_CFG_DEFAULT);
+    assert(hw.output_ctrl == GBT_GENI_OUTPUT_CTRL_DEFAULT);
+    assert(hw.force_default_writes >= 1u && hw.gsi_event_en == 0u && hw.se_irq_en == 0u);
+    assert(g_uart.active_baud == 115200u && g_uart.active_clk_div == 4u);
+
+    /* 7. Full WCN7850 HCI/EDL probe including live GCC RCG2 switch to 3.2 Mbps (51.2 MHz). */
+    struct gbt_qca_bringup_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.oper_baud = 3200000u;
+    cfg.cmd_timeout_us = 2000u;
+    cfg.resync_attempts = 2u;
+    cfg.query_board_id = 1u;
+    cfg.read_bd_addr = 1u;
+    cfg.wcn7850_cc_mode = 1u;
+
+    struct gbt_qca_state st;
+    assert(gbt_qca_bringup(&live_hci_io, &cfg, &st) == GBT_HCI_OK);
+    assert(st.ver.fw_rom_ver == 0x20u && st.baud_switched == 1u && st.active_baud == 3200000u);
+    assert(hw.gcc_rcg_m == 64u && hw.gcc_rcg_n == 0xfec8u && hw.gcc_rcg_d == 0xfe88u);
+    assert(g_uart.active_ser_clk_hz == 51200000u && g_uart.active_clk_div == 1u);
+    assert(st.stage2_synced == 1u && st.has_build_info == 1u && st.has_bdaddr == 1u);
+
+    /* 8. Unconditional shutdown + full bit-for-bit restoration of BT_EN, pinmux, vote2, and RCG2. */
+    assert(gbt_uart_shutdown(&live_probe_io, &g_uart) == GBT_UART_OK);
+    gbt_hw_restore_all(&hw_bringup_io, &g_hw_br, mock_sleep_ms, &hw);
+    assert(hw.gpio_cfg[1] == 0x001u && hw.gpio_io[1] == 0u);
+    assert(hw.gpio_cfg[3] == 0x000u && hw.gpio_cfg[4] == 0x001u &&
+           hw.gpio_cfg[5] == 0x003u && hw.gpio_cfg[6] == 0x001u);
+    assert(hw.gcc_vote2 == 0x00f2401fu);
+    assert(hw.gcc_cfg_rcgr == 0x00100000u && hw.gcc_rcg_m == 0u &&
+           hw.gcc_rcg_n == 0u && hw.gcc_rcg_d == 0u);
+    assert(g_hw_br.gcc_configured == 0u && g_hw_br.pinmux_configured == 0u &&
+           g_hw_br.bt_en_pulsed == 0u);
+}
+
+/* --- Suite 13: Wave 7A Safety Refusals, RCG2 M/N/D Math, Fault Rollback & DFS Mode --- */
+static void test_wave7a_safety_refusals_faults_and_dfs(void)
+{
+    /* A. Round-trip verify all 13 OnePlus gcc-pineapple.c ftbl_gcc_qupv3_wrap2_s6_clk_src rates. */
+    const uint32_t rates[13] = {
+        7372800u, 14745600u, 19200000u, 29491200u, 32000000u, 48000000u,
+        51200000u, 64000000u, 75000000u, 80000000u, 96000000u, 100000000u, 102400000u
+    };
+    for (unsigned i = 0u; i < 13u; i++) {
+        uint32_t src = 0u, cfg_bits = 0u, rm = 0u, rn = 0u, rd = 0u;
+        assert(gbt_gcc_rcg_config_for_hz(rates[i], &src, &cfg_bits, &rm, &rn, &rd) == GBT_UART_OK);
+        assert((cfg_bits & GBT_GCC_RCG_CFG_HW_CLK_CTRL) != 0u);
+        assert(gbt_gcc_decode_rcg_hz(cfg_bits, rm, rn) == rates[i]);
+    }
+    assert(gbt_gcc_rcg_config_for_hz(12345678u, NULL, NULL, NULL, NULL, NULL) == GBT_UART_BAUD);
+
+    /* B. BT_EN safety refusal #1: WL_EN=0 -> MUST NOT write GPIO 17! */
+    load_live_ace5_cold_snapshot();
+    hw.gpio_cfg[0] = 0x001u; hw.gpio_io[0] = 0u; /* WL_EN=0 */
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_bt_en_assert_safe(&hw_bringup_io, &g_uart, &g_hw_br, mock_sleep_ms, &hw, 1u) == GBT_UART_POWER_OFF);
+    assert(g_hw_br.bt_en_refused_unpowered == 1u && hw.bt_en_writes == 0u);
+
+    /* C. BT_EN safety refusal #2: WL_EN=1 but SW_CTRL=0 -> MUST NOT write GPIO 17! */
+    load_live_ace5_cold_snapshot();
+    hw.gpio_io[2] = 0u; /* SW_CTRL=0 */
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_bt_en_assert_safe(&hw_bringup_io, &g_uart, &g_hw_br, mock_sleep_ms, &hw, 1u) == GBT_UART_POWER_OFF);
+    assert(g_hw_br.bt_en_refused_unpowered == 1u && hw.bt_en_writes == 0u);
+
+    /* D. BT_EN allow_toggle=0 refuses cleanly with 0 writes. */
+    load_live_ace5_cold_snapshot();
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_bt_en_assert_safe(&hw_bringup_io, &g_uart, &g_hw_br, mock_sleep_ms, &hw, 0u) == GBT_UART_POWER_OFF);
+    assert(hw.bt_en_writes == 0u);
+
+    /* E. Already-high BT_EN=1 is preserved without toggle or teardown lowering. */
+    load_live_ace5_cold_snapshot();
+    hw.gpio_cfg[1] = GBT_TLMM_BT_EN_HIGH_CFG;
+    hw.gpio_io[1] = GBT_TLMM_IO_OUT_BIT | GBT_TLMM_IO_IN_BIT;
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_bt_en_assert_safe(&hw_bringup_io, &g_uart, &g_hw_br, mock_sleep_ms, &hw, 1u) == GBT_UART_OK);
+    assert(g_hw_br.bt_en_was_high == 1u && g_hw_br.bt_en_pulsed == 0u && hw.bt_en_writes == 0u);
+    gbt_hw_restore_all(&hw_bringup_io, &g_hw_br, mock_sleep_ms, &hw);
+    assert(hw.bt_en_writes == 0u && (hw.gpio_io[1] & GBT_TLMM_IO_OUT_BIT) != 0u);
+
+    /* F. GPLL0 unlocked refuses RCG switch without corrupting GCC registers. */
+    load_live_ace5_cold_snapshot();
+    hw.gcc_gpll0_mode = 0u;
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    assert(g_uart.gpll0_locked == 0u);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_CLOCK_OFF);
+    assert(hw.gcc_writes == 0u);
+
+    /* G. RCG root timeout, update timeout, CBCR timeout & pinmux stuck rollback cleanly. */
+    load_live_ace5_cold_snapshot();
+    hw.inject_rcg_root_timeout = 1u;
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_TIMEOUT);
+    assert(!(hw.gcc_cmd_rcgr & GBT_GCC_RCG_CMD_ROOT_EN));
+
+    load_live_ace5_cold_snapshot();
+    hw.inject_rcg_update_timeout = 1u;
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_TIMEOUT);
+    assert(!(hw.gcc_cmd_rcgr & GBT_GCC_RCG_CMD_ROOT_EN));
+
+    load_live_ace5_cold_snapshot();
+    hw.inject_cbcr_timeout = 1u;
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_TIMEOUT);
+    assert(hw.gcc_vote2 == 0x00f2401fu); /* bit 10 rolled back */
+    gbt_hw_restore_all(&hw_bringup_io, &g_hw_br, mock_sleep_ms, &hw);
+    assert(hw.gcc_cfg_rcgr == 0x00100000u && hw.gcc_rcg_m == 0u);
+
+    load_live_ace5_cold_snapshot();
+    hw.inject_pinmux_stuck = 1u;
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_uart_pinmux(&hw_bringup_io, &g_hw_br) == GBT_UART_PINMUX);
+    assert(g_hw_br.pinmux_configured == 0u);
+
+    /* H. DFS-enabled mode (SE_CMD_DFSR bit 0 = 1): never writes RCG2; switches via SE_GENI_CLK_SEL. */
+    load_live_ace5_cold_snapshot();
+    hw.gcc_cmd_dfsr = GBT_GCC_CMD_DFSR_EN | (0u << GBT_GCC_CMD_DFSR_LVL_SHIFT);
+    hw.dfs_cfg[0] = (0u << 8) | 1u; /* level 0: 19.2 MHz */
+    hw.dfs_cfg[2] = (2u << 12) | (6u << 8) | 1u; hw.dfs_m[2] = 384u; hw.dfs_n[2] = 0xc476u; /* 7.3728 MHz */
+    hw.dfs_cfg[5] = (2u << 12) | (6u << 8) | 1u; hw.dfs_m[5] = 64u;  hw.dfs_n[5] = 0xfec8u; /* 51.2 MHz */
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    assert(g_uart.gcc_dfs_enabled == 1u && g_uart.dfs_rates[2] == 7372800u && g_uart.dfs_rates[5] == 51200000u);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_OK);
+    assert(g_hw_br.gcc_rcg_modified == 0u && g_hw_br.gcc_voted_by_us == 1u && hw.gcc_writes == 1u);
+    assert(gbt_hw_enable_uart_pinmux(&hw_bringup_io, &g_hw_br) == GBT_UART_OK);
+    assert(gbt_uart_init_fifo(&live_probe_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    assert(hw.clk_sel == 2u && g_uart.active_ser_clk_hz == 7372800u && g_uart.active_clk_div == 4u);
+    assert(gbt_uart_set_baud(&live_probe_io, &g_uart, 3200000u) == GBT_UART_OK);
+    assert(hw.clk_sel == 5u && g_uart.active_ser_clk_hz == 51200000u && g_uart.active_clk_div == 1u);
+    assert(gbt_uart_shutdown(&live_probe_io, &g_uart) == GBT_UART_OK);
+    gbt_hw_restore_all(&hw_bringup_io, &g_hw_br, mock_sleep_ms, &hw);
+    assert(hw.gcc_vote2 == 0x00f2401fu);
+}
+
 int main(void)
 {
     test_ro_probe_zero_writes_and_clock_gates();
@@ -1049,6 +1443,8 @@ int main(void)
     test_qca_chunked_245b_tlv_download_modes();
     test_qca_stage2_resync_and_silent_drain();
     test_end_to_end_wcn7850_geni_bringup();
-    printf("ios16_bt_hci: all 11 suites passed\n");
+    test_wave7a_live_ace5_cold_bringup_and_restore();
+    test_wave7a_safety_refusals_faults_and_dfs();
+    printf("ios16_bt_hci: all 13 suites passed\n");
     return 0;
 }

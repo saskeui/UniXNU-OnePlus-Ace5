@@ -182,14 +182,18 @@ enum gsia9177_probe_stage {
 };
 
 enum gsia9177_error {
-    GSIA9177_OK       = 0,
-    GSIA9177_EINVAL   = -1,
-    GSIA9177_EIO      = -2,
-    GSIA9177_EID      = -3,
-    GSIA9177_ERESET   = -4,
-    GSIA9177_EFAULT   = -5,
-    GSIA9177_EMUTE    = -6,
-    GSIA9177_ECLOCK   = -7
+    GSIA9177_OK           = 0,
+    GSIA9177_EINVAL       = -1,
+    GSIA9177_EIO          = -2,
+    GSIA9177_EID          = -3,
+    GSIA9177_ERESET       = -4,
+    GSIA9177_EFAULT       = -5,
+    GSIA9177_EMUTE        = -6,
+    GSIA9177_ECLOCK       = -7,
+    GSIA9177_ENACK        = -8,
+    GSIA9177_ETIMEOUT     = -9,
+    GSIA9177_EBUS         = -10,
+    GSIA9177_ENOT_OPTED_IN = -11
 };
 
 struct gsia9177_channel_info {
@@ -708,7 +712,7 @@ static inline int gsia9177_probe_geni_i2c(const struct gsia9177_mmio_io *io,
 }
 
 #if defined(__aarch64__) && !defined(GSIA9177_HOST_TEST)
-/* Gunyah EL2-safe non-writeback 32-bit MMIO read (ESR.ISV=1). Strictly RO. */
+/* Gunyah EL2-safe non-writeback 32-bit MMIO read/write (ESR.ISV=1). */
 static inline uint32_t gsia9177_aarch64_mmio_read32(uintptr_t base, uint32_t offset)
 {
     uintptr_t addr = base + (uintptr_t)offset;
@@ -716,6 +720,13 @@ static inline uint32_t gsia9177_aarch64_mmio_read32(uintptr_t base, uint32_t off
     __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
     __asm__ volatile("dmb oshld" ::: "memory");
     return v;
+}
+
+static inline void gsia9177_aarch64_mmio_write32(uintptr_t base, uint32_t offset, uint32_t v)
+{
+    uintptr_t addr = base + (uintptr_t)offset;
+    __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(addr) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 #endif
 
@@ -1047,6 +1058,1101 @@ static inline size_t gsia9177_format_pinmux_clk_status(
     gsia9177_fmt_hex32(&f, gsia9177_se7_ready_for_i2c_read(r, 1u));
     gsia9177_fmt_puts(&f, " writes=0");
     size_t written = f.len < (cap - 1u) ? f.len : (cap - 1u);
+    buf[written] = '\0';
+    return written;
+}
+
+/* ============================================================================
+ * Opt-In Live Dual SIA9177 (0x6c/0x6d) GENI SE7 I2C4 Chip-ID Prober
+ *
+ * Strictly gated by caller on giulia_debug=1 AND giulia_audio_probe=1.
+ * NEVER writes any SIA9177 speaker/boost/output register (reads 0x06 Chip ID
+ * and 0x08/0x0a/0x11 status registers only) and unconditionally restores GCC
+ * clock votes/RCG, TLMM pinmux, GENI SE7 config, and any released reset GPIO.
+ *
+ * Hardware provenance (verified against Ace 5 runtime.dts & OnePlusOSS SM8650):
+ *   - gcc-pineapple.c: gcc_qupv3_i2c_s7_clk (halt 0x170c8, vote 0x52008 BIT(17)),
+ *     gcc_qupv3_i2c_s7_clk_src (cmd 0x170cc, cfg 0x170d0, F(19.2MHz, BI_TCXO, 1),
+ *     HW_CLK_CTRL_MODE = BIT(20) -> CFG_RCGR = 0x00100001).
+ *   - pinctrl-pineapple.c & pinctrl-msm.c:
+ *     GPIO 78 = i2chub0_se7_l0 (func 1), GPIO 79 = i2chub0_se7_l1 (func 1),
+ *     drive 2 mA (drv=0), bias-pull-up (pull=3), qcom,i2c_pull (BIT(13)) -> 0x2007.
+ *     GPIO 173 (L) / 178 (R) = gpio (func 0), bias-disable, 6 mA (drv=2),
+ *     active-high reset (0=enabled, 1=held-in-reset; sipa_91xx.h:21-22).
+ *   - i2c-msm-geni.c & qcom-geni-se.c & geni-se.h:
+ *     qcom,i2c-hub SE7 (0x0099c000): FIFO-only, fixed depth 16 (no HW_PARAM_0),
+ *     do NOT write SE_GENI_CLK_SEL on I2C Hub; 4x8 MSB-to-LSB packing
+ *     (CFG0=0x0007f8fe, CFG1=0x000ffefe, BYTE_GRAN=0); geni_i2c_hub_clk_map
+ *     at 19.2 MHz: 100 kHz {div=7, hi=10, lo=11, cyc=26}, 400 kHz {div=2, hi=7,
+ *     lo=10, cyc=24}; two-phase register read = I2C_WRITE(1B reg, STOP_STRETCH)
+ *     followed by I2C_READ(1B/2B data, STOP).
+ * ============================================================================
+ */
+
+/* GCC RCG2 (gcc_qupv3_i2c_s7_clk_src, 0x170cc/0x170d0) */
+#define GSIA9177_RCG_CMD_UPDATE          (1u << 0)
+#define GSIA9177_RCG_CMD_ROOT_OFF        (1u << 31)
+#define GSIA9177_RCG_CFG_DIV_MASK        0x1fu
+#define GSIA9177_RCG_CFG_SRC_SHIFT       8u
+#define GSIA9177_RCG_CFG_SRC_MASK        (0x7u << 8)
+#define GSIA9177_RCG_CFG_MODE_MASK       (0x3u << 12)
+#define GSIA9177_RCG_CFG_HW_CLK_CTRL     (1u << 20)
+#define GSIA9177_RCG_CFG_MASK            (GSIA9177_RCG_CFG_DIV_MASK | \
+                                          GSIA9177_RCG_CFG_SRC_MASK | \
+                                          GSIA9177_RCG_CFG_MODE_MASK | \
+                                          GSIA9177_RCG_CFG_HW_CLK_CTRL)
+#define GSIA9177_RCG_CFG_XO_19M2         (0x01u | GSIA9177_RCG_CFG_HW_CLK_CTRL)
+#define GSIA9177_GCC_POLL_ITERS          500u
+
+/* TLMM GPIO bitfields (pinctrl-pineapple.c / pinctrl-msm.c) */
+#define GSIA9177_TLMM_PULL_MASK          0x3u
+#define GSIA9177_TLMM_PULL_UP            0x3u
+#define GSIA9177_TLMM_FUNC_SHIFT         2u
+#define GSIA9177_TLMM_FUNC_MASK          0xfu
+#define GSIA9177_TLMM_DRV_SHIFT          6u
+#define GSIA9177_TLMM_DRV_MASK           0x7u
+#define GSIA9177_TLMM_OE_BIT             (1u << 9)
+#define GSIA9177_TLMM_EGPIO_PRESENT      (1u << 11)
+#define GSIA9177_TLMM_EGPIO_ENABLE       (1u << 12)
+#define GSIA9177_TLMM_I2C_PULL_BIT       (1u << 13)
+#define GSIA9177_TLMM_IO_OUT_BIT         (1u << 1)
+#define GSIA9177_GPIO_I2C4_FUNC          1u /* i2chub0_se7_l0 / l1 */
+#define GSIA9177_TLMM_I2C4_CFG_MASK      (GSIA9177_TLMM_PULL_MASK | \
+                                          (GSIA9177_TLMM_FUNC_MASK << GSIA9177_TLMM_FUNC_SHIFT) | \
+                                          (GSIA9177_TLMM_DRV_MASK << GSIA9177_TLMM_DRV_SHIFT) | \
+                                          GSIA9177_TLMM_OE_BIT | \
+                                          GSIA9177_TLMM_I2C_PULL_BIT)
+#define GSIA9177_TLMM_I2C4_ACTIVE_CFG    (GSIA9177_TLMM_PULL_UP | \
+                                          (GSIA9177_GPIO_I2C4_FUNC << GSIA9177_TLMM_FUNC_SHIFT) | \
+                                          GSIA9177_TLMM_I2C_PULL_BIT)
+#define GSIA9177_TLMM_RST_CFG_MASK       (GSIA9177_TLMM_PULL_MASK | \
+                                          (GSIA9177_TLMM_FUNC_MASK << GSIA9177_TLMM_FUNC_SHIFT) | \
+                                          (GSIA9177_TLMM_DRV_MASK << GSIA9177_TLMM_DRV_SHIFT) | \
+                                          GSIA9177_TLMM_OE_BIT)
+#define GSIA9177_TLMM_RST_OUT_CFG        ((2u << GSIA9177_TLMM_DRV_SHIFT) | GSIA9177_TLMM_OE_BIT)
+
+/* GENI SE7 I2C Master Hub control & FIFO registers (0x0099c000 + offset) */
+#define GSIA9177_GENI_FORCE_DEFAULT      0x020u
+#define GSIA9177_GENI_OUTPUT_CTRL        0x024u
+#define GSIA9177_GENI_CGC_CTRL           0x028u
+#define GSIA9177_GENI_BYTE_GRAN          0x254u
+#define GSIA9177_GENI_TX_PACKING_CFG0    0x260u
+#define GSIA9177_GENI_TX_PACKING_CFG1    0x264u
+#define GSIA9177_GENI_I2C_TX_TRANS_LEN   0x26cu
+#define GSIA9177_GENI_I2C_RX_TRANS_LEN   0x270u
+#define GSIA9177_GENI_RX_PACKING_CFG0    0x284u
+#define GSIA9177_GENI_RX_PACKING_CFG1    0x288u
+#define GSIA9177_GENI_M_CMD0             0x600u
+#define GSIA9177_GENI_M_CMD_CTRL         0x604u
+#define GSIA9177_GENI_M_IRQ_EN           0x614u
+#define GSIA9177_GENI_M_IRQ_CLEAR        0x618u
+#define GSIA9177_GENI_S_IRQ_EN           0x644u
+#define GSIA9177_GENI_S_IRQ_CLEAR        0x648u
+#define GSIA9177_GENI_TX_FIFO            0x700u
+#define GSIA9177_GENI_RX_FIFO            0x780u
+#define GSIA9177_GENI_TX_WATERMARK       0x80cu
+#define GSIA9177_GENI_RX_WATERMARK       0x810u
+#define GSIA9177_GENI_RX_RFR_WATERMARK   0x814u
+#define GSIA9177_GENI_GSI_EVENT_EN       0xe18u
+#define GSIA9177_GENI_SE_IRQ_EN          0xe1cu
+
+#define GSIA9177_I2C_HUB_FIFO_DEPTH      16u
+#define GSIA9177_GENI_DEFAULT_IO_CTRL    0x7fu
+#define GSIA9177_GENI_DEFAULT_CGC_EN     0x7fu
+#define GSIA9177_GENI_FORCE_DEFAULT_BIT  (1u << 0)
+/* geni_se_config_packing(se, bpw=8, pack_words=4, msb_to_lsb=true) */
+#define GSIA9177_I2C_PACKING_CFG0        0x0007f8feu
+#define GSIA9177_I2C_PACKING_CFG1        0x000ffefeu
+/* geni_i2c_hub_clk_map @ 19.2 MHz BI_TCXO (i2c-msm-geni.c:299-303) */
+#define GSIA9177_I2C_HUB_100K_SER_CLK    ((7u << GSIA9177_GENI_SER_CLK_DIV_SHFT) | GSIA9177_GENI_SER_CLK_EN)
+#define GSIA9177_I2C_HUB_100K_SCL_CNT    ((10u << 20) | (11u << 10) | 26u)
+#define GSIA9177_I2C_HUB_400K_SER_CLK    ((2u << GSIA9177_GENI_SER_CLK_DIV_SHFT) | GSIA9177_GENI_SER_CLK_EN)
+#define GSIA9177_I2C_HUB_400K_SCL_CNT    ((7u << 20) | (10u << 10) | 24u)
+
+/* GENI I2C M_CMD0 opcodes & parameter flags (i2c-qcom-geni.c / i2c-msm-geni.c) */
+#define GSIA9177_M_OPCODE_SHFT           27u
+#define GSIA9177_I2C_OP_WRITE            1u
+#define GSIA9177_I2C_OP_READ             2u
+#define GSIA9177_I2C_OP_STOP_ON_BUS      7u
+#define GSIA9177_I2C_STOP_STRETCH        (1u << 2)
+#define GSIA9177_I2C_SLV_ADDR_SHFT       9u
+#define GSIA9177_I2C_SLV_ADDR_MASK       0x7fu
+#define GSIA9177_M_CMD_ABORT             (1u << 1)
+#define GSIA9177_M_CMD_CANCEL            (1u << 2)
+
+/* GENI M_IRQ_STATUS / M_IRQ_EN bitfields (geni-se.h) */
+#define GSIA9177_M_IRQ_CMD_DONE          (1u << 0)
+#define GSIA9177_M_IRQ_CMD_OVERRUN       (1u << 1)
+#define GSIA9177_M_IRQ_ILLEGAL_CMD       (1u << 2)
+#define GSIA9177_M_IRQ_CMD_FAILURE       (1u << 3)
+#define GSIA9177_M_IRQ_CMD_CANCEL        (1u << 4)
+#define GSIA9177_M_IRQ_CMD_ABORT         (1u << 5)
+#define GSIA9177_M_IRQ_GP_IRQ0           (1u << 9)
+#define GSIA9177_M_IRQ_NACK              (1u << 10) /* M_GP_IRQ_1_EN */
+#define GSIA9177_M_IRQ_BUS_PROTO         (1u << 12) /* M_GP_IRQ_3_EN */
+#define GSIA9177_M_IRQ_ARB_LOST          (1u << 13) /* M_GP_IRQ_4_EN */
+#define GSIA9177_M_IRQ_RX_RD_ERR         (1u << 24)
+#define GSIA9177_M_IRQ_RX_WR_ERR         (1u << 25)
+#define GSIA9177_M_IRQ_RX_WM             (1u << 26)
+#define GSIA9177_M_IRQ_RX_LAST           (1u << 27)
+#define GSIA9177_M_IRQ_TX_RD_ERR         (1u << 28)
+#define GSIA9177_M_IRQ_TX_WR_ERR         (1u << 29)
+#define GSIA9177_M_IRQ_TX_WM             (1u << 30)
+#define GSIA9177_M_IRQ_ERR_MASK          (GSIA9177_M_IRQ_CMD_OVERRUN | \
+                                          GSIA9177_M_IRQ_ILLEGAL_CMD | \
+                                          GSIA9177_M_IRQ_CMD_FAILURE | \
+                                          GSIA9177_M_IRQ_GP_IRQ0 | \
+                                          GSIA9177_M_IRQ_NACK | \
+                                          GSIA9177_M_IRQ_BUS_PROTO | \
+                                          GSIA9177_M_IRQ_ARB_LOST | \
+                                          GSIA9177_M_IRQ_RX_RD_ERR | \
+                                          GSIA9177_M_IRQ_RX_WR_ERR | \
+                                          GSIA9177_M_IRQ_TX_RD_ERR | \
+                                          GSIA9177_M_IRQ_TX_WR_ERR)
+#define GSIA9177_M_IRQ_POLL_EN           (GSIA9177_M_IRQ_CMD_DONE | \
+                                          GSIA9177_M_IRQ_CMD_CANCEL | \
+                                          GSIA9177_M_IRQ_CMD_ABORT | \
+                                          GSIA9177_M_IRQ_ERR_MASK | \
+                                          GSIA9177_M_IRQ_RX_WM | \
+                                          GSIA9177_M_IRQ_RX_LAST | \
+                                          GSIA9177_M_IRQ_TX_WM)
+#define GSIA9177_RX_FIFO_WC_MASK         0x01ffffffu
+#define GSIA9177_LIVE_DEFAULT_TIMEOUT_US 10000u
+#define GSIA9177_LIVE_MAX_TIMEOUT_US     50000u
+#define GSIA9177_LIVE_POLL_STEP_US       50u
+#define GSIA9177_LIVE_RETRY_COUNT        2u
+
+enum gsia9177_live_step {
+    GSIA9177_LIVE_STEP_NONE     = 0u,
+    GSIA9177_LIVE_STEP_CLOCK    = 1u,
+    GSIA9177_LIVE_STEP_SE_CHECK = 2u,
+    GSIA9177_LIVE_STEP_PINMUX   = 3u,
+    GSIA9177_LIVE_STEP_BUS_IDLE = 4u,
+    GSIA9177_LIVE_STEP_I2C_READ = 5u
+};
+
+/* Separate RW MMIO table used ONLY by opt-in audio.amp.probe (never by audio.status). */
+struct gsia9177_live_io {
+    void *cookie;
+    int (*read32)(void *cookie, unsigned space, uint32_t offset, uint32_t *value);
+    int (*write32)(void *cookie, unsigned space, uint32_t offset, uint32_t value);
+    int (*delay_us)(void *cookie, uint32_t us);
+};
+
+struct gsia9177_live_probe_cfg {
+    uint32_t xfer_timeout_us;
+    uint8_t use_400khz;
+    uint8_t allow_reset_release;
+    uint8_t restore_state;
+    uint8_t reserved;
+};
+
+struct gsia9177_amp_probe_ch {
+    int rc;
+    uint32_t last_m_irq;
+    uint16_t chip_id;
+    uint16_t int_stat;
+    uint16_t int_reg;
+    uint16_t int_en;
+    uint16_t faults;
+    uint16_t reserved16;
+    uint8_t channel;
+    uint8_t i2c_addr;
+    uint8_t rst_gpio_in_before;
+    uint8_t rst_released;
+    uint8_t id_valid;
+    uint8_t revision;
+    uint8_t critical_fault;
+    uint8_t reserved8;
+};
+
+struct gsia9177_live_probe_result {
+    int rc;
+    uint32_t step_failed;
+    uint32_t s7_cbcr_before;
+    uint32_t s7_cbcr_after;
+    uint32_t vote1_before;
+    uint32_t vote1_after;
+    uint32_t se_ios_before;
+    uint32_t se_ios_after;
+    uint32_t writes_gcc;
+    uint32_t writes_tlmm;
+    uint32_t writes_se7;
+    uint32_t aborts_issued;
+    struct gsia9177_amp_probe_ch ch[GSIA9177_CHANNEL_COUNT];
+    uint8_t clk_voted_s_ahb;
+    uint8_t clk_voted_core;
+    uint8_t clk_voted_s7;
+    uint8_t clk_cfg_changed;
+    uint8_t pinmux_changed;
+    uint8_t rst_released_mask;
+    uint8_t restore_failed;
+    uint8_t se_proto;
+    uint8_t se_fw_ver;
+    uint8_t se_fifo_depth;
+    uint8_t bus_400khz;
+    uint8_t reserved8;
+};
+
+static inline void gsia9177_live_default_cfg(struct gsia9177_live_probe_cfg *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    gsia9177_zero(cfg, sizeof(*cfg));
+    cfg->xfer_timeout_us = GSIA9177_LIVE_DEFAULT_TIMEOUT_US;
+    cfg->use_400khz = 0u;
+    cfg->allow_reset_release = 0u;
+    cfg->restore_state = 1u;
+}
+
+static inline int gsia9177_pin_is_egpio_remote(uint32_t cfg)
+{
+    return (cfg & GSIA9177_TLMM_EGPIO_PRESENT) != 0u &&
+           (cfg & GSIA9177_TLMM_EGPIO_ENABLE) == 0u;
+}
+
+static inline int gsia9177_live_wr32(const struct gsia9177_live_io *io,
+    unsigned space, uint32_t offset, uint32_t value, uint32_t *counter)
+{
+    int rc = io->write32(io->cookie, space, offset, value);
+    if (rc == 0 && counter) {
+        (*counter)++;
+    }
+    return rc;
+}
+
+/* Bounded GENI master abort + stretched-bus STOP cleanup. */
+static inline int gsia9177_geni_i2c_abort(const struct gsia9177_live_io *io,
+    uint32_t *writes_se7, uint32_t *aborts)
+{
+    uint32_t st = 0u;
+    uint32_t ios = 0u;
+    uint32_t irq = 0u;
+    unsigned i;
+    int active = 0;
+
+    if (!io || !io->read32 || !io->write32) {
+        return GSIA9177_EINVAL;
+    }
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_STATUS, &st) != 0 ||
+        st == 0xffffffffu) {
+        return GSIA9177_EIO;
+    }
+    if ((st & GSIA9177_GENI_STATUS_ACTIVE) != 0u) {
+        active = 1;
+        if (aborts) {
+            (*aborts)++;
+        }
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_CMD_CTRL,
+                GSIA9177_M_CMD_ABORT, writes_se7) != 0) {
+            return GSIA9177_EIO;
+        }
+        for (i = 0u; i < 500u; i++) {
+            if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_STATUS, &st) != 0 ||
+                st == 0xffffffffu) {
+                return GSIA9177_EIO;
+            }
+            if ((st & GSIA9177_GENI_STATUS_ACTIVE) == 0u) {
+                active = 0;
+                break;
+            }
+            if (io->delay_us) {
+                (void)io->delay_us(io->cookie, 10u);
+            }
+        }
+    }
+    (void)gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR,
+                             0xffffffffu, writes_se7);
+    if (active) {
+        return GSIA9177_ETIMEOUT;
+    }
+    /* If SCL/SDA remain stretched low after an interrupted phase, issue STOP_ON_BUS. */
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IOS, &ios) == 0 &&
+        ios != 0xffffffffu && (ios & GSIA9177_GENI_IOS_IDLE_HIGH) != GSIA9177_GENI_IOS_IDLE_HIGH) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_CMD0,
+                GSIA9177_I2C_OP_STOP_ON_BUS << GSIA9177_M_OPCODE_SHFT, writes_se7) == 0) {
+            for (i = 0u; i < 100u; i++) {
+                if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_STATUS, &irq) != 0) {
+                    break;
+                }
+                if ((irq & (GSIA9177_M_IRQ_CMD_DONE | GSIA9177_M_IRQ_CMD_ABORT |
+                            GSIA9177_M_IRQ_ERR_MASK)) != 0u) {
+                    break;
+                }
+                if (io->delay_us) {
+                    (void)io->delay_us(io->cookie, 10u);
+                }
+            }
+            (void)gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR,
+                                     0xffffffffu, writes_se7);
+        }
+    }
+    return GSIA9177_OK;
+}
+
+static inline int gsia9177_classify_m_irq_err(uint32_t m_irq)
+{
+    if ((m_irq & GSIA9177_M_IRQ_NACK) != 0u) {
+        return GSIA9177_ENACK;
+    }
+    if ((m_irq & (GSIA9177_M_IRQ_BUS_PROTO | GSIA9177_M_IRQ_ARB_LOST)) != 0u) {
+        return GSIA9177_EBUS;
+    }
+    return GSIA9177_EIO;
+}
+
+/* Strictly read-only GENI QUPv3 I2C single-register read (1 or 2 bytes):
+ *   Phase 1: I2C_WRITE(1-byte reg addr, STOP_STRETCH) via M_CMD0 + TX_FIFO
+ *   Phase 2: I2C_READ(rx_len bytes, STOP) via M_CMD0 + RX_FIFO
+ * Never transmits any data payload byte to the target register.
+ */
+static inline int gsia9177_geni_i2c_read_reg(const struct gsia9177_live_io *io,
+    uint8_t addr7, uint8_t reg, uint8_t *rx_buf, uint32_t rx_len,
+    uint32_t timeout_us, uint32_t *last_m_irq_out, uint32_t *writes_se7,
+    uint32_t *aborts)
+{
+    uint32_t st = 0u;
+    uint32_t m_irq_acc = 0u;
+    uint32_t stat = 0u;
+    uint32_t rx_st = 0u;
+    uint32_t word = 0u;
+    uint32_t rxcnt = 0u;
+    uint32_t got = 0u;
+    uint32_t max_ticks;
+    uint32_t tick;
+    uint32_t m_param;
+    uint32_t w;
+    unsigned b;
+    int done = 0;
+
+    if (last_m_irq_out) {
+        *last_m_irq_out = 0u;
+    }
+    if (!io || !io->read32 || !io->write32 || !rx_buf ||
+        (rx_len != 1u && rx_len != 2u) || addr7 > GSIA9177_I2C_SLV_ADDR_MASK ||
+        reg > GSIA9177_MAX_REG_ADDR) {
+        return GSIA9177_EINVAL;
+    }
+    if (timeout_us == 0u) {
+        timeout_us = GSIA9177_LIVE_DEFAULT_TIMEOUT_US;
+    }
+    if (timeout_us > GSIA9177_LIVE_MAX_TIMEOUT_US) {
+        timeout_us = GSIA9177_LIVE_MAX_TIMEOUT_US;
+    }
+    max_ticks = (timeout_us + GSIA9177_LIVE_POLL_STEP_US - 1u) / GSIA9177_LIVE_POLL_STEP_US;
+    if (max_ticks == 0u) {
+        max_ticks = 1u;
+    }
+
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_STATUS, &st) != 0 ||
+        st == 0xffffffffu) {
+        return GSIA9177_EIO;
+    }
+    if ((st & GSIA9177_GENI_STATUS_ACTIVE) != 0u) {
+        return GSIA9177_EBUS;
+    }
+
+    /* Phase 1: send 8-bit register pointer with STOP_STRETCH (repeated START). */
+    m_param = (((uint32_t)addr7 & GSIA9177_I2C_SLV_ADDR_MASK) << GSIA9177_I2C_SLV_ADDR_SHFT) |
+              GSIA9177_I2C_STOP_STRETCH;
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_TX_TRANS_LEN, 1u, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_CMD0,
+            (GSIA9177_I2C_OP_WRITE << GSIA9177_M_OPCODE_SHFT) | m_param, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_FIFO, (uint32_t)reg, writes_se7) != 0) {
+        (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        return GSIA9177_EIO;
+    }
+
+    for (tick = 0u; tick < max_ticks; tick++) {
+        if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_STATUS, &stat) != 0 ||
+            stat == 0xffffffffu) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+            return GSIA9177_EIO;
+        }
+        if (stat != 0u) {
+            m_irq_acc |= stat;
+            (void)gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, stat, writes_se7);
+            if ((stat & GSIA9177_M_IRQ_CMD_DONE) != 0u) {
+                done = 1;
+                break;
+            }
+            if ((stat & (GSIA9177_M_IRQ_ERR_MASK | GSIA9177_M_IRQ_CMD_ABORT)) != 0u) {
+                break;
+            }
+        }
+        if (io->delay_us) {
+            (void)io->delay_us(io->cookie, GSIA9177_LIVE_POLL_STEP_US);
+        }
+    }
+    if (last_m_irq_out) {
+        *last_m_irq_out = m_irq_acc;
+    }
+    if ((m_irq_acc & GSIA9177_M_IRQ_ERR_MASK) != 0u) {
+        if (!done) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        }
+        return gsia9177_classify_m_irq_err(m_irq_acc);
+    }
+    if (!done) {
+        (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        return GSIA9177_ETIMEOUT;
+    }
+
+    /* Phase 2: repeated-START read of rx_len bytes with STOP (STOP_STRETCH=0). */
+    m_irq_acc = 0u;
+    done = 0;
+    m_param = ((uint32_t)addr7 & GSIA9177_I2C_SLV_ADDR_MASK) << GSIA9177_I2C_SLV_ADDR_SHFT;
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_RX_TRANS_LEN, rx_len, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_CMD0,
+            (GSIA9177_I2C_OP_READ << GSIA9177_M_OPCODE_SHFT) | m_param, writes_se7) != 0) {
+        (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        return GSIA9177_EIO;
+    }
+
+    for (tick = 0u; tick < max_ticks; tick++) {
+        if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_STATUS, &stat) != 0 ||
+            stat == 0xffffffffu ||
+            io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_FIFO_STATUS, &rx_st) != 0 ||
+            rx_st == 0xffffffffu) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+            return GSIA9177_EIO;
+        }
+        rxcnt = rx_st & GSIA9177_RX_FIFO_WC_MASK;
+        if (rxcnt > GSIA9177_I2C_HUB_FIFO_DEPTH) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+            return GSIA9177_EIO;
+        }
+        for (w = 0u; w < rxcnt; w++) {
+            if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_FIFO, &word) != 0) {
+                (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+                return GSIA9177_EIO;
+            }
+            for (b = 0u; b < 4u && got < rx_len; b++) {
+                rx_buf[got++] = (uint8_t)((word >> (b * 8u)) & 0xffu);
+            }
+        }
+        if (stat != 0u) {
+            m_irq_acc |= stat;
+            (void)gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, stat, writes_se7);
+            if ((stat & GSIA9177_M_IRQ_CMD_DONE) != 0u) {
+                done = 1;
+                break;
+            }
+            if ((stat & (GSIA9177_M_IRQ_ERR_MASK | GSIA9177_M_IRQ_CMD_ABORT)) != 0u) {
+                break;
+            }
+        }
+        if (io->delay_us) {
+            (void)io->delay_us(io->cookie, GSIA9177_LIVE_POLL_STEP_US);
+        }
+    }
+
+    /* Final RX FIFO drain if bytes landed simultaneously with M_CMD_DONE. */
+    if (done && (m_irq_acc & GSIA9177_M_IRQ_ERR_MASK) == 0u && got < rx_len) {
+        if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_FIFO_STATUS, &rx_st) == 0 &&
+            rx_st != 0xffffffffu) {
+            rxcnt = rx_st & GSIA9177_RX_FIFO_WC_MASK;
+            if (rxcnt <= GSIA9177_I2C_HUB_FIFO_DEPTH) {
+                for (w = 0u; w < rxcnt; w++) {
+                    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_FIFO, &word) != 0) {
+                        break;
+                    }
+                    for (b = 0u; b < 4u && got < rx_len; b++) {
+                        rx_buf[got++] = (uint8_t)((word >> (b * 8u)) & 0xffu);
+                    }
+                }
+            }
+        }
+    }
+
+    if (last_m_irq_out) {
+        *last_m_irq_out = m_irq_acc;
+    }
+    if ((m_irq_acc & GSIA9177_M_IRQ_ERR_MASK) != 0u) {
+        if (!done) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        }
+        return gsia9177_classify_m_irq_err(m_irq_acc);
+    }
+    if (!done) {
+        (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        return GSIA9177_ETIMEOUT;
+    }
+    if (got != rx_len) {
+        return GSIA9177_EIO;
+    }
+    return GSIA9177_OK;
+}
+
+static inline int gsia9177_geni_i2c_read_reg16(const struct gsia9177_live_io *io,
+    uint8_t addr7, uint8_t reg, uint16_t *val_out, uint32_t timeout_us,
+    uint32_t *last_m_irq_out, uint32_t *writes_se7, uint32_t *aborts)
+{
+    uint8_t buf[2] = { 0u, 0u };
+    int rc;
+
+    if (!val_out) {
+        return GSIA9177_EINVAL;
+    }
+    rc = gsia9177_geni_i2c_read_reg(io, addr7, reg, buf, 2u, timeout_us,
+                                    last_m_irq_out, writes_se7, aborts);
+    if (rc != GSIA9177_OK) {
+        return rc;
+    }
+    return gsia9177_i2c_decode_u16(buf, val_out);
+}
+
+/* Complete opt-in live dual SIA9177 (0x6c Left / 0x6d Right) chip-ID (0x06) &
+ * status (0x08/0x0a/0x11) probe over QUPv3 I2C Hub SE7 (0x0099c000).
+ *
+ * Guarantees:
+ *   - ZERO SIA9177 speaker/output/boost register writes.
+ *   - NEVER reads 0x0099c000 until GCC confirms s_ahb, core, and s7 are active.
+ *   - NEVER touches GPIO 173/178 when already low (0=out of reset), or when
+ *     allow_reset_release == 0, or when pin is remote eGPIO-owned.
+ *   - Unconditionally restores GCC, TLMM, SE7, and any touched reset GPIO when
+ *     restore_state == 1.
+ */
+static inline int gsia9177_live_probe_amps(const struct gsia9177_live_io *io,
+    const struct gsia9177_live_probe_cfg *cfg_in,
+    struct gsia9177_live_probe_result *res)
+{
+    struct gsia9177_live_probe_cfg cfg;
+    uint32_t gcc_s_ahb = 0xffffffffu;
+    uint32_t gcc_core = 0xffffffffu;
+    uint32_t gcc_s7 = 0xffffffffu;
+    uint32_t gcc_vote1 = 0xffffffffu;
+    uint32_t orig_vote1 = 0u;
+    uint32_t orig_s7_cmd = 0u;
+    uint32_t orig_s7_cfg = 0u;
+    uint32_t orig_sda_cfg = 0xffffffffu;
+    uint32_t orig_scl_cfg = 0xffffffffu;
+    uint32_t orig_sda_io = 0xffffffffu;
+    uint32_t orig_scl_io = 0xffffffffu;
+    uint32_t orig_se_ser_clk = 0u;
+    uint32_t orig_se_scl = 0u;
+    uint32_t orig_se_dma = 0u;
+    uint32_t orig_se_m_irq_en = 0u;
+    uint32_t orig_se_irq_en = 0u;
+    uint32_t orig_se_out_ctrl = 0u;
+    uint32_t se_fw = 0u;
+    uint32_t se_status = 0u;
+    uint32_t se_if_dis = 0u;
+    uint32_t se_hw0 = 0u;
+    uint32_t se_dma_dbg = 0u;
+    uint32_t se_dma_tx = 0u;
+    uint32_t se_dma_rx = 0u;
+    uint32_t vote_added = 0u;
+    uint32_t cur_val = 0u;
+    uint32_t next_cfg;
+    uint32_t pre_div;
+    uint32_t src_sel;
+    uint32_t rcg_mode;
+    unsigned s_ahb_on = 0u;
+    unsigned core_on = 0u;
+    unsigned s7_on = 0u;
+    unsigned se_configured = 0u;
+    unsigned i;
+    unsigned ch;
+    int final_rc = GSIA9177_OK;
+
+    if (!io || !io->read32 || !io->write32 || !res) {
+        return GSIA9177_EINVAL;
+    }
+    gsia9177_zero(res, sizeof(*res));
+    if (cfg_in) {
+        cfg = *cfg_in;
+    } else {
+        gsia9177_live_default_cfg(&cfg);
+    }
+    if (cfg.xfer_timeout_us == 0u) {
+        cfg.xfer_timeout_us = GSIA9177_LIVE_DEFAULT_TIMEOUT_US;
+    }
+    if (cfg.xfer_timeout_us > GSIA9177_LIVE_MAX_TIMEOUT_US) {
+        cfg.xfer_timeout_us = GSIA9177_LIVE_MAX_TIMEOUT_US;
+    }
+    res->bus_400khz = (uint8_t)(cfg.use_400khz != 0u);
+    res->ch[0].channel = 0u;
+    res->ch[0].i2c_addr = GSIA9177_ADDR_LEFT;
+    res->ch[1].channel = 1u;
+    res->ch[1].i2c_addr = GSIA9177_ADDR_RIGHT;
+
+    /* 1. Snapshot GCC clocks for QUPv3 I2C Hub SE7. */
+    if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S_AHB_CBCR, &gcc_s_ahb) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_CORE_CBCR, &gcc_core) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CBCR, &gcc_s7) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &gcc_vote1) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR, &orig_s7_cmd) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CFG_RCGR, &orig_s7_cfg) != 0 ||
+        gcc_s_ahb == 0xffffffffu || gcc_core == 0xffffffffu ||
+        gcc_s7 == 0xffffffffu || gcc_vote1 == 0xffffffffu ||
+        orig_s7_cmd == 0xffffffffu || orig_s7_cfg == 0xffffffffu) {
+        res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+        res->rc = GSIA9177_EIO;
+        return GSIA9177_EIO;
+    }
+    orig_vote1 = gcc_vote1;
+    res->s7_cbcr_before = gcc_s7;
+    res->vote1_before = orig_vote1;
+
+    s_ahb_on = (!(gcc_s_ahb & GSIA9177_CBCR_CLK_OFF) ||
+                ((gcc_s_ahb & GSIA9177_CBCR_HW_CTL) && (gcc_vote1 & GSIA9177_GCC_VOTE_S_AHB_BIT))) ? 1u : 0u;
+    core_on = !(gcc_core & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+    s7_on = !(gcc_s7 & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+
+    /* Enable only missing GCC clocks (BI_TCXO 19.2 MHz for s7_clk_src, zero PLL writes). */
+    if (!s_ahb_on && (gcc_vote1 & GSIA9177_GCC_VOTE_S_AHB_BIT) == 0u) {
+        vote_added |= GSIA9177_GCC_VOTE_S_AHB_BIT;
+        res->clk_voted_s_ahb = 1u;
+    }
+    if (!core_on && (gcc_vote1 & GSIA9177_GCC_VOTE_CORE_BIT) == 0u) {
+        vote_added |= GSIA9177_GCC_VOTE_CORE_BIT;
+        res->clk_voted_core = 1u;
+    }
+    if (!s7_on) {
+        pre_div = orig_s7_cfg & GSIA9177_RCG_CFG_DIV_MASK;
+        src_sel = (orig_s7_cfg & GSIA9177_RCG_CFG_SRC_MASK) >> GSIA9177_RCG_CFG_SRC_SHIFT;
+        rcg_mode = orig_s7_cfg & GSIA9177_RCG_CFG_MODE_MASK;
+        if (src_sel != 0u || rcg_mode != 0u || pre_div > 1u ||
+            (orig_s7_cfg & GSIA9177_RCG_CFG_HW_CLK_CTRL) == 0u) {
+            next_cfg = (orig_s7_cfg & ~GSIA9177_RCG_CFG_MASK) | GSIA9177_RCG_CFG_XO_19M2;
+            if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CFG_RCGR,
+                    next_cfg, &res->writes_gcc) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR,
+                    (orig_s7_cmd & ~GSIA9177_RCG_CMD_ROOT_OFF) | GSIA9177_RCG_CMD_UPDATE,
+                    &res->writes_gcc) != 0) {
+                res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+                final_rc = GSIA9177_EIO;
+                goto restore;
+            }
+            res->clk_cfg_changed = 1u;
+            for (i = 0u; i < GSIA9177_GCC_POLL_ITERS; i++) {
+                if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR, &cur_val) != 0) {
+                    res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+                    final_rc = GSIA9177_EIO;
+                    goto restore;
+                }
+                if ((cur_val & GSIA9177_RCG_CMD_UPDATE) == 0u) {
+                    break;
+                }
+                if (io->delay_us) {
+                    (void)io->delay_us(io->cookie, 10u);
+                }
+            }
+            if ((cur_val & GSIA9177_RCG_CMD_UPDATE) != 0u) {
+                res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+                final_rc = GSIA9177_ECLOCK;
+                goto restore;
+            }
+        }
+        if ((gcc_vote1 & GSIA9177_GCC_VOTE_S7_BIT) == 0u) {
+            vote_added |= GSIA9177_GCC_VOTE_S7_BIT;
+            res->clk_voted_s7 = 1u;
+        }
+    }
+
+    if (vote_added != 0u) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1,
+                orig_vote1 | vote_added, &res->writes_gcc) != 0) {
+            res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+            final_rc = GSIA9177_EIO;
+            goto restore;
+        }
+        for (i = 0u; i < GSIA9177_GCC_POLL_ITERS; i++) {
+            if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S_AHB_CBCR, &gcc_s_ahb) != 0 ||
+                io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_CORE_CBCR, &gcc_core) != 0 ||
+                io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CBCR, &gcc_s7) != 0 ||
+                io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &gcc_vote1) != 0) {
+                res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+                final_rc = GSIA9177_EIO;
+                goto restore;
+            }
+            s_ahb_on = (!(gcc_s_ahb & GSIA9177_CBCR_CLK_OFF) ||
+                        ((gcc_s_ahb & GSIA9177_CBCR_HW_CTL) && (gcc_vote1 & GSIA9177_GCC_VOTE_S_AHB_BIT))) ? 1u : 0u;
+            core_on = !(gcc_core & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+            s7_on = !(gcc_s7 & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+            if (s_ahb_on && core_on && s7_on) {
+                break;
+            }
+            if (io->delay_us) {
+                (void)io->delay_us(io->cookie, 10u);
+            }
+        }
+    }
+    if (!s_ahb_on || !core_on || !s7_on) {
+        res->step_failed = GSIA9177_LIVE_STEP_CLOCK;
+        final_rc = GSIA9177_ECLOCK;
+        goto restore;
+    }
+
+    /* 2. Clocks confirmed active: verify GENI SE7 protocol, FIFO mode, and idle state. */
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_FW_REV_RO, &se_fw) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_STATUS, &se_status) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IF_DISABLE_RO, &se_if_dis) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_HW_PARAM_0, &se_hw0) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_DEBUG0, &se_dma_dbg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_TX_LEN, &se_dma_tx) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_RX_LEN, &se_dma_rx) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IOS, &res->se_ios_before) != 0 ||
+        se_fw == 0xffffffffu || se_status == 0xffffffffu) {
+        res->step_failed = GSIA9177_LIVE_STEP_SE_CHECK;
+        final_rc = GSIA9177_EIO;
+        goto restore;
+    }
+    res->se_proto = (uint8_t)((se_fw >> GSIA9177_GENI_PROTO_SHFT) & GSIA9177_GENI_PROTO_MASK);
+    res->se_fw_ver = (uint8_t)(se_fw & GSIA9177_GENI_FW_VER_MASK);
+    {
+        uint32_t d = (se_hw0 >> 16) & 0xffu;
+        res->se_fifo_depth = (uint8_t)((d >= 4u && d <= 64u) ? d : GSIA9177_I2C_HUB_FIFO_DEPTH);
+    }
+    if (res->se_proto != GSIA9177_GENI_PROTO_I2C || (se_if_dis & 1u) != 0u) {
+        res->step_failed = GSIA9177_LIVE_STEP_SE_CHECK;
+        final_rc = GSIA9177_EIO;
+        goto restore;
+    }
+    if ((se_status & GSIA9177_GENI_STATUS_ACTIVE) != 0u ||
+        (se_dma_dbg != 0xffffffffu && (se_dma_dbg & GSIA9177_GENI_DMA_ACTIVE_MASK) != 0u) ||
+        (se_dma_tx != 0xffffffffu && se_dma_tx != 0u) ||
+        (se_dma_rx != 0xffffffffu && se_dma_rx != 0u)) {
+        res->step_failed = GSIA9177_LIVE_STEP_SE_CHECK;
+        final_rc = GSIA9177_EBUS;
+        goto restore;
+    }
+
+    /* 3. Verify or temporarily configure TLMM GPIO 78 (SDA) & 79 (SCL) for I2C4. */
+    if (io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF, &orig_sda_cfg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_IO_OFF, &orig_sda_io) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF, &orig_scl_cfg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_IO_OFF, &orig_scl_io) != 0 ||
+        orig_sda_cfg == 0xffffffffu || orig_scl_cfg == 0xffffffffu ||
+        orig_sda_io == 0xffffffffu || orig_scl_io == 0xffffffffu ||
+        gsia9177_pin_is_egpio_remote(orig_sda_cfg) || gsia9177_pin_is_egpio_remote(orig_scl_cfg)) {
+        res->step_failed = GSIA9177_LIVE_STEP_PINMUX;
+        final_rc = GSIA9177_EIO;
+        goto restore;
+    }
+    if ((((orig_sda_cfg >> GSIA9177_TLMM_FUNC_SHIFT) & GSIA9177_TLMM_FUNC_MASK) != GSIA9177_GPIO_I2C4_FUNC) ||
+        ((orig_sda_cfg & GSIA9177_TLMM_OE_BIT) != 0u) ||
+        (((orig_scl_cfg >> GSIA9177_TLMM_FUNC_SHIFT) & GSIA9177_TLMM_FUNC_MASK) != GSIA9177_GPIO_I2C4_FUNC) ||
+        ((orig_scl_cfg & GSIA9177_TLMM_OE_BIT) != 0u)) {
+        uint32_t sda_new = (orig_sda_cfg & ~GSIA9177_TLMM_I2C4_CFG_MASK) | GSIA9177_TLMM_I2C4_ACTIVE_CFG;
+        uint32_t scl_new = (orig_scl_cfg & ~GSIA9177_TLMM_I2C4_CFG_MASK) | GSIA9177_TLMM_I2C4_ACTIVE_CFG;
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                sda_new, &res->writes_tlmm) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                scl_new, &res->writes_tlmm) != 0) {
+            res->step_failed = GSIA9177_LIVE_STEP_PINMUX;
+            final_rc = GSIA9177_EIO;
+            goto restore;
+        }
+        res->pinmux_changed = 1u;
+        if (io->delay_us) {
+            (void)io->delay_us(io->cookie, 50u);
+        }
+    }
+
+    /* 4. Configure GENI SE7 in FIFO-only I2C Hub mode (GIC IRQ masked via SE_IRQ_EN=0). */
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SER_M_CLK_CFG, &orig_se_ser_clk);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_SCL_COUNTERS, &orig_se_scl);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_MODE_EN, &orig_se_dma);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, &orig_se_m_irq_en);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SE_IRQ_EN, &orig_se_irq_en);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_OUTPUT_CTRL, &orig_se_out_ctrl);
+
+    se_configured = 1u;
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_GSI_EVENT_EN, 0u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SE_IRQ_EN, 0u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_S_IRQ_CLEAR, 0xffffffffu, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_S_IRQ_EN, 0u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_MODE_EN, 0u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_CGC_CTRL, GSIA9177_GENI_DEFAULT_CGC_EN, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_OUTPUT_CTRL, GSIA9177_GENI_DEFAULT_IO_CTRL, &res->writes_se7) != 0) {
+        res->step_failed = GSIA9177_LIVE_STEP_SE_CHECK;
+        final_rc = GSIA9177_EIO;
+        goto restore;
+    }
+    if (io->delay_us) {
+        (void)io->delay_us(io->cookie, 10u);
+    }
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_FORCE_DEFAULT, GSIA9177_GENI_FORCE_DEFAULT_BIT, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_WATERMARK, 0u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_WATERMARK, 1u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_RFR_WATERMARK, (uint32_t)(res->se_fifo_depth - 1u), &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_PACKING_CFG0, GSIA9177_I2C_PACKING_CFG0, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_PACKING_CFG1, GSIA9177_I2C_PACKING_CFG1, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_PACKING_CFG0, GSIA9177_I2C_PACKING_CFG0, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_PACKING_CFG1, GSIA9177_I2C_PACKING_CFG1, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_BYTE_GRAN, 0u, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SER_M_CLK_CFG,
+            cfg.use_400khz ? GSIA9177_I2C_HUB_400K_SER_CLK : GSIA9177_I2C_HUB_100K_SER_CLK, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_SCL_COUNTERS,
+            cfg.use_400khz ? GSIA9177_I2C_HUB_400K_SCL_CNT : GSIA9177_I2C_HUB_100K_SCL_CNT, &res->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, GSIA9177_M_IRQ_POLL_EN, &res->writes_se7) != 0) {
+        res->step_failed = GSIA9177_LIVE_STEP_SE_CHECK;
+        final_rc = GSIA9177_EIO;
+        goto restore;
+    }
+
+    /* 5. Confirm SDA & SCL are idle-high before issuing any I2C command. */
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IOS, &cur_val) != 0 ||
+        cur_val == 0xffffffffu ||
+        (cur_val & GSIA9177_GENI_IOS_IDLE_HIGH) != GSIA9177_GENI_IOS_IDLE_HIGH) {
+        res->se_ios_after = cur_val;
+        res->step_failed = GSIA9177_LIVE_STEP_BUS_IDLE;
+        final_rc = GSIA9177_EBUS;
+        goto restore;
+    }
+
+    /* 6. Read-only Chip ID (0x06) & status (0x08/0x0a/0x11) probe for Left & Right. */
+    for (ch = 0u; ch < GSIA9177_CHANNEL_COUNT; ch++) {
+        const struct gsia9177_channel_info *info = gsia9177_channel_desc(ch);
+        struct gsia9177_amp_probe_ch *out = &res->ch[ch];
+        uint32_t rst_base = (uint32_t)info->reset_gpio * GSIA9177_TLMM_STRIDE;
+        uint32_t rst_cfg = 0xffffffffu;
+        uint32_t rst_io = 0xffffffffu;
+        int ch_rc = GSIA9177_EIO;
+        unsigned attempt;
+
+        if (io->read32(io->cookie, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_CFG_OFF, &rst_cfg) == 0 &&
+            io->read32(io->cookie, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_IO_OFF, &rst_io) == 0 &&
+            rst_cfg != 0xffffffffu && rst_io != 0xffffffffu) {
+            out->rst_gpio_in_before = (uint8_t)(rst_io & 1u);
+            /* Active-high reset: 0 = enabled/out of reset, 1 = held in reset. */
+            if (out->rst_gpio_in_before != GSIA9177_RESET_ENABLE_LEVEL) {
+                if (!cfg.allow_reset_release || gsia9177_pin_is_egpio_remote(rst_cfg)) {
+                    out->rc = GSIA9177_ERESET;
+                    continue;
+                }
+                /* Preload OUT=0 before enabling OE to release active-high reset glitch-free. */
+                if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_IO_OFF,
+                        rst_io & ~GSIA9177_TLMM_IO_OUT_BIT, &res->writes_tlmm) != 0 ||
+                    gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_CFG_OFF,
+                        (rst_cfg & ~GSIA9177_TLMM_RST_CFG_MASK) | GSIA9177_TLMM_RST_OUT_CFG,
+                        &res->writes_tlmm) != 0) {
+                    out->rc = GSIA9177_EIO;
+                    continue;
+                }
+                out->rst_released = 1u;
+                res->rst_released_mask |= (uint8_t)(1u << ch);
+                if (io->delay_us) {
+                    (void)io->delay_us(io->cookie, GSIA9177_RESET_PULSE_US);
+                }
+            }
+        }
+
+        for (attempt = 0u; attempt < GSIA9177_LIVE_RETRY_COUNT; attempt++) {
+            ch_rc = gsia9177_geni_i2c_read_reg16(io, out->i2c_addr, GSIA9177_REG_CHIP_ID,
+                &out->chip_id, cfg.xfer_timeout_us, &out->last_m_irq,
+                &res->writes_se7, &res->aborts_issued);
+            if (ch_rc == GSIA9177_OK) {
+                break;
+            }
+            if (io->delay_us && attempt + 1u < GSIA9177_LIVE_RETRY_COUNT) {
+                (void)io->delay_us(io->cookie, 1000u);
+            }
+        }
+        if (ch_rc == GSIA9177_OK) {
+            out->revision = (uint8_t)gsia9177_chip_revision(out->chip_id);
+            out->id_valid = (uint8_t)(out->revision != 0u);
+            /* Read 0x08 status even if ID is unexpected for live diagnostics (strictly RO). */
+            (void)gsia9177_geni_i2c_read_reg16(io, out->i2c_addr, GSIA9177_REG_INT_STAT,
+                &out->int_stat, cfg.xfer_timeout_us, &out->last_m_irq,
+                &res->writes_se7, &res->aborts_issued);
+            if (!out->id_valid) {
+                ch_rc = GSIA9177_EID;
+            } else {
+                if (gsia9177_geni_i2c_read_reg16(io, out->i2c_addr, GSIA9177_REG_INT_REG,
+                        &out->int_reg, cfg.xfer_timeout_us, &out->last_m_irq,
+                        &res->writes_se7, &res->aborts_issued) == GSIA9177_OK &&
+                    gsia9177_geni_i2c_read_reg16(io, out->i2c_addr, GSIA9177_REG_INT_EN,
+                        &out->int_en, cfg.xfer_timeout_us, &out->last_m_irq,
+                        &res->writes_se7, &res->aborts_issued) == GSIA9177_OK) {
+                    out->faults = gsia9177_decode_faults(out->int_stat, out->int_reg);
+                    out->critical_fault = (uint8_t)((out->faults & GSIA9177_FAULT_CRITICAL_MASK) != 0u);
+                    ch_rc = out->critical_fault ? GSIA9177_EFAULT : GSIA9177_OK;
+                } else {
+                    ch_rc = GSIA9177_EIO;
+                }
+            }
+        }
+        out->rc = ch_rc;
+
+        /* Unconditionally restore reset GPIO if we temporarily released it. */
+        if (out->rst_released && cfg.restore_state) {
+            if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_IO_OFF,
+                    rst_io, &res->writes_tlmm) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_CFG_OFF,
+                    rst_cfg, &res->writes_tlmm) != 0) {
+                res->restore_failed = 1u;
+            }
+        }
+    }
+
+    if (res->ch[0].id_valid && res->ch[1].id_valid) {
+        final_rc = (res->ch[0].critical_fault || res->ch[1].critical_fault) ?
+                   GSIA9177_EFAULT : GSIA9177_OK;
+    } else if (res->ch[0].id_valid || res->ch[1].id_valid) {
+        final_rc = GSIA9177_OK;
+    } else {
+        res->step_failed = GSIA9177_LIVE_STEP_I2C_READ;
+        final_rc = (res->ch[0].rc != GSIA9177_OK) ? res->ch[0].rc : res->ch[1].rc;
+    }
+
+restore:
+    if (se_configured && s_ahb_on && core_on && s7_on) {
+        (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IOS, &res->se_ios_after);
+        if (cfg.restore_state) {
+            if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, 0u, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SER_M_CLK_CFG, orig_se_ser_clk, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_SCL_COUNTERS, orig_se_scl, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_MODE_EN, orig_se_dma, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, orig_se_m_irq_en, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SE_IRQ_EN, orig_se_irq_en, &res->writes_se7) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_OUTPUT_CTRL, orig_se_out_ctrl, &res->writes_se7) != 0) {
+                res->restore_failed = 1u;
+            }
+        }
+    }
+    if (res->pinmux_changed && cfg.restore_state) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                orig_sda_cfg, &res->writes_tlmm) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                orig_scl_cfg, &res->writes_tlmm) != 0) {
+            res->restore_failed = 1u;
+        }
+    }
+    if (cfg.restore_state) {
+        if (res->clk_cfg_changed) {
+            if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CFG_RCGR,
+                    orig_s7_cfg, &res->writes_gcc) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR,
+                    (orig_s7_cmd & ~GSIA9177_RCG_CMD_ROOT_OFF) | GSIA9177_RCG_CMD_UPDATE,
+                    &res->writes_gcc) != 0) {
+                res->restore_failed = 1u;
+            } else {
+                for (i = 0u; i < GSIA9177_GCC_POLL_ITERS; i++) {
+                    if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR, &cur_val) != 0 ||
+                        (cur_val & GSIA9177_RCG_CMD_UPDATE) == 0u) {
+                        break;
+                    }
+                    if (io->delay_us) {
+                        (void)io->delay_us(io->cookie, 10u);
+                    }
+                }
+            }
+        }
+        if (vote_added != 0u) {
+            if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &cur_val) == 0 &&
+                cur_val != 0xffffffffu) {
+                if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1,
+                        cur_val & ~vote_added, &res->writes_gcc) != 0) {
+                    res->restore_failed = 1u;
+                }
+            } else {
+                res->restore_failed = 1u;
+            }
+        }
+    }
+    (void)io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CBCR, &res->s7_cbcr_after);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &res->vote1_after);
+    res->rc = final_rc;
+    return final_rc;
+}
+
+static inline void gsia9177_fmt_i32(struct gsia9177_fmt *f, int v)
+{
+    uint32_t mag;
+    if (v < 0) {
+        gsia9177_fmt_putc(f, '-');
+        mag = (uint32_t)(-(v + 1)) + 1u;
+    } else {
+        mag = (uint32_t)v;
+    }
+    gsia9177_fmt_u32(f, mag);
+}
+
+static inline void gsia9177_fmt_amp_ch(struct gsia9177_fmt *f, const char *label,
+    const struct gsia9177_amp_probe_ch *ch)
+{
+    gsia9177_fmt_puts(f, label);
+    gsia9177_fmt_puts(f, "(addr=");
+    gsia9177_fmt_hex32(f, ch ? (uint32_t)ch->i2c_addr : 0u);
+    gsia9177_fmt_puts(f, ",rc=");
+    gsia9177_fmt_i32(f, ch ? ch->rc : GSIA9177_EINVAL);
+    gsia9177_fmt_puts(f, ",id=");
+    gsia9177_fmt_hex32(f, ch ? (uint32_t)ch->chip_id : 0u);
+    gsia9177_fmt_puts(f, ",rev=");
+    gsia9177_fmt_u32(f, ch ? (uint32_t)ch->revision : 0u);
+    gsia9177_fmt_puts(f, ",ok=");
+    gsia9177_fmt_u32(f, ch ? (uint32_t)ch->id_valid : 0u);
+    gsia9177_fmt_puts(f, ",stat=");
+    gsia9177_fmt_hex32(f, ch ? (uint32_t)ch->int_stat : 0u);
+    gsia9177_fmt_puts(f, ",flt=");
+    gsia9177_fmt_hex32(f, ch ? (uint32_t)ch->faults : 0u);
+    gsia9177_fmt_puts(f, ",irq=");
+    gsia9177_fmt_hex32(f, ch ? ch->last_m_irq : 0u);
+    gsia9177_fmt_puts(f, ",rst=");
+    gsia9177_fmt_u32(f, ch ? (uint32_t)ch->rst_gpio_in_before : 0u);
+    gsia9177_fmt_puts(f, ",rel=");
+    gsia9177_fmt_u32(f, ch ? (uint32_t)ch->rst_released : 0u);
+    gsia9177_fmt_putc(f, ')');
+}
+
+/* Freestanding bounded formatter for opt-in live audio.amp.probe result. */
+static inline size_t gsia9177_format_live_probe(
+    const struct gsia9177_live_probe_result *res, char *buf, size_t cap)
+{
+    struct gsia9177_fmt f;
+    size_t written;
+
+    f.buf = buf;
+    f.cap = cap;
+    f.len = 0u;
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    if (!res) {
+        gsia9177_fmt_puts(&f, "GIULIA AUDIO: amp.probe result=null");
+        written = f.len < (cap - 1u) ? f.len : (cap - 1u);
+        buf[written] = '\0';
+        return written;
+    }
+    gsia9177_fmt_puts(&f, "GIULIA AUDIO: amp.probe rc=");
+    gsia9177_fmt_i32(&f, res->rc);
+    gsia9177_fmt_puts(&f, " step=");
+    gsia9177_fmt_u32(&f, res->step_failed);
+    gsia9177_fmt_puts(&f, " khz=");
+    gsia9177_fmt_u32(&f, res->bus_400khz ? 400u : 100u);
+    gsia9177_fmt_puts(&f, " proto=");
+    gsia9177_fmt_u32(&f, (uint32_t)res->se_proto);
+    gsia9177_fmt_puts(&f, " ios=");
+    gsia9177_fmt_hex32(&f, res->se_ios_before);
+    gsia9177_fmt_putc(&f, '/');
+    gsia9177_fmt_hex32(&f, res->se_ios_after);
+    gsia9177_fmt_putc(&f, ' ');
+    gsia9177_fmt_amp_ch(&f, "left", &res->ch[0]);
+    gsia9177_fmt_putc(&f, ' ');
+    gsia9177_fmt_amp_ch(&f, "right", &res->ch[1]);
+    gsia9177_fmt_puts(&f, " wr(gcc=");
+    gsia9177_fmt_u32(&f, res->writes_gcc);
+    gsia9177_fmt_puts(&f, ",tlmm=");
+    gsia9177_fmt_u32(&f, res->writes_tlmm);
+    gsia9177_fmt_puts(&f, ",se7=");
+    gsia9177_fmt_u32(&f, res->writes_se7);
+    gsia9177_fmt_puts(&f, ",amp=0) aborts=");
+    gsia9177_fmt_u32(&f, res->aborts_issued);
+    gsia9177_fmt_puts(&f, " restored=");
+    gsia9177_fmt_u32(&f, res->restore_failed ? 0u : 1u);
+    written = f.len < (cap - 1u) ? f.len : (cap - 1u);
     buf[written] = '\0';
     return written;
 }

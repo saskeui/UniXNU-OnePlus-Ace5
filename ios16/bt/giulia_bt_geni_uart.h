@@ -1,20 +1,26 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * Ace 5 (giulia / SM8650): WCN7850 ("bt_kiwi") QUPv3 GENI HS-UART core.
  *
- * Verified hardware truth (E:\ace5-unixnu\stock\dtb\runtime.dtb +
- * OnePlusOSS/android_kernel_oneplus_sm8650@d763ed47deec55451366c1187f813f2f309d88a7):
+ * Verified hardware truth (/home/lzy/ace5-stock/dtb/runtime.dts +
+ * OnePlusOSS/android_kernel_oneplus_sm8650 oneplus/sm8650_v_15.0.0_oneplus_ace5):
  *   - QUPv3 Wrapper 2: /soc/qcom,qupv3_2_geni_se@8c0000 (0x008c0000 / 0x2000)
  *       m-ahb = gcc_qupv3_wrap_2_m_ahb_clk (CBCR 0x2328c HWCG bit1, vote 0x52010 BIT(2))
  *       s-ahb = gcc_qupv3_wrap_2_s_ahb_clk (CBCR 0x23290 HWCG bit1, vote 0x52010 BIT(1))
  *   - GENI HS-UART SE14 (qup2_se6): /soc/qcom,qupv3_2_geni_se@8c0000/qcom,qup_uart@898000
  *       reg = <0x00898000 0x4000>, GIC SPI 461 (0x1cd, INTID 493), wakeup-byte = 0xfd
- *       se-clk = gcc_qupv3_wrap2_s6_clk (CBCR 0x1e754, vote 0x52010 BIT(10), RCG 0x1e760)
- *       pinctrl (TLMM 0x0f100000 + gpio*0x1000, active mux = 1 qup2_se6_l0..l3):
- *         GPIO 24 = CTS, GPIO 25 = RTS/RFR, GPIO 26 = TX, GPIO 27 = RX (wake IRQ)
- *   - Shared WCN7850 combo radio (/soc/bt_kiwi, compatible = "qcom,kiwi"):
- *         GPIO 16 = WL_EN (never mutated by BT), GPIO 17 = BT_EN, GPIO 18 = SW_CTRL (PDC75)
+ *       se-clk = gcc_qupv3_wrap2_s6_clk (CBCR 0x1e754, vote 0x52010 BIT(10), RCG 0x1e760,
+ *         HW_CLK_CTRL_MODE BIT(20), parent_map_10: 0=BI_TCXO, 1=GPLL0_MAIN, 6=GPLL0_EVEN,
+ *         optional DFS register SE_CMD_DFSR 0x1e774)
+ *       pinctrl-1 active (TLMM 0x0f100000 + gpio*0x1000, mux=1 qup2_se6_l0..l3, 2 mA):
+ *         GPIO 24 = CTS (bias-disable, 0x004), GPIO 25 = RTS (pull-down, 0x005),
+ *         GPIO 26 = TX  (pull-up,      0x007), GPIO 27 = RX  (bias-disable, 0x004)
+ *   - Shared WCN7850 combo radio (/soc/bt_kiwi compatible="qcom,kiwi" & qcom,cnss-kiwi):
+ *         GPIO 16 = WL_EN (never mutated by BT), GPIO 17 = BT_EN (active-high, >=150 ms boot),
+ *         GPIO 18 = SW_CTRL (PDC75 input; high confirms WCN7850 PMU/rails live).
+ *         All 5 bt_kiwi PMIC supplies (pm_humu_l15/1.8V, pm_v6c_l3/1.2V, pm_v6c_s3/0.916V,
+ *         pm_v6c_s1/1.316V, pm_v6c_s6/1.864V) are a strict subset of cnss-kiwi UEFI Wi-Fi rails.
  *
- * Register layout & FIFO/RFR/oversampling rules: Linux qcom_geni_serial.c & geni-se.h.
+ * Register layout & FIFO/RFR/oversampling rules: Linux qcom_geni_serial.c & qcom-geni-se.c.
  * Pure C11, integer-only (-mgeneral-regs-only safe), zero XNU dependencies.
  * gbt_uart_probe_ro() is strictly read-only and gates SE reads on live GCC clocks.
  */
@@ -62,8 +68,38 @@
 #define GBT_TLMM_IO_OUT_BIT          (1u << 1)
 #define GBT_TLMM_INTR_PDC_PRESENT    (1u << 6)
 #define GBT_TLMM_INTR_PDC_WAKE_EN    (1u << 7)
+#define GBT_TLMM_PULL_NONE           0u /* MSM_NO_PULL / bias-disable */
+#define GBT_TLMM_PULL_DOWN           1u /* MSM_PULL_DOWN / bias-pull-down */
+#define GBT_TLMM_PULL_KEEPER         2u /* MSM_KEEPER */
+#define GBT_TLMM_PULL_UP             3u /* MSM_PULL_UP / bias-pull-up */
+#define GBT_TLMM_DRV_2MA             0u /* (2 / 2) - 1 */
+#define GBT_TLMM_CFG_LOW_MASK        0x3ffu /* [9:0]: OE | DRV | MUX | PULL */
 
-/* SM8650 GCC QUPv3 Wrapper 2 & SE14 (qup2_se6) offsets (gcc-pineapple.c). */
+/* Verified active pinctrl-1 (qupv3_se14_cts/rts/tx/rx) from runtime.dts lines 1384-1442. */
+#define GBT_TLMM_UART_CTS_ACTIVE_CFG \
+    ((GBT_GPIO_UART_MUX << GBT_TLMM_MUX_SHIFT) | (GBT_TLMM_DRV_2MA << GBT_TLMM_DRV_SHIFT) | GBT_TLMM_PULL_NONE)
+#define GBT_TLMM_UART_RTS_ACTIVE_CFG \
+    ((GBT_GPIO_UART_MUX << GBT_TLMM_MUX_SHIFT) | (GBT_TLMM_DRV_2MA << GBT_TLMM_DRV_SHIFT) | GBT_TLMM_PULL_DOWN)
+#define GBT_TLMM_UART_TX_ACTIVE_CFG \
+    ((GBT_GPIO_UART_MUX << GBT_TLMM_MUX_SHIFT) | (GBT_TLMM_DRV_2MA << GBT_TLMM_DRV_SHIFT) | GBT_TLMM_PULL_UP)
+#define GBT_TLMM_UART_RX_ACTIVE_CFG \
+    ((GBT_GPIO_UART_MUX << GBT_TLMM_MUX_SHIFT) | (GBT_TLMM_DRV_2MA << GBT_TLMM_DRV_SHIFT) | GBT_TLMM_PULL_NONE)
+
+/* Verified GPIO 17 (qcom,bt-reset-gpio = <0xc5 0x11 0x00>, active-high) & WCN7850 timings. */
+#define GBT_TLMM_BT_EN_HIGH_CFG \
+    (GBT_TLMM_OE_BIT | (GBT_TLMM_DRV_2MA << GBT_TLMM_DRV_SHIFT) | GBT_TLMM_PULL_NONE)
+#define GBT_TLMM_BT_EN_LOW_CFG \
+    (GBT_TLMM_OE_BIT | (GBT_TLMM_DRV_2MA << GBT_TLMM_DRV_SHIFT) | GBT_TLMM_PULL_DOWN)
+#define GBT_BT_EN_LOW_SETTLE_MS      20u
+#define GBT_BT_EN_BOOT_WAIT_MS       160u /* >= 150 ms WCN7850 boot-ROM settle */
+#define GBT_BT_EN_OFF_SETTLE_MS      10u
+
+/* SM8650 GCC GPLL0, QUPv3 Wrapper 2 & SE14 (qup2_se6) offsets (gcc-pineapple.c). */
+#define GBT_GCC_GPLL0_MODE           0x00000u /* gcc_gpll0 LUCID_OLE PLL_MODE */
+#define GBT_GCC_APCS_GPLL_VOTE       0x52020u /* gcc_gpll0 enable_reg BIT(0) */
+#define GBT_GCC_PLL_LOCK_DET         0x80000000u
+#define GBT_GCC_PLL_ACTIVE_FLAG      0x40000000u
+#define GBT_GCC_GPLL0_VOTE_BIT       (1u << 0)
 #define GBT_GCC_WRAP2_M_AHB_CBCR     0x2328cu
 #define GBT_GCC_WRAP2_S_AHB_CBCR     0x23290u
 #define GBT_GCC_WRAP2_S6_CBCR        0x1e754u
@@ -72,20 +108,46 @@
 #define GBT_GCC_WRAP2_S6_M           0x1e768u
 #define GBT_GCC_WRAP2_S6_N           0x1e76cu
 #define GBT_GCC_WRAP2_S6_D           0x1e770u
+#define GBT_GCC_WRAP2_S6_CMD_DFSR    0x1e774u
+#define GBT_GCC_WRAP2_S6_PERF_DFSR(l)   (0x1e77cu + ((l) * 4u))
+#define GBT_GCC_WRAP2_S6_PERF_M_DFSR(l) (0x1e7bcu + ((l) * 4u))
+#define GBT_GCC_WRAP2_S6_PERF_N_DFSR(l) (0x1e7fcu + ((l) * 4u))
+#define GBT_GCC_DFS_MAX_LEVELS       8u
+#define GBT_GCC_CMD_DFSR_EN          (1u << 0)
+#define GBT_GCC_CMD_DFSR_LVL_SHIFT   1u
+#define GBT_GCC_CMD_DFSR_LVL_MASK    0x07u
 #define GBT_GCC_APCS_VOTE2           0x52010u
 #define GBT_GCC_CBCR_CLK_OFF         0x80000000u
 #define GBT_GCC_CBCR_HW_CTL          (1u << 1)
+#define GBT_GCC_CBCR_NOC_FSM_MASK    0x70000000u
+#define GBT_GCC_CBCR_NOC_FSM_ON      0x20000000u
 #define GBT_GCC_VOTE2_S_AHB_BIT      (1u << 1)
 #define GBT_GCC_VOTE2_M_AHB_BIT      (1u << 2)
 #define GBT_GCC_VOTE2_S6_BIT         (1u << 10)
+#define GBT_GCC_RCG_CMD_UPDATE       (1u << 0)
+#define GBT_GCC_RCG_CMD_ROOT_EN      (1u << 1)
+#define GBT_GCC_RCG_CMD_ROOT_OFF     0x80000000u
+#define GBT_GCC_RCG_CFG_HID_MASK     0x0000001fu
+#define GBT_GCC_RCG_CFG_SRC_SHIFT    8u
+#define GBT_GCC_RCG_CFG_SRC_MASK     (0x07u << GBT_GCC_RCG_CFG_SRC_SHIFT)
+#define GBT_GCC_RCG_CFG_MODE_SHIFT   12u
+#define GBT_GCC_RCG_CFG_MODE_MASK    (0x03u << GBT_GCC_RCG_CFG_MODE_SHIFT)
+#define GBT_GCC_RCG_CFG_DUAL_EDGE    (0x02u << GBT_GCC_RCG_CFG_MODE_SHIFT)
+#define GBT_GCC_RCG_CFG_HW_CLK_CTRL  (1u << 20)
+#define GBT_GCC_RCG_CFG_MASK         (GBT_GCC_RCG_CFG_HID_MASK | GBT_GCC_RCG_CFG_SRC_MASK | \
+                                      GBT_GCC_RCG_CFG_MODE_MASK | GBT_GCC_RCG_CFG_HW_CLK_CTRL)
+#define GBT_GCC_RCG_SRC_BI_TCXO      0u /* 19.2 MHz */
+#define GBT_GCC_RCG_SRC_GPLL0_MAIN   1u /* 600 MHz */
+#define GBT_GCC_RCG_SRC_GPLL0_EVEN   6u /* 300 MHz */
 
 /* QUPv3 Wrapper register offsets (geni-se.h). */
 #define GBT_QUPV3_HW_VER_REG         0x004u
 #define GBT_QUP_SE_VERSION_2_5       0x20050000u
 
-/* Common QUPv3 GENI Serial Engine register offsets (geni-se.h). */
+/* Common QUPv3 GENI Serial Engine register offsets (geni-se.h / qcom-geni-se.c). */
 #define GBT_GENI_FORCE_DEFAULT       0x020u
 #define GBT_GENI_OUTPUT_CTRL         0x024u
+#define GBT_GENI_CGC_CTRL            0x028u
 #define GBT_GENI_STATUS              0x040u
 #define GBT_GENI_SER_M_CLK_CFG       0x048u
 #define GBT_GENI_SER_S_CLK_CFG       0x04cu
@@ -122,9 +184,14 @@
 #define GBT_GENI_RX_RFR_WATERMARK    0x814u
 #define GBT_GENI_IOS                 0x908u
 #define GBT_SE_DMA_TX_IRQ_STAT       0xc40u
+#define GBT_SE_DMA_TX_IRQ_CLR        0xc44u
 #define GBT_SE_DMA_RX_IRQ_STAT       0xd40u
+#define GBT_SE_DMA_RX_IRQ_CLR        0xd44u
+#define GBT_SE_GSI_EVENT_EN          0xe18u
+#define GBT_SE_IRQ_EN                0xe1cu
 #define GBT_SE_HW_PARAM_0            0xe24u
 #define GBT_SE_HW_PARAM_1            0xe28u
+#define GBT_SE_DMA_GENERAL_CFG       0xe30u
 #define GBT_SE_DMA_DEBUG_REG0        0xe40u
 
 /* UART-specific GENI Serial Engine register offsets (qcom_geni_serial.c). */
@@ -142,6 +209,11 @@
 #define GBT_UART_MANUAL_RFR          0x2acu
 
 /* GENI / UART bitfields (geni-se.h & qcom_geni_serial.c). */
+#define GBT_GENI_FORCE_DEFAULT_BIT   (1u << 0)
+#define GBT_GENI_OUTPUT_CTRL_DEFAULT 0x7fu /* GENMASK(6, 0): enable QUP-to-pad outputs */
+#define GBT_GENI_CGC_DEFAULT         0x7fu /* GENMASK(6, 0): DEFAULT_CGC_EN */
+#define GBT_SE_DMA_GEN_CFG_DEFAULT   0x0fu /* RX/TX/AHB/SEC_SLV CGC ON */
+#define GBT_GENI_CLK_SEL_MASK        0x07u
 #define GBT_GENI_M_CMD_ACTIVE        (1u << 0)
 #define GBT_GENI_S_CMD_ACTIVE        (1u << 12)
 #define GBT_SER_CLK_EN               (1u << 0)
@@ -237,7 +309,16 @@ enum gbt_uart_error {
     GBT_UART_PINMUX,
     GBT_UART_BAUD,
     GBT_UART_IO,
-    GBT_UART_TIMEOUT
+    GBT_UART_TIMEOUT,
+    GBT_UART_POWER_OFF
+};
+
+struct gbt_rcg_rate_entry {
+    uint32_t rate_hz;
+    uint32_t src_sel;
+    uint32_t hid;
+    uint16_t m;
+    uint16_t n;
 };
 
 /* Verified SM8650 ftbl_gcc_qupv3_wrap2_s6_clk_src baud-rate divider table. */
@@ -278,9 +359,12 @@ struct gbt_uart_state {
     struct gbt_gpio_snap wl_en, bt_en, sw_ctrl;
     struct gbt_gpio_snap pin_cts, pin_rts, pin_tx, pin_rx;
     uint32_t gcc_m_ahb, gcc_s_ahb, gcc_se6, gcc_vote2;
-    uint32_t gcc_cmd_rcgr, gcc_cfg_rcgr, gcc_rcg_m, gcc_rcg_n;
+    uint32_t gcc_cmd_rcgr, gcc_cfg_rcgr, gcc_rcg_m, gcc_rcg_n, gcc_rcg_d;
+    uint32_t gcc_cmd_dfsr, gcc_gpll0_mode, gcc_gpll0_vote;
+    uint32_t dfs_rates[GBT_GCC_DFS_MAX_LEVELS];
     uint32_t inferred_ser_clk_hz;
     unsigned m_ahb_on, s_ahb_on, se6_on, clocks_on;
+    unsigned gcc_dfs_enabled, gcc_dfs_level, gpll0_locked;
     unsigned sw_ctrl_pdc_present, sw_ctrl_pdc_wake_en;
     unsigned uart_pins_muxed;
 
@@ -306,11 +390,34 @@ struct gbt_uart_state {
     uint32_t active_baud, active_ser_clk_hz, active_clk_div;
     uint32_t orig_manual_rfr, orig_tx_cfg, orig_rx_cfg;
     uint32_t orig_m_clk, orig_s_clk;
+    uint32_t orig_cgc_ctrl, orig_dma_gen_cfg, orig_output_ctrl, orig_clk_sel;
     uint8_t  rx_stash[4];
     unsigned rx_stash_pos, rx_stash_len;
     uint32_t last_m_irq, last_s_irq;
     uint64_t tx_bytes, rx_bytes;
     int error;
+};
+
+/* Tracks opt-in live hardware bring-up mutations for unconditional clean restoration. */
+struct gbt_hw_bringup_state {
+    unsigned gcc_configured;
+    unsigned gcc_voted_by_us;
+    unsigned gcc_rcg_modified;
+    unsigned gcc_dfs_active;
+    uint32_t orig_vote2;
+    uint32_t orig_cmd_rcgr, orig_cfg_rcgr, orig_rcg_m, orig_rcg_n, orig_rcg_d;
+    uint32_t active_se_clk_hz;
+    unsigned active_dfs_level;
+
+    unsigned pinmux_configured;
+    uint32_t orig_uart_cfg[4]; /* GPIO 24 CTS, 25 RTS, 26 TX, 27 RX */
+
+    unsigned bt_en_pulsed;
+    unsigned bt_en_was_high;
+    unsigned bt_en_refused_unpowered;
+    uint32_t orig_bt_en_cfg;
+    uint32_t orig_bt_en_io;
+    unsigned post_bt_en_sw_ctrl;
 };
 
 static inline unsigned gbt_baud_table_count(void) { return 8u; }
@@ -366,6 +473,76 @@ static inline void gbt_uart_zero_state(struct gbt_uart_state *s)
 {
     unsigned char *p = (unsigned char *)s;
     for (size_t i = 0u; i < sizeof(*s); i++) p[i] = 0u;
+}
+
+static inline void gbt_hw_bringup_zero(struct gbt_hw_bringup_state *b)
+{
+    unsigned char *p = (unsigned char *)b;
+    for (size_t i = 0u; i < sizeof(*b); i++) p[i] = 0u;
+}
+
+/* Exact ftbl_gcc_qupv3_wrap2_s6_clk_src entries from OnePlus gcc-pineapple.c. */
+static inline const struct gbt_rcg_rate_entry *gbt_rcg_rate_lookup(uint32_t target_hz)
+{
+    static const struct gbt_rcg_rate_entry table[13] = {
+        {   7372800u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,  384u, 15625u },
+        {  14745600u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,  768u, 15625u },
+        {  19200000u, GBT_GCC_RCG_SRC_BI_TCXO,     1u,    0u,     0u },
+        {  29491200u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u, 1536u, 15625u },
+        {  32000000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,    8u,    75u },
+        {  48000000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,    4u,    25u },
+        {  51200000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,   64u,   375u },
+        {  64000000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,   16u,    75u },
+        {  75000000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  7u,    0u,     0u },
+        {  80000000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,    4u,    15u },
+        {  96000000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,    8u,    25u },
+        { 100000000u, GBT_GCC_RCG_SRC_GPLL0_MAIN, 11u,    0u,     0u },
+        { 102400000u, GBT_GCC_RCG_SRC_GPLL0_EVEN,  1u,  128u,   375u }
+    };
+    for (unsigned i = 0u; i < 13u; i++) {
+        if (table[i].rate_hz == target_hz) return &table[i];
+    }
+    return NULL;
+}
+
+/* Exact clk-rcg2.c __clk_rcg2_configure() 16-bit M/N/2D register encoding. */
+static inline void gbt_gcc_encode_mnd(uint32_t m, uint32_t n,
+    uint32_t *out_reg_m, uint32_t *out_reg_n, uint32_t *out_reg_d)
+{
+    if (n == 0u || m == n) {
+        if (out_reg_m) *out_reg_m = 0u;
+        if (out_reg_n) *out_reg_n = 0u;
+        if (out_reg_d) *out_reg_d = 0u;
+        return;
+    }
+    uint32_t n_minus_m = n - m;
+    uint32_t two_n_minus_m = n_minus_m * 2u;
+    uint32_t d_val = n;
+    if (d_val < m) d_val = m;
+    if (d_val > two_n_minus_m) d_val = two_n_minus_m;
+    if (out_reg_m) *out_reg_m = m & 0xffffu;
+    if (out_reg_n) *out_reg_n = (~n_minus_m) & 0xffffu;
+    if (out_reg_d) *out_reg_d = (~d_val) & 0xffffu;
+}
+
+static inline int gbt_gcc_rcg_config_for_hz(uint32_t target_hz,
+    uint32_t *out_src, uint32_t *out_cfg_bits,
+    uint32_t *out_reg_m, uint32_t *out_reg_n, uint32_t *out_reg_d)
+{
+    const struct gbt_rcg_rate_entry *e = gbt_rcg_rate_lookup(target_hz);
+    if (!e) return GBT_UART_BAUD;
+    uint32_t reg_m = 0u, reg_n = 0u, reg_d = 0u;
+    gbt_gcc_encode_mnd((uint32_t)e->m, (uint32_t)e->n, &reg_m, &reg_n, &reg_d);
+    uint32_t cfg = (e->hid & GBT_GCC_RCG_CFG_HID_MASK) |
+                   ((e->src_sel & 0x07u) << GBT_GCC_RCG_CFG_SRC_SHIFT) |
+                   GBT_GCC_RCG_CFG_HW_CLK_CTRL;
+    if (e->n != 0u && e->m != e->n) cfg |= GBT_GCC_RCG_CFG_DUAL_EDGE;
+    if (out_src) *out_src = e->src_sel;
+    if (out_cfg_bits) *out_cfg_bits = cfg;
+    if (out_reg_m) *out_reg_m = reg_m;
+    if (out_reg_n) *out_reg_n = reg_n;
+    if (out_reg_d) *out_reg_d = reg_d;
+    return GBT_UART_OK;
 }
 
 static inline void gbt_uart_snap_gpio(const struct gbt_uart_io *io, unsigned space,
@@ -459,12 +636,32 @@ static inline int gbt_uart_probe_ro(const struct gbt_uart_io *io, struct gbt_uar
     s->gcc_cfg_rcgr = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CFG_RCGR);
     s->gcc_rcg_m = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_M);
     s->gcc_rcg_n = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_N);
+    s->gcc_rcg_d = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_D);
+    s->gcc_cmd_dfsr = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_DFSR);
+    s->gcc_gpll0_mode = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_GPLL0_MODE);
+    s->gcc_gpll0_vote = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_GPLL_VOTE);
 
     s->m_ahb_on = gbt_gcc_ahb_clock_on(s->gcc_m_ahb, s->gcc_vote2, GBT_GCC_VOTE2_M_AHB_BIT);
     s->s_ahb_on = gbt_gcc_ahb_clock_on(s->gcc_s_ahb, s->gcc_vote2, GBT_GCC_VOTE2_S_AHB_BIT);
     s->se6_on = gbt_gcc_se_clock_on(s->gcc_se6);
     s->clocks_on = s->m_ahb_on && s->s_ahb_on && s->se6_on;
-    s->inferred_ser_clk_hz = gbt_gcc_decode_rcg_hz(s->gcc_cfg_rcgr, s->gcc_rcg_m, s->gcc_rcg_n);
+    s->gpll0_locked = (s->gcc_gpll0_mode != 0xffffffffu) &&
+                      ((s->gcc_gpll0_mode & (GBT_GCC_PLL_LOCK_DET | GBT_GCC_PLL_ACTIVE_FLAG)) != 0u);
+    s->gcc_dfs_enabled = (s->gcc_cmd_dfsr != 0xffffffffu) &&
+                         ((s->gcc_cmd_dfsr & GBT_GCC_CMD_DFSR_EN) != 0u);
+    if (s->gcc_dfs_enabled) {
+        s->gcc_dfs_level = (s->gcc_cmd_dfsr >> GBT_GCC_CMD_DFSR_LVL_SHIFT) &
+                           GBT_GCC_CMD_DFSR_LVL_MASK;
+        for (unsigned l = 0u; l < GBT_GCC_DFS_MAX_LEVELS; l++) {
+            uint32_t dcfg = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_PERF_DFSR(l));
+            uint32_t dm = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_PERF_M_DFSR(l));
+            uint32_t dn = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_PERF_N_DFSR(l));
+            s->dfs_rates[l] = gbt_gcc_decode_rcg_hz(dcfg, dm, dn);
+        }
+        s->inferred_ser_clk_hz = s->dfs_rates[s->gcc_dfs_level];
+    } else {
+        s->inferred_ser_clk_hz = gbt_gcc_decode_rcg_hz(s->gcc_cfg_rcgr, s->gcc_rcg_m, s->gcc_rcg_n);
+    }
 
     if (!s->clocks_on) {
         s->error = GBT_UART_CLOCK_OFF;
@@ -529,6 +726,372 @@ static inline int gbt_uart_probe_ro(const struct gbt_uart_io *io, struct gbt_uar
     return GBT_UART_OK;
 }
 
+static inline void gbt_hw_sleep_ms(const struct gbt_uart_io *io,
+    void (*sleep_ms)(void *, unsigned), void *sleep_ctx, unsigned ms)
+{
+    if (!ms) return;
+    if (sleep_ms) {
+        sleep_ms(sleep_ctx, ms);
+        return;
+    }
+    if (io && io->delay_us) {
+        for (unsigned i = 0u; i < ms; i++) io->delay_us(io->context, 1000u);
+    }
+}
+
+static inline int gbt_gcc_find_dfs_level_for_baud(const struct gbt_uart_state *s,
+    uint32_t baud, unsigned os, unsigned *out_lvl, uint32_t *out_hz, uint32_t *out_div)
+{
+    if (!s || !s->gcc_dfs_enabled) return GBT_UART_ARGUMENT;
+    unsigned found = 0u;
+    unsigned best_lvl = 0u;
+    uint32_t best_hz = 0u, best_div = 0u, best_err = 0xffffffffu;
+    for (unsigned l = 0u; l < GBT_GCC_DFS_MAX_LEVELS; l++) {
+        uint32_t hz = s->dfs_rates[l];
+        uint32_t div = 0u, err_pm = 0u;
+        if (!hz) continue;
+        if (gbt_uart_calc_div(hz, baud, os, &div, NULL, &err_pm) != GBT_UART_OK) continue;
+        if (!found || err_pm < best_err || (err_pm == best_err && hz < best_hz)) {
+            found = 1u;
+            best_lvl = l;
+            best_hz = hz;
+            best_div = div;
+            best_err = err_pm;
+        }
+    }
+    if (!found) return GBT_UART_BAUD;
+    if (out_lvl) *out_lvl = best_lvl;
+    if (out_hz) *out_hz = best_hz;
+    if (out_div) *out_div = best_div;
+    return GBT_UART_OK;
+}
+
+/* Exact OnePlus clk-rcg2.c sequence: CMD_ROOT_EN -> M/N/D/CFG -> CMD_UPDATE -> clear ROOT_EN. */
+static inline int gbt_gcc_rcg_write_and_update(const struct gbt_uart_io *io,
+    uint32_t cfg_val, uint32_t reg_m, uint32_t reg_n, uint32_t reg_d,
+    unsigned raw_cfg_write)
+{
+    if (!io || !io->read || !io->write || !io->delay_us) return GBT_UART_ARGUMENT;
+    uint32_t cmd = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR);
+    if (cmd == 0xffffffffu) return GBT_UART_IO;
+    unsigned was_forced = !!(cmd & GBT_GCC_RCG_CMD_ROOT_EN);
+
+    if (!was_forced) {
+        io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR,
+                  GBT_GCC_RCG_CMD_ROOT_EN);
+        unsigned root_ready = 0u;
+        for (unsigned i = 0u; i < 500u; i++) {
+            uint32_t c = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR);
+            if (c == 0xffffffffu) {
+                io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR, 0u);
+                return GBT_UART_IO;
+            }
+            if (!(c & GBT_GCC_RCG_CMD_ROOT_OFF)) {
+                root_ready = 1u;
+                break;
+            }
+            io->delay_us(io->context, 1u);
+        }
+        if (!root_ready) {
+            io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR, 0u);
+            return GBT_UART_TIMEOUT;
+        }
+    }
+
+    io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_M, reg_m);
+    io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_N, reg_n);
+    io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_D, reg_d);
+
+    uint32_t next_cfg = cfg_val;
+    if (!raw_cfg_write) {
+        uint32_t cur_cfg = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CFG_RCGR);
+        if (cur_cfg == 0xffffffffu) {
+            if (!was_forced) {
+                io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR, 0u);
+            }
+            return GBT_UART_IO;
+        }
+        next_cfg = (cur_cfg & ~GBT_GCC_RCG_CFG_MASK) | (cfg_val & GBT_GCC_RCG_CFG_MASK);
+    }
+    io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CFG_RCGR, next_cfg);
+
+    io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR,
+              GBT_GCC_RCG_CMD_ROOT_EN | GBT_GCC_RCG_CMD_UPDATE);
+
+    unsigned updated = 0u;
+    for (unsigned i = 0u; i < 500u; i++) {
+        uint32_t c = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR);
+        if (c == 0xffffffffu) {
+            if (!was_forced) {
+                io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR, 0u);
+            }
+            return GBT_UART_IO;
+        }
+        if (!(c & GBT_GCC_RCG_CMD_UPDATE)) {
+            updated = 1u;
+            break;
+        }
+        io->delay_us(io->context, 1u);
+    }
+
+    if (!was_forced) {
+        io->write(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR, 0u);
+    }
+    return updated ? GBT_UART_OK : GBT_UART_TIMEOUT;
+}
+
+/* Program gcc_qupv3_wrap2_s6_clk_src to an exact SM8650 table rate (e.g. 7.3728 MHz / 51.2 MHz). */
+static inline int gbt_gcc_set_se6_rate(const struct gbt_uart_io *io,
+    struct gbt_uart_state *s, struct gbt_hw_bringup_state *b, uint32_t target_hz)
+{
+    if (!io || !s || !b || !io->read || !io->write || !io->delay_us) return GBT_UART_ARGUMENT;
+
+    if (s->gcc_dfs_enabled) {
+        for (unsigned l = 0u; l < GBT_GCC_DFS_MAX_LEVELS; l++) {
+            if (s->dfs_rates[l] == target_hz) {
+                if (s->se_probed) {
+                    io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CLK_SEL,
+                              l & GBT_GENI_CLK_SEL_MASK);
+                }
+                b->active_dfs_level = l;
+                b->active_se_clk_hz = target_hz;
+                s->gcc_dfs_level = l;
+                s->inferred_ser_clk_hz = target_hz;
+                return GBT_UART_OK;
+            }
+        }
+        return GBT_UART_BAUD;
+    }
+
+    uint32_t src = 0u, cfg_bits = 0u, reg_m = 0u, reg_n = 0u, reg_d = 0u;
+    int err = gbt_gcc_rcg_config_for_hz(target_hz, &src, &cfg_bits, &reg_m, &reg_n, &reg_d);
+    if (err != GBT_UART_OK) return err;
+
+    if (src != GBT_GCC_RCG_SRC_BI_TCXO) {
+        uint32_t gpll0 = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_GPLL0_MODE);
+        if (gpll0 == 0xffffffffu ||
+            !(gpll0 & (GBT_GCC_PLL_LOCK_DET | GBT_GCC_PLL_ACTIVE_FLAG))) {
+            return GBT_UART_CLOCK_OFF;
+        }
+    }
+
+    if (!b->gcc_rcg_modified) {
+        b->orig_cmd_rcgr = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CMD_RCGR);
+        b->orig_cfg_rcgr = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CFG_RCGR);
+        b->orig_rcg_m = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_M);
+        b->orig_rcg_n = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_N);
+        b->orig_rcg_d = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_D);
+        if (b->orig_cmd_rcgr == 0xffffffffu || b->orig_cfg_rcgr == 0xffffffffu)
+            return GBT_UART_IO;
+    }
+
+    err = gbt_gcc_rcg_write_and_update(io, cfg_bits, reg_m, reg_n, reg_d, 0u);
+    if (err != GBT_UART_OK) return err;
+
+    uint32_t rb_cfg = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CFG_RCGR);
+    uint32_t rb_m = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_M);
+    uint32_t rb_n = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_N);
+    uint32_t rb_hz = gbt_gcc_decode_rcg_hz(rb_cfg, rb_m, rb_n);
+    b->gcc_rcg_modified = 1u;
+    if (rb_hz != target_hz) return GBT_UART_IO;
+
+    b->active_se_clk_hz = target_hz;
+    s->gcc_cfg_rcgr = rb_cfg;
+    s->gcc_rcg_m = rb_m;
+    s->gcc_rcg_n = rb_n;
+    s->gcc_rcg_d = reg_d;
+    s->inferred_ser_clk_hz = target_hz;
+    return GBT_UART_OK;
+}
+
+/* Opt-in GCC wrap2_s6 enable: requires wrap2 m_ahb & s_ahb already ON, configures RCG2
+ * rate (when non-DFS), votes APCS_VOTE2 BIT(10), and waits for SE6_CBCR CLK_OFF == 0. */
+static inline int gbt_hw_enable_gcc_se6(const struct gbt_uart_io *io,
+    struct gbt_uart_state *s, struct gbt_hw_bringup_state *b, uint32_t init_clk_hz)
+{
+    if (!io || !s || !b || !io->read || !io->write || !io->delay_us) return GBT_UART_ARGUMENT;
+    if (!s->m_ahb_on || !s->s_ahb_on) return GBT_UART_CLOCK_OFF;
+
+    b->orig_vote2 = s->gcc_vote2;
+    b->gcc_dfs_active = s->gcc_dfs_enabled;
+    b->gcc_configured = 1u;
+
+    if (!s->gcc_dfs_enabled && init_clk_hz != 0u && s->inferred_ser_clk_hz != init_clk_hz) {
+        int rerr = gbt_gcc_set_se6_rate(io, s, b, init_clk_hz);
+        if (rerr != GBT_UART_OK) return rerr;
+    } else if (!s->gcc_dfs_enabled) {
+        b->active_se_clk_hz = s->inferred_ser_clk_hz;
+    }
+
+    if (!s->se6_on) {
+        uint32_t vote2 = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_VOTE2);
+        if (vote2 == 0xffffffffu) return GBT_UART_IO;
+        if (!(vote2 & GBT_GCC_VOTE2_S6_BIT)) {
+            io->write(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_VOTE2,
+                      vote2 | GBT_GCC_VOTE2_S6_BIT);
+            b->gcc_voted_by_us = 1u;
+        }
+        unsigned on = 0u;
+        for (unsigned i = 0u; i < 500u; i++) {
+            uint32_t cbcr = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_WRAP2_S6_CBCR);
+            if (cbcr == 0xffffffffu) return GBT_UART_IO;
+            if (gbt_gcc_se_clock_on(cbcr)) {
+                s->gcc_se6 = cbcr;
+                s->se6_on = 1u;
+                on = 1u;
+                break;
+            }
+            io->delay_us(io->context, 1u);
+        }
+        if (!on) {
+            if (b->gcc_voted_by_us) {
+                uint32_t cur = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_VOTE2);
+                if (cur != 0xffffffffu) {
+                    io->write(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_VOTE2,
+                              cur & ~GBT_GCC_VOTE2_S6_BIT);
+                }
+                b->gcc_voted_by_us = 0u;
+            }
+            return GBT_UART_TIMEOUT;
+        }
+    }
+
+    s->clocks_on = s->m_ahb_on && s->s_ahb_on && s->se6_on;
+    return GBT_UART_OK;
+}
+
+/* Opt-in TLMM GPIO 24..27 active HS-UART pinmux (runtime.dts qupv3_se14_cts/rts/tx/rx). */
+static inline int gbt_hw_enable_uart_pinmux(const struct gbt_uart_io *io,
+    struct gbt_hw_bringup_state *b)
+{
+    static const unsigned spaces[4] = {
+        GBT_SPACE_GPIO_CTS, GBT_SPACE_GPIO_RTS, GBT_SPACE_GPIO_TX, GBT_SPACE_GPIO_RX
+    };
+    static const uint32_t active_cfgs[4] = {
+        GBT_TLMM_UART_CTS_ACTIVE_CFG, GBT_TLMM_UART_RTS_ACTIVE_CFG,
+        GBT_TLMM_UART_TX_ACTIVE_CFG,  GBT_TLMM_UART_RX_ACTIVE_CFG
+    };
+    if (!io || !b || !io->read || !io->write) return GBT_UART_ARGUMENT;
+
+    for (unsigned i = 0u; i < 4u; i++) {
+        uint32_t cfg = io->read(io->context, spaces[i], GBT_TLMM_CFG_OFF);
+        if (cfg == 0xffffffffu) return GBT_UART_IO;
+        b->orig_uart_cfg[i] = cfg;
+    }
+
+    for (unsigned i = 0u; i < 4u; i++) {
+        uint32_t next = (b->orig_uart_cfg[i] & ~GBT_TLMM_CFG_LOW_MASK) | active_cfgs[i];
+        io->write(io->context, spaces[i], GBT_TLMM_CFG_OFF, next);
+    }
+    b->pinmux_configured = 1u;
+
+    for (unsigned i = 0u; i < 4u; i++) {
+        uint32_t rb = io->read(io->context, spaces[i], GBT_TLMM_CFG_OFF);
+        unsigned mux = (rb >> GBT_TLMM_MUX_SHIFT) & GBT_TLMM_MUX_MASK;
+        if (rb == 0xffffffffu || mux != GBT_GPIO_UART_MUX) {
+            for (unsigned j = 0u; j < 4u; j++) {
+                io->write(io->context, spaces[j], GBT_TLMM_CFG_OFF, b->orig_uart_cfg[j]);
+            }
+            b->pinmux_configured = 0u;
+            return GBT_UART_PINMUX;
+        }
+    }
+    return GBT_UART_OK;
+}
+
+/* Opt-in safe GPIO 17 (BT_EN, active-high) assertion with shared WCN7850 rail verification.
+ * NEVER touches GPIO 16 (WL_EN) or GPIO 18 (SW_CTRL). Refuses to toggle BT_EN unless
+ * WL_EN output-high AND SW_CTRL input-high confirm shared UEFI WCN7850 rails are live. */
+static inline int gbt_hw_bt_en_assert_safe(const struct gbt_uart_io *io,
+    const struct gbt_uart_state *s, struct gbt_hw_bringup_state *b,
+    void (*sleep_ms)(void *, unsigned), void *sleep_ctx, unsigned allow_toggle)
+{
+    if (!io || !s || !b || !io->read || !io->write) return GBT_UART_ARGUMENT;
+    unsigned bt_en_high = (s->bt_en.oe && s->bt_en.out_level) || s->bt_en.in_level;
+    if (bt_en_high) {
+        b->bt_en_was_high = 1u;
+        b->post_bt_en_sw_ctrl = s->sw_ctrl.in_level;
+        return GBT_UART_OK;
+    }
+    if (!allow_toggle) return GBT_UART_POWER_OFF;
+
+    unsigned wl_en_high = (s->wl_en.oe && s->wl_en.out_level);
+    unsigned sw_ctrl_high = s->sw_ctrl.in_level;
+    if (!wl_en_high || !sw_ctrl_high) {
+        b->bt_en_refused_unpowered = 1u;
+        return GBT_UART_POWER_OFF;
+    }
+    if (s->bt_en.cfg == 0xffffffffu || s->bt_en.io == 0xffffffffu) return GBT_UART_IO;
+
+    b->orig_bt_en_cfg = s->bt_en.cfg;
+    b->orig_bt_en_io = s->bt_en.io;
+
+    /* Clean low settle before rising edge, matching btpower.c / hci_qca.c. */
+    uint32_t io_low = b->orig_bt_en_io & ~GBT_TLMM_IO_OUT_BIT;
+    uint32_t cfg_low = (b->orig_bt_en_cfg & ~GBT_TLMM_CFG_LOW_MASK) | GBT_TLMM_BT_EN_LOW_CFG;
+    io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_IO_OFF, io_low);
+    io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_CFG_OFF, cfg_low);
+    b->bt_en_pulsed = 1u;
+    gbt_hw_sleep_ms(io, sleep_ms, sleep_ctx, GBT_BT_EN_LOW_SETTLE_MS);
+
+    /* Assert BT_EN active-high and wait >= 150 ms (160 ms) for WCN7850 ROM boot. */
+    uint32_t io_high = io_low | GBT_TLMM_IO_OUT_BIT;
+    uint32_t cfg_high = (b->orig_bt_en_cfg & ~GBT_TLMM_CFG_LOW_MASK) | GBT_TLMM_BT_EN_HIGH_CFG;
+    io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_IO_OFF, io_high);
+    io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_CFG_OFF, cfg_high);
+    gbt_hw_sleep_ms(io, sleep_ms, sleep_ctx, GBT_BT_EN_BOOT_WAIT_MS);
+
+    uint32_t bt_io_rb = io->read(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_IO_OFF);
+    uint32_t sw_io_rb = io->read(io->context, GBT_SPACE_GPIO_SW_CTRL, GBT_TLMM_IO_OFF);
+    if (sw_io_rb != 0xffffffffu) b->post_bt_en_sw_ctrl = !!(sw_io_rb & GBT_TLMM_IO_IN_BIT);
+    if (bt_io_rb == 0xffffffffu || !(bt_io_rb & GBT_TLMM_IO_OUT_BIT)) return GBT_UART_IO;
+    return GBT_UART_OK;
+}
+
+/* Unconditionally restore BT_EN (if pulsed), GPIO 24..27 pinmux, and GCC SE6 vote/RCG2. */
+static inline void gbt_hw_restore_all(const struct gbt_uart_io *io,
+    struct gbt_hw_bringup_state *b, void (*sleep_ms)(void *, unsigned), void *sleep_ctx)
+{
+    if (!io || !b || !io->read || !io->write) return;
+
+    if (b->bt_en_pulsed) {
+        io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_IO_OFF,
+                  b->orig_bt_en_io & ~GBT_TLMM_IO_OUT_BIT);
+        io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_CFG_OFF, b->orig_bt_en_cfg);
+        io->write(io->context, GBT_SPACE_GPIO_BT_EN, GBT_TLMM_IO_OFF, b->orig_bt_en_io);
+        b->bt_en_pulsed = 0u;
+        gbt_hw_sleep_ms(io, sleep_ms, sleep_ctx, GBT_BT_EN_OFF_SETTLE_MS);
+    }
+
+    if (b->pinmux_configured) {
+        static const unsigned spaces[4] = {
+            GBT_SPACE_GPIO_CTS, GBT_SPACE_GPIO_RTS, GBT_SPACE_GPIO_TX, GBT_SPACE_GPIO_RX
+        };
+        for (unsigned i = 0u; i < 4u; i++) {
+            io->write(io->context, spaces[i], GBT_TLMM_CFG_OFF, b->orig_uart_cfg[i]);
+        }
+        b->pinmux_configured = 0u;
+    }
+
+    if (b->gcc_configured) {
+        if (b->gcc_voted_by_us) {
+            uint32_t cur = io->read(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_VOTE2);
+            if (cur != 0xffffffffu) {
+                io->write(io->context, GBT_SPACE_GCC, GBT_GCC_APCS_VOTE2,
+                          cur & ~GBT_GCC_VOTE2_S6_BIT);
+            }
+            if (io->delay_us) io->delay_us(io->context, 10u);
+            b->gcc_voted_by_us = 0u;
+        }
+        if (b->gcc_rcg_modified && !b->gcc_dfs_active) {
+            (void)gbt_gcc_rcg_write_and_update(io, b->orig_cfg_rcgr,
+                b->orig_rcg_m, b->orig_rcg_n, b->orig_rcg_d, 1u);
+            b->gcc_rcg_modified = 0u;
+        }
+        b->gcc_configured = 0u;
+    }
+}
+
 static inline int gbt_uart_abort_seq(const struct gbt_uart_io *io,
     unsigned ctrl_reg, unsigned active_mask, unsigned irq_clear_reg)
 {
@@ -559,7 +1122,18 @@ static inline int gbt_uart_set_baud(const struct gbt_uart_io *io, struct gbt_uar
     uint32_t div = 0u;
     const struct gbt_baud_entry *entry = gbt_baud_lookup(baud);
 
-    if (io->set_ser_clk_hz && entry) {
+    if (s->gcc_dfs_enabled) {
+        unsigned dfs_lvl = 0u;
+        int dce = gbt_gcc_find_dfs_level_for_baud(s, baud, os, &dfs_lvl, &clk_hz, &div);
+        if (dce != GBT_UART_OK) {
+            s->error = dce;
+            return dce;
+        }
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CLK_SEL,
+                  dfs_lvl & GBT_GENI_CLK_SEL_MASK);
+        s->gcc_dfs_level = dfs_lvl;
+        s->inferred_ser_clk_hz = clk_hz;
+    } else if (io->set_ser_clk_hz && entry) {
         uint32_t req_hz = (os == 16u) ? entry->ser_clk_os16_hz : entry->ser_clk_os32_hz;
         if (io->set_ser_clk_hz(io->context, req_hz) == 0) {
             clk_hz = req_hz;
@@ -629,6 +1203,27 @@ static inline int gbt_uart_init_fifo(const struct gbt_uart_io *io, struct gbt_ua
     s->orig_rx_cfg = s->rx_trans_cfg;
     s->orig_m_clk = s->ser_m_clk_cfg;
     s->orig_s_clk = s->ser_s_clk_cfg;
+    s->orig_cgc_ctrl = io->read(io->context, GBT_SPACE_UART_SE, GBT_GENI_CGC_CTRL);
+    s->orig_dma_gen_cfg = io->read(io->context, GBT_SPACE_UART_SE, GBT_SE_DMA_GENERAL_CFG);
+    s->orig_output_ctrl = io->read(io->context, GBT_SPACE_UART_SE, GBT_GENI_OUTPUT_CTRL);
+    s->orig_clk_sel = io->read(io->context, GBT_SPACE_UART_SE, GBT_GENI_CLK_SEL);
+
+    /* Cold-start geni_se_io_init() + 10 us pad-output settle (qcom-geni-se.c / msm_geni_serial.c). */
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_GSI_EVENT_EN, 0u);
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_IRQ_EN, 0u);
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_DMA_TX_IRQ_CLR, 0xffffffffu);
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_DMA_RX_IRQ_CLR, 0xffffffffu);
+    if (s->orig_cgc_ctrl != 0xffffffffu) {
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CGC_CTRL,
+                  s->orig_cgc_ctrl | GBT_GENI_CGC_DEFAULT);
+    }
+    if (s->orig_dma_gen_cfg != 0xffffffffu) {
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_DMA_GENERAL_CFG,
+                  s->orig_dma_gen_cfg | GBT_SE_DMA_GEN_CFG_DEFAULT);
+    }
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_OUTPUT_CTRL, GBT_GENI_OUTPUT_CTRL_DEFAULT);
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_FORCE_DEFAULT, GBT_GENI_FORCE_DEFAULT_BIT);
+    io->delay_us(io->context, 10u);
 
     /* Put RFR in manual not-ready while reconfiguring framing and clock dividers. */
     io->write(io->context, GBT_SPACE_UART_SE, GBT_UART_MANUAL_RFR,
@@ -668,6 +1263,14 @@ static inline int gbt_uart_init_fifo(const struct gbt_uart_io *io, struct gbt_ua
         io->write(io->context, GBT_SPACE_UART_SE, GBT_UART_TX_TRANS_CFG, s->orig_tx_cfg);
         io->write(io->context, GBT_SPACE_UART_SE, GBT_UART_RX_TRANS_CFG, s->orig_rx_cfg);
         io->write(io->context, GBT_SPACE_UART_SE, GBT_UART_MANUAL_RFR, s->orig_manual_rfr);
+        if (s->orig_output_ctrl != 0xffffffffu)
+            io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_OUTPUT_CTRL, s->orig_output_ctrl);
+        if (s->orig_cgc_ctrl != 0xffffffffu)
+            io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CGC_CTRL, s->orig_cgc_ctrl);
+        if (s->orig_dma_gen_cfg != 0xffffffffu)
+            io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_DMA_GENERAL_CFG, s->orig_dma_gen_cfg);
+        if (s->gcc_dfs_enabled && s->orig_clk_sel != 0xffffffffu)
+            io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CLK_SEL, s->orig_clk_sel);
         return err;
     }
 
@@ -868,6 +1471,7 @@ static inline int gbt_uart_shutdown(const struct gbt_uart_io *io, struct gbt_uar
                                 GBT_GENI_M_IRQ_CLEAR);
     int es = gbt_uart_abort_seq(io, GBT_GENI_S_CMD_CTRL, GBT_GENI_S_CMD_ACTIVE,
                                 GBT_GENI_S_IRQ_CLEAR);
+    io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_FORCE_DEFAULT, GBT_GENI_FORCE_DEFAULT_BIT);
     io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_M_IRQ_EN, 0u);
     io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_S_IRQ_EN, 0u);
     io->write(io->context, GBT_SPACE_UART_SE, GBT_UART_TX_TRANS_CFG, s->orig_tx_cfg);
@@ -875,6 +1479,14 @@ static inline int gbt_uart_shutdown(const struct gbt_uart_io *io, struct gbt_uar
     io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_SER_M_CLK_CFG, s->orig_m_clk);
     io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_SER_S_CLK_CFG, s->orig_s_clk);
     io->write(io->context, GBT_SPACE_UART_SE, GBT_UART_MANUAL_RFR, s->orig_manual_rfr);
+    if (s->orig_output_ctrl != 0xffffffffu)
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_OUTPUT_CTRL, s->orig_output_ctrl);
+    if (s->orig_cgc_ctrl != 0xffffffffu)
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CGC_CTRL, s->orig_cgc_ctrl);
+    if (s->orig_dma_gen_cfg != 0xffffffffu)
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_SE_DMA_GENERAL_CFG, s->orig_dma_gen_cfg);
+    if (s->gcc_dfs_enabled && s->orig_clk_sel != 0xffffffffu)
+        io->write(io->context, GBT_SPACE_UART_SE, GBT_GENI_CLK_SEL, s->orig_clk_sel);
     s->initialized = 0u;
     s->rx_stash_pos = 0u;
     s->rx_stash_len = 0u;

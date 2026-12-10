@@ -1,5 +1,7 @@
-/* Audio evidence queries & read-only QUPv3 I2C4 (0x0099c000) SIA9177 status probe.
- * Zero boot-time MMIO, zero device writes, no DSP load or resource takeover.
+/* Audio evidence queries, read-only QUPv3 I2C4 (0x0099c000) SIA9177 status
+ * probe (audio.status/audio.map: writes=0), and opt-in live dual SIA9177
+ * chip-ID prober (audio.amp.probe: requires giulia_debug=1 giulia_audio_probe=1).
+ * Zero boot-time MMIO, zero automatic writes, no DSP load or resource takeover.
  */
 #ifndef GIULIA_AUDIO_SIA9177_H
 #include "giulia_audio_sia9177.h"
@@ -29,6 +31,19 @@ static uint32_t gaudio_mmio_read32(vm_offset_t base, uint32_t offset)
     uint32_t v = *(volatile uint32_t *)addr;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return v;
+#endif
+}
+
+static void gaudio_mmio_write32(vm_offset_t base, uint32_t offset, uint32_t v)
+{
+    vm_offset_t addr = base + (vm_offset_t)offset;
+#if defined(__aarch64__)
+    /* Non-writeback str for Gunyah EL2 ESR.ISV=1 MMIO traps. */
+    __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(addr) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    *(volatile uint32_t *)addr = v;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 }
 
@@ -121,6 +136,113 @@ static void gaudio_print_sia9177_probe(void)
         printf("%s\n", detail);
     }
 }
+
+/* Whitelisted MMIO writer used ONLY by double-opt-in audio.amp.probe.
+ * Never writable from audio.status / audio.map (which use read-only io table).
+ */
+static int gaudio_i2c4_write32(void *cookie, unsigned space, uint32_t offset, uint32_t value)
+{
+    (void)cookie;
+    if ((offset & 3u) != 0u) {
+        return GSIA9177_EINVAL;
+    }
+    if (space == GSIA9177_SPACE_GCC) {
+        if (offset != GSIA9177_GCC_APCS_VOTE1 &&
+            offset != GSIA9177_GCC_I2C_S7_CMD_RCGR &&
+            offset != GSIA9177_GCC_I2C_S7_CFG_RCGR) {
+            return GSIA9177_EINVAL;
+        }
+        if (!gaudio_i2c4_mmio.gcc) {
+            gaudio_i2c4_mmio.gcc = ml_io_map((vm_offset_t)GSIA9177_GCC_PHYS, GSIA9177_GCC_SIZE);
+        }
+        if (!gaudio_i2c4_mmio.gcc) {
+            return GSIA9177_EIO;
+        }
+        gaudio_mmio_write32(gaudio_i2c4_mmio.gcc, offset, value);
+        return GSIA9177_OK;
+    }
+    if (space == GSIA9177_SPACE_I2C4) {
+        if (offset >= GSIA9177_I2C4_SIZE) {
+            return GSIA9177_EINVAL;
+        }
+        if (!gaudio_i2c4_mmio.i2c4) {
+            gaudio_i2c4_mmio.i2c4 = ml_io_map((vm_offset_t)GSIA9177_I2C4_PHYS, GSIA9177_I2C4_SIZE);
+        }
+        if (!gaudio_i2c4_mmio.i2c4) {
+            return GSIA9177_EIO;
+        }
+        gaudio_mmio_write32(gaudio_i2c4_mmio.i2c4, offset, value);
+        return GSIA9177_OK;
+    }
+    if (space == GSIA9177_SPACE_TLMM) {
+        unsigned gpio = offset / GSIA9177_TLMM_STRIDE;
+        uint32_t pin_off = offset % GSIA9177_TLMM_STRIDE;
+        if (gpio != GSIA9177_GPIO_SDA && gpio != GSIA9177_GPIO_SCL &&
+            gpio != GSIA9177_GPIO_RST_LEFT && gpio != GSIA9177_GPIO_RST_RIGHT) {
+            return GSIA9177_EINVAL;
+        }
+        if (pin_off != GSIA9177_TLMM_CFG_OFF && pin_off != GSIA9177_TLMM_IO_OFF) {
+            return GSIA9177_EINVAL;
+        }
+        vm_offset_t base = gaudio_tlmm_pin_base(gpio);
+        if (!base) {
+            return GSIA9177_EIO;
+        }
+        gaudio_mmio_write32(base, pin_off, value);
+        return GSIA9177_OK;
+    }
+    return GSIA9177_EINVAL;
+}
+
+static int gaudio_i2c4_delay_us(void *cookie, uint32_t us)
+{
+    (void)cookie;
+    if (us > GSIA9177_LIVE_MAX_TIMEOUT_US) {
+        us = GSIA9177_LIVE_MAX_TIMEOUT_US;
+    }
+    delay((int)us);
+    return GSIA9177_OK;
+}
+
+static int gaudio_amp_probe_opted_in(void)
+{
+    int debug_en = 0;
+    int probe_en = 0;
+    PE_parse_boot_argn("giulia_debug", &debug_en, sizeof(debug_en));
+    PE_parse_boot_argn("giulia_audio_probe", &probe_en, sizeof(probe_en));
+    return debug_en == 1 && probe_en == 1;
+}
+
+static void gaudio_run_amp_probe(void)
+{
+    static const struct gsia9177_live_io live_io = {
+        NULL, gaudio_i2c4_read32, gaudio_i2c4_write32, gaudio_i2c4_delay_us
+    };
+    struct gsia9177_live_probe_cfg cfg;
+    struct gsia9177_live_probe_result res;
+    char line[512];
+
+    if (!gaudio_amp_probe_opted_in()) {
+        printf("GIULIA AUDIO: amp.probe disabled; requires giulia_debug=1 giulia_audio_probe=1 writes=0\n");
+        return;
+    }
+    gsia9177_live_default_cfg(&cfg);
+    cfg.use_400khz = 0u; /* conservative 100 kHz I2C Hub timing */
+    cfg.allow_reset_release = 1u; /* zero GPIO 173/178 writes if already 0; reversible release if 1 */
+    cfg.restore_state = 1u;
+    (void)gsia9177_live_probe_amps(&live_io, &cfg, &res);
+    if (gsia9177_format_live_probe(&res, line, sizeof(line)) > 0u) {
+        printf("%s\n", line);
+    }
+    printf("GIULIA AUDIO: amp.probe_detail clk_voted(s_ahb=%u,core=%u,s7=%u,rcg=%u) s7_cbcr=0x%x->0x%x vote1=0x%x->0x%x pinmux_chg=%u rst_rel_mask=0x%x l_reg=0x%x l_en=0x%x r_reg=0x%x r_en=0x%x\n",
+        (unsigned)res.clk_voted_s_ahb, (unsigned)res.clk_voted_core,
+        (unsigned)res.clk_voted_s7, (unsigned)res.clk_cfg_changed,
+        (unsigned)res.s7_cbcr_before, (unsigned)res.s7_cbcr_after,
+        (unsigned)res.vote1_before, (unsigned)res.vote1_after,
+        (unsigned)res.pinmux_changed, (unsigned)res.rst_released_mask,
+        (unsigned)res.ch[0].int_reg, (unsigned)res.ch[0].int_en,
+        (unsigned)res.ch[1].int_reg, (unsigned)res.ch[1].int_en);
+}
 #else
 static void gaudio_print_sia9177_probe(void)
 {
@@ -129,11 +251,20 @@ static void gaudio_print_sia9177_probe(void)
         (unsigned)GSIA9177_ADDR_RIGHT, (unsigned)GSIA9177_GPIO_RST_LEFT,
         (unsigned)GSIA9177_GPIO_RST_RIGHT, (unsigned)GSIA9177_GPIO_WCD939X_RST);
 }
+
+static void gaudio_run_amp_probe(void)
+{
+    printf("GIULIA AUDIO: amp.probe disabled; requires giulia_debug=1 giulia_audio_probe=1 (offline) writes=0\n");
+}
 #endif
 
 static int gaudio_command(const char *cmd)
 {
     if (cmd && giulia_audio_runtime_command(cmd)) {
+        return 1;
+    }
+    if (cmd && !strcmp(cmd, "audio.amp.probe")) {
+        gaudio_run_amp_probe();
         return 1;
     }
     if (!cmd || (strcmp(cmd, "audio.status") && strcmp(cmd, "audio.map"))) {

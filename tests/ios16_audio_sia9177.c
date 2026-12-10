@@ -506,6 +506,499 @@ static void test_pinmux_clk_formatter(void)
     assert(strstr(buf, "report=null writes=0") != NULL);
 }
 
+/* Stateful SM8650 QUPv3 I2C Hub SE7 + GCC + TLMM + Dual SIA9177 hardware model */
+struct mock_live_hw {
+    uint32_t gcc_s_ahb;
+    uint32_t gcc_core;
+    uint32_t gcc_s7;
+    uint32_t gcc_s7_cmd;
+    uint32_t gcc_s7_cfg;
+    uint32_t gcc_vote1;
+    uint32_t tlmm_cfg[256];
+    uint32_t tlmm_io[256];
+    uint32_t se_status;
+    uint32_t se_fw_rev;
+    uint32_t se_if_disable;
+    uint32_t se_hw_param0;
+    uint32_t se_dma_mode;
+    uint32_t se_dma_debug0;
+    uint32_t se_dma_tx_len;
+    uint32_t se_dma_rx_len;
+    uint32_t se_ser_m_clk;
+    uint32_t se_scl_counters;
+    uint32_t se_output_ctrl;
+    uint32_t se_cgc_ctrl;
+    uint32_t se_m_irq_status;
+    uint32_t se_m_irq_en;
+    uint32_t se_irq_en;
+    uint32_t se_tx_trans_len;
+    uint32_t se_rx_trans_len;
+    uint32_t se_m_cmd0;
+    uint32_t se_rx_fifo_word;
+    uint32_t se_rx_fifo_words;
+    uint32_t se_ios;
+    uint32_t se_tx_packing0;
+    uint32_t se_tx_packing1;
+    uint32_t se_rx_packing0;
+    uint32_t se_rx_packing1;
+    uint16_t amp_regs[2][256];
+    uint8_t cur_addr;
+    uint8_t cur_reg;
+    unsigned phase1_pending_tx;
+    unsigned force_s7_stuck_off;
+    unsigned force_nack_mask;    /* bit 0=L, bit 1=R */
+    unsigned force_timeout_mask; /* bit 0=L, bit 1=R */
+    unsigned force_arb_lost;
+    unsigned force_ios_low_on_abort;
+    unsigned se_accesses;
+    unsigned se_clk_sel_writes;
+    unsigned stop_on_bus_cmds;
+    unsigned rst_gpio_writes[2];
+    unsigned delay_calls;
+    uint32_t last_delay_us;
+};
+
+static void mock_live_hw_init(struct mock_live_hw *hw)
+{
+    memset(hw, 0, sizeof(*hw));
+    /* Wave 5 live Ace 5 cold-boot state: s_ahb=1, core=1, s7=0! */
+    hw->gcc_s_ahb = GSIA9177_CBCR_CLK_OFF | GSIA9177_CBCR_HW_CTL;
+    hw->gcc_core = GSIA9177_CBCR_CLK_ENABLE;
+    hw->gcc_s7 = GSIA9177_CBCR_CLK_OFF;
+    hw->gcc_s7_cmd = GSIA9177_RCG_CMD_ROOT_OFF;
+    hw->gcc_s7_cfg = 0x00000000u; /* needs BI_TCXO + HW_CLK_CTRL setup */
+    hw->gcc_vote1 = GSIA9177_GCC_VOTE_S_AHB_BIT | GSIA9177_GCC_VOTE_CORE_BIT;
+
+    /* Sleep-state GPIO 78/79 (func 0) -> forces live prober to mux & restore. */
+    hw->tlmm_cfg[GSIA9177_GPIO_SDA] = 0x00000000u;
+    hw->tlmm_io[GSIA9177_GPIO_SDA] = 0x1u;
+    hw->tlmm_cfg[GSIA9177_GPIO_SCL] = 0x00000000u;
+    hw->tlmm_io[GSIA9177_GPIO_SCL] = 0x1u;
+
+    /* Wave 5 observed rst_l=0, rst_r=0 (already out of active-high reset). */
+    hw->tlmm_cfg[GSIA9177_GPIO_RST_LEFT] = GSIA9177_TLMM_EGPIO_PRESENT | GSIA9177_TLMM_EGPIO_ENABLE;
+    hw->tlmm_io[GSIA9177_GPIO_RST_LEFT] = 0x0u;
+    hw->tlmm_cfg[GSIA9177_GPIO_RST_RIGHT] = GSIA9177_TLMM_EGPIO_PRESENT | GSIA9177_TLMM_EGPIO_ENABLE;
+    hw->tlmm_io[GSIA9177_GPIO_RST_RIGHT] = 0x0u;
+
+    /* I2C Hub SE7 (0x0099c000): proto=3 (I2C), HW_PARAM_0=0 (fixed 16 depth). */
+    hw->se_fw_rev = (GSIA9177_GENI_PROTO_I2C << GSIA9177_GENI_PROTO_SHFT) | 0x02000003u;
+    hw->se_if_disable = 0u;
+    hw->se_hw_param0 = 0u;
+    hw->se_ios = GSIA9177_GENI_IOS_IDLE_HIGH;
+    hw->se_ser_m_clk = 0x00000000u;
+    hw->se_scl_counters = 0x00000000u;
+    hw->se_output_ctrl = 0x00000000u;
+
+    /* Left = Rev C (0x58a1), Right = Rev B (0x5890), zero faults. */
+    hw->amp_regs[0][GSIA9177_REG_CHIP_ID] = 0x58a1u;
+    hw->amp_regs[0][GSIA9177_REG_INT_STAT] = 0x0000u;
+    hw->amp_regs[0][GSIA9177_REG_INT_REG] = 0x0000u;
+    hw->amp_regs[0][GSIA9177_REG_INT_EN] = 0x006du;
+    hw->amp_regs[1][GSIA9177_REG_CHIP_ID] = 0x5890u;
+    hw->amp_regs[1][GSIA9177_REG_INT_STAT] = 0x0000u;
+    hw->amp_regs[1][GSIA9177_REG_INT_REG] = 0x0000u;
+    hw->amp_regs[1][GSIA9177_REG_INT_EN] = 0x006du;
+}
+
+static int mock_live_hw_s7_on(const struct mock_live_hw *hw)
+{
+    return (hw->gcc_s7 & GSIA9177_CBCR_CLK_OFF) == 0u;
+}
+
+static int mock_live_read32(void *cookie, unsigned space, uint32_t offset, uint32_t *val)
+{
+    struct mock_live_hw *hw = (struct mock_live_hw *)cookie;
+    if (space == GSIA9177_SPACE_GCC) {
+        switch (offset) {
+        case GSIA9177_GCC_I2C_S_AHB_CBCR:  *val = hw->gcc_s_ahb; return 0;
+        case GSIA9177_GCC_I2C_CORE_CBCR:   *val = hw->gcc_core; return 0;
+        case GSIA9177_GCC_I2C_S7_CBCR:     *val = hw->gcc_s7; return 0;
+        case GSIA9177_GCC_I2C_S7_CMD_RCGR:
+            *val = hw->gcc_s7_cmd;
+            hw->gcc_s7_cmd &= ~GSIA9177_RCG_CMD_UPDATE;
+            return 0;
+        case GSIA9177_GCC_I2C_S7_CFG_RCGR: *val = hw->gcc_s7_cfg; return 0;
+        case GSIA9177_GCC_APCS_VOTE1:      *val = hw->gcc_vote1; return 0;
+        default: return -1;
+        }
+    }
+    if (space == GSIA9177_SPACE_TLMM) {
+        unsigned gpio = offset / GSIA9177_TLMM_STRIDE;
+        uint32_t pin_off = offset % GSIA9177_TLMM_STRIDE;
+        assert(gpio < 256u);
+        if (pin_off == GSIA9177_TLMM_CFG_OFF) { *val = hw->tlmm_cfg[gpio]; return 0; }
+        if (pin_off == GSIA9177_TLMM_IO_OFF)  { *val = hw->tlmm_io[gpio];  return 0; }
+        return -1;
+    }
+    if (space == GSIA9177_SPACE_I2C4) {
+        /* Accessing SE7 while s7 clock is off would bus-fault on SM8650! */
+        assert(mock_live_hw_s7_on(hw));
+        hw->se_accesses++;
+        switch (offset) {
+        case GSIA9177_GENI_STATUS:           *val = hw->se_status; return 0;
+        case GSIA9177_GENI_SER_M_CLK_CFG:    *val = hw->se_ser_m_clk; return 0;
+        case GSIA9177_GENI_IF_DISABLE_RO:    *val = hw->se_if_disable; return 0;
+        case GSIA9177_GENI_FW_REV_RO:        *val = hw->se_fw_rev; return 0;
+        case GSIA9177_GENI_DMA_MODE_EN:      *val = hw->se_dma_mode; return 0;
+        case GSIA9177_GENI_I2C_SCL_COUNTERS: *val = hw->se_scl_counters; return 0;
+        case GSIA9177_GENI_OUTPUT_CTRL:      *val = hw->se_output_ctrl; return 0;
+        case GSIA9177_GENI_M_IRQ_STATUS:     *val = hw->se_m_irq_status; return 0;
+        case GSIA9177_GENI_M_IRQ_EN:         *val = hw->se_m_irq_en; return 0;
+        case GSIA9177_GENI_SE_IRQ_EN:        *val = hw->se_irq_en; return 0;
+        case GSIA9177_GENI_RX_FIFO_STATUS:   *val = hw->se_rx_fifo_words; return 0;
+        case GSIA9177_GENI_RX_FIFO:
+            *val = hw->se_rx_fifo_word;
+            if (hw->se_rx_fifo_words > 0u) {
+                hw->se_rx_fifo_words--;
+            }
+            return 0;
+        case GSIA9177_GENI_IOS:              *val = hw->se_ios; return 0;
+        case GSIA9177_GENI_DMA_TX_LEN:       *val = hw->se_dma_tx_len; return 0;
+        case GSIA9177_GENI_DMA_RX_LEN:       *val = hw->se_dma_rx_len; return 0;
+        case GSIA9177_GENI_HW_PARAM_0:       *val = hw->se_hw_param0; return 0;
+        case GSIA9177_GENI_DMA_DEBUG0:       *val = hw->se_dma_debug0; return 0;
+        default: return -1;
+        }
+    }
+    return -1;
+}
+
+static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint32_t val)
+{
+    struct mock_live_hw *hw = (struct mock_live_hw *)cookie;
+    if (space == GSIA9177_SPACE_GCC) {
+        if (offset == GSIA9177_GCC_APCS_VOTE1) {
+            hw->gcc_vote1 = val;
+            if ((val & GSIA9177_GCC_VOTE_S7_BIT) != 0u && !hw->force_s7_stuck_off) {
+                hw->gcc_s7 &= ~GSIA9177_CBCR_CLK_OFF;
+                hw->gcc_s7 |= GSIA9177_CBCR_CLK_ENABLE;
+            } else {
+                hw->gcc_s7 |= GSIA9177_CBCR_CLK_OFF;
+                hw->gcc_s7 &= ~GSIA9177_CBCR_CLK_ENABLE;
+            }
+            return 0;
+        }
+        if (offset == GSIA9177_GCC_I2C_S7_CFG_RCGR) { hw->gcc_s7_cfg = val; return 0; }
+        if (offset == GSIA9177_GCC_I2C_S7_CMD_RCGR) { hw->gcc_s7_cmd = val; return 0; }
+        return -1;
+    }
+    if (space == GSIA9177_SPACE_TLMM) {
+        unsigned gpio = offset / GSIA9177_TLMM_STRIDE;
+        uint32_t pin_off = offset % GSIA9177_TLMM_STRIDE;
+        /* Never allow writes to WCD939x GPIO 107 or TZ-reserved GPIOs. */
+        assert(gpio == GSIA9177_GPIO_SDA || gpio == GSIA9177_GPIO_SCL ||
+               gpio == GSIA9177_GPIO_RST_LEFT || gpio == GSIA9177_GPIO_RST_RIGHT);
+        if (gpio == GSIA9177_GPIO_RST_LEFT) { hw->rst_gpio_writes[0]++; }
+        if (gpio == GSIA9177_GPIO_RST_RIGHT) { hw->rst_gpio_writes[1]++; }
+        if (pin_off == GSIA9177_TLMM_CFG_OFF) {
+            hw->tlmm_cfg[gpio] = val;
+            if ((val & GSIA9177_TLMM_OE_BIT) != 0u) {
+                /* Reflect driven output bit onto input level. */
+                uint32_t out_bit = (hw->tlmm_io[gpio] >> 1) & 1u;
+                hw->tlmm_io[gpio] = (hw->tlmm_io[gpio] & ~1u) | out_bit;
+            }
+            return 0;
+        }
+        if (pin_off == GSIA9177_TLMM_IO_OFF) {
+            hw->tlmm_io[gpio] = val;
+            if ((hw->tlmm_cfg[gpio] & GSIA9177_TLMM_OE_BIT) != 0u) {
+                uint32_t out_bit = (val >> 1) & 1u;
+                hw->tlmm_io[gpio] = (val & ~1u) | out_bit;
+            }
+            return 0;
+        }
+        return -1;
+    }
+    if (space == GSIA9177_SPACE_I2C4) {
+        assert(mock_live_hw_s7_on(hw));
+        hw->se_accesses++;
+        if (offset == GSIA9177_GENI_CLK_SEL) {
+            hw->se_clk_sel_writes++; /* I2C Hub must NEVER write CLK_SEL! */
+            return 0;
+        }
+        switch (offset) {
+        case GSIA9177_GENI_FORCE_DEFAULT:    return 0;
+        case GSIA9177_GENI_OUTPUT_CTRL:      hw->se_output_ctrl = val; return 0;
+        case GSIA9177_GENI_CGC_CTRL:         hw->se_cgc_ctrl = val; return 0;
+        case GSIA9177_GENI_BYTE_GRAN:        assert(val == 0u); return 0;
+        case GSIA9177_GENI_DMA_MODE_EN:      hw->se_dma_mode = val; return 0;
+        case GSIA9177_GENI_TX_PACKING_CFG0:  hw->se_tx_packing0 = val; return 0;
+        case GSIA9177_GENI_TX_PACKING_CFG1:  hw->se_tx_packing1 = val; return 0;
+        case GSIA9177_GENI_RX_PACKING_CFG0:  hw->se_rx_packing0 = val; return 0;
+        case GSIA9177_GENI_RX_PACKING_CFG1:  hw->se_rx_packing1 = val; return 0;
+        case GSIA9177_GENI_SER_M_CLK_CFG:    hw->se_ser_m_clk = val; return 0;
+        case GSIA9177_GENI_I2C_SCL_COUNTERS: hw->se_scl_counters = val; return 0;
+        case GSIA9177_GENI_I2C_TX_TRANS_LEN:
+            /* Read-only prober must NEVER transmit > 1 byte (reg addr only). */
+            assert(val == 1u);
+            hw->se_tx_trans_len = val;
+            return 0;
+        case GSIA9177_GENI_I2C_RX_TRANS_LEN:
+            assert(val == 1u || val == 2u);
+            hw->se_rx_trans_len = val;
+            return 0;
+        case GSIA9177_GENI_GSI_EVENT_EN:     return 0;
+        case GSIA9177_GENI_SE_IRQ_EN:        hw->se_irq_en = val; return 0;
+        case GSIA9177_GENI_M_IRQ_EN:         hw->se_m_irq_en = val; return 0;
+        case GSIA9177_GENI_S_IRQ_EN:         return 0;
+        case GSIA9177_GENI_S_IRQ_CLEAR:      return 0;
+        case GSIA9177_GENI_TX_WATERMARK:     return 0;
+        case GSIA9177_GENI_RX_WATERMARK:     return 0;
+        case GSIA9177_GENI_RX_RFR_WATERMARK: return 0;
+        case GSIA9177_GENI_M_IRQ_CLEAR:      hw->se_m_irq_status &= ~val; return 0;
+        case GSIA9177_GENI_M_CMD_CTRL:
+            if ((val & GSIA9177_M_CMD_ABORT) != 0u) {
+                hw->se_status &= ~GSIA9177_GENI_STATUS_ACTIVE;
+                hw->se_m_irq_status |= GSIA9177_M_IRQ_CMD_ABORT;
+                hw->phase1_pending_tx = 0u;
+                if (hw->force_ios_low_on_abort) {
+                    hw->se_ios = 0x1u; /* simulate stretched SCL low */
+                }
+            }
+            return 0;
+        case GSIA9177_GENI_M_CMD0: {
+            uint32_t op = (val >> GSIA9177_M_OPCODE_SHFT) & 0x1fu;
+            uint8_t addr = (uint8_t)((val >> GSIA9177_I2C_SLV_ADDR_SHFT) & 0x7fu);
+            hw->se_m_cmd0 = val;
+            if (op == GSIA9177_I2C_OP_STOP_ON_BUS) {
+                hw->stop_on_bus_cmds++;
+                hw->se_ios = GSIA9177_GENI_IOS_IDLE_HIGH;
+                hw->se_m_irq_status = GSIA9177_M_IRQ_CMD_DONE;
+                return 0;
+            }
+            hw->cur_addr = addr;
+            if (op == GSIA9177_I2C_OP_WRITE) {
+                assert((val & GSIA9177_I2C_STOP_STRETCH) != 0u);
+                hw->phase1_pending_tx = 1u;
+                hw->se_status |= 1u;
+                return 0;
+            }
+            if (op == GSIA9177_I2C_OP_READ) {
+                assert((val & GSIA9177_I2C_STOP_STRETCH) == 0u);
+                unsigned ch = (addr == GSIA9177_ADDR_LEFT) ? 0u :
+                              (addr == GSIA9177_ADDR_RIGHT) ? 1u : 2u;
+                assert(ch < 2u);
+                if (hw->force_arb_lost) {
+                    hw->se_m_irq_status = GSIA9177_M_IRQ_ARB_LOST | GSIA9177_M_IRQ_CMD_FAILURE;
+                    hw->se_status |= 1u;
+                    return 0;
+                }
+                if ((hw->force_timeout_mask & (1u << ch)) != 0u) {
+                    hw->se_status |= 1u;
+                    hw->se_m_irq_status = 0u;
+                    return 0;
+                }
+                uint16_t rv = hw->amp_regs[ch][hw->cur_reg];
+                /* Big-endian MSB-first byte 0 in [7:0], LSB byte 1 in [15:8]. */
+                if (hw->se_rx_trans_len == 1u) {
+                    hw->se_rx_fifo_word = (uint32_t)(rv >> 8);
+                } else {
+                    hw->se_rx_fifo_word = ((uint32_t)(rv >> 8)) | (((uint32_t)(rv & 0xffu)) << 8);
+                }
+                hw->se_rx_fifo_words = 1u;
+                hw->se_m_irq_status = GSIA9177_M_IRQ_CMD_DONE | GSIA9177_M_IRQ_RX_LAST;
+                hw->se_status &= ~1u;
+                return 0;
+            }
+            return -1;
+        }
+        case GSIA9177_GENI_TX_FIFO: {
+            assert(hw->phase1_pending_tx == 1u);
+            hw->phase1_pending_tx = 0u;
+            hw->cur_reg = (uint8_t)(val & 0xffu);
+            unsigned ch = (hw->cur_addr == GSIA9177_ADDR_LEFT) ? 0u :
+                          (hw->cur_addr == GSIA9177_ADDR_RIGHT) ? 1u : 2u;
+            assert(ch < 2u);
+            unsigned rst_gpio = (ch == 0u) ? GSIA9177_GPIO_RST_LEFT : GSIA9177_GPIO_RST_RIGHT;
+            if (hw->force_arb_lost) {
+                hw->se_m_irq_status = GSIA9177_M_IRQ_ARB_LOST | GSIA9177_M_IRQ_CMD_FAILURE;
+                hw->se_status |= 1u;
+                return 0;
+            }
+            if ((hw->force_timeout_mask & (1u << ch)) != 0u) {
+                hw->se_status |= 1u;
+                hw->se_m_irq_status = 0u;
+                return 0;
+            }
+            if ((hw->force_nack_mask & (1u << ch)) != 0u || (hw->tlmm_io[rst_gpio] & 1u) != 0u) {
+                hw->se_m_irq_status = GSIA9177_M_IRQ_NACK | GSIA9177_M_IRQ_CMD_DONE;
+                hw->se_status &= ~1u;
+                return 0;
+            }
+            hw->se_m_irq_status = GSIA9177_M_IRQ_CMD_DONE;
+            hw->se_status &= ~1u;
+            return 0;
+        }
+        default: return -1;
+        }
+    }
+    return -1;
+}
+
+static int mock_live_delay(void *cookie, uint32_t us)
+{
+    struct mock_live_hw *hw = (struct mock_live_hw *)cookie;
+    hw->delay_calls++;
+    hw->last_delay_us = us;
+    return 0;
+}
+
+static void test_live_i2c4_amp_probe(void)
+{
+    struct mock_live_hw hw;
+    struct gsia9177_live_io io = { &hw, mock_live_read32, mock_live_write32, mock_live_delay };
+    struct gsia9177_live_probe_cfg cfg;
+    struct gsia9177_live_probe_result res;
+    char buf[512];
+
+    /* 1. Wave 5 live cold-boot state (s_ahb=1, core=1, s7=0, sleep pinmux, rst=0):
+     *    enables s7 XO 19.2 MHz, muxes 78/79, reads 0x6c (0x58a1) & 0x6d (0x5890),
+     *    ZERO writes to GPIO 173/178, ZERO CLK_SEL writes, 100% clean restore. */
+    mock_live_hw_init(&hw);
+    gsia9177_live_default_cfg(&cfg);
+    cfg.use_400khz = 0u;
+    cfg.allow_reset_release = 1u;
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_OK);
+    assert(res.step_failed == GSIA9177_LIVE_STEP_NONE);
+    assert(res.clk_voted_s7 == 1u && res.clk_cfg_changed == 1u);
+    assert(res.clk_voted_s_ahb == 0u && res.clk_voted_core == 0u);
+    assert(res.pinmux_changed == 1u);
+    assert(res.se_proto == GSIA9177_GENI_PROTO_I2C && res.se_fifo_depth == 16u);
+    assert(res.ch[0].rc == GSIA9177_OK && res.ch[0].chip_id == 0x58a1u &&
+           res.ch[0].revision == 3u && res.ch[0].id_valid == 1u && res.ch[0].int_en == 0x006du);
+    assert(res.ch[1].rc == GSIA9177_OK && res.ch[1].chip_id == 0x5890u &&
+           res.ch[1].revision == 2u && res.ch[1].id_valid == 1u && res.ch[1].int_en == 0x006du);
+    assert(res.rst_released_mask == 0u);
+    assert(hw.rst_gpio_writes[0] == 0u && hw.rst_gpio_writes[1] == 0u);
+    assert(hw.se_clk_sel_writes == 0u);
+    assert(hw.se_tx_packing0 == GSIA9177_I2C_PACKING_CFG0 && hw.se_tx_packing1 == GSIA9177_I2C_PACKING_CFG1);
+    assert(hw.se_rx_packing0 == GSIA9177_I2C_PACKING_CFG0 && hw.se_rx_packing1 == GSIA9177_I2C_PACKING_CFG1);
+    assert(res.restore_failed == 0u);
+    assert(hw.gcc_vote1 == res.vote1_before && hw.gcc_s7 == res.s7_cbcr_before);
+    assert(hw.gcc_s7_cfg == 0x00000000u);
+    assert(hw.tlmm_cfg[GSIA9177_GPIO_SDA] == 0x00000000u && hw.tlmm_cfg[GSIA9177_GPIO_SCL] == 0x00000000u);
+
+    /* Verify live probe formatter output. */
+    size_t n = gsia9177_format_live_probe(&res, buf, sizeof(buf));
+    assert(n > 100u && n < sizeof(buf) && buf[n] == '\0');
+    assert(strstr(buf, "GIULIA AUDIO: amp.probe rc=0 step=0 khz=100 proto=3") != NULL);
+    assert(strstr(buf, "left(addr=0x6c,rc=0,id=0x58a1,rev=3,ok=1,stat=0x0,flt=0x0,irq=0x8000001,rst=0,rel=0)") != NULL);
+    assert(strstr(buf, "right(addr=0x6d,rc=0,id=0x5890,rev=2,ok=1,stat=0x0,flt=0x0,irq=0x8000001,rst=0,rel=0)") != NULL);
+    assert(strstr(buf, ",amp=0) aborts=0 restored=1") != NULL);
+
+    /* 2. 400 kHz mode (non-restoring check confirms exact 400 kHz hub counters). */
+    mock_live_hw_init(&hw);
+    gsia9177_live_default_cfg(&cfg);
+    cfg.use_400khz = 1u;
+    cfg.restore_state = 0u;
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_OK);
+    assert(hw.se_ser_m_clk == GSIA9177_I2C_HUB_400K_SER_CLK);
+    assert(hw.se_scl_counters == GSIA9177_I2C_HUB_400K_SCL_CNT);
+    assert(hw.tlmm_cfg[GSIA9177_GPIO_SDA] == GSIA9177_TLMM_I2C4_ACTIVE_CFG);
+    assert(hw.tlmm_cfg[GSIA9177_GPIO_SCL] == GSIA9177_TLMM_I2C4_ACTIVE_CFG);
+    /* Exercise 1-byte read helper directly while SE7 is configured. */
+    uint8_t byte_val = 0u;
+    uint32_t m_irq = 0u, w_cnt = 0u, a_cnt = 0u;
+    assert(gsia9177_geni_i2c_read_reg(&io, GSIA9177_ADDR_LEFT, GSIA9177_REG_CHIP_ID,
+                                      &byte_val, 1u, 1000u, &m_irq, &w_cnt, &a_cnt) == GSIA9177_OK);
+    assert(byte_val == 0x58u && a_cnt == 0u);
+
+    /* 3. Both amps held in hardware reset (in=1):
+     *    (a) allow_reset_release=0 -> refused with ZERO GPIO 173/178 writes. */
+    mock_live_hw_init(&hw);
+    hw.tlmm_io[GSIA9177_GPIO_RST_LEFT] = 0x3u;
+    hw.tlmm_io[GSIA9177_GPIO_RST_RIGHT] = 0x3u;
+    gsia9177_live_default_cfg(&cfg);
+    cfg.allow_reset_release = 0u;
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_ERESET);
+    assert(res.ch[0].rc == GSIA9177_ERESET && res.ch[1].rc == GSIA9177_ERESET);
+    assert(hw.rst_gpio_writes[0] == 0u && hw.rst_gpio_writes[1] == 0u);
+    assert(res.restore_failed == 0u);
+
+    /*    (b) allow_reset_release=1 -> cleanly releases, reads IDs, restores rst=1. */
+    mock_live_hw_init(&hw);
+    hw.tlmm_io[GSIA9177_GPIO_RST_LEFT] = 0x3u;
+    hw.tlmm_io[GSIA9177_GPIO_RST_RIGHT] = 0x3u;
+    gsia9177_live_default_cfg(&cfg);
+    cfg.allow_reset_release = 1u;
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_OK);
+    assert(res.rst_released_mask == 0x3u);
+    assert(res.ch[0].id_valid == 1u && res.ch[0].rst_released == 1u);
+    assert(res.ch[1].id_valid == 1u && res.ch[1].rst_released == 1u);
+    assert(hw.tlmm_io[GSIA9177_GPIO_RST_LEFT] == 0x3u && hw.tlmm_io[GSIA9177_GPIO_RST_RIGHT] == 0x3u);
+    assert(res.restore_failed == 0u);
+
+    /*    (c) Remote eGPIO-owned Left reset (BIT11=1, BIT12=0) -> NEVER stolen! */
+    mock_live_hw_init(&hw);
+    hw.tlmm_cfg[GSIA9177_GPIO_RST_LEFT] = GSIA9177_TLMM_EGPIO_PRESENT; /* EGPIO_ENABLE=0 => remote */
+    hw.tlmm_io[GSIA9177_GPIO_RST_LEFT] = 0x3u;
+    hw.tlmm_io[GSIA9177_GPIO_RST_RIGHT] = 0x3u;
+    gsia9177_live_default_cfg(&cfg);
+    cfg.allow_reset_release = 1u;
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_OK);
+    assert(res.ch[0].rc == GSIA9177_ERESET && hw.rst_gpio_writes[0] == 0u);
+    assert(res.ch[1].rc == GSIA9177_OK && res.ch[1].id_valid == 1u && res.rst_released_mask == 0x2u);
+
+    /* 4. Single-channel NACK, timeout + abort + STOP_ON_BUS, ARB_LOST, clock-off, bus-low, EID, EFAULT. */
+    mock_live_hw_init(&hw);
+    hw.force_nack_mask = 0x2u; /* Right NACKs */
+    gsia9177_live_default_cfg(&cfg);
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_OK);
+    assert(res.ch[0].rc == GSIA9177_OK && res.ch[1].rc == GSIA9177_ENACK);
+    assert((res.ch[1].last_m_irq & GSIA9177_M_IRQ_NACK) != 0u);
+
+    mock_live_hw_init(&hw);
+    hw.force_timeout_mask = 0x3u;
+    hw.force_ios_low_on_abort = 1u;
+    gsia9177_live_default_cfg(&cfg);
+    cfg.xfer_timeout_us = 200u;
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_ETIMEOUT);
+    assert(res.aborts_issued > 0u && hw.stop_on_bus_cmds > 0u);
+    assert(res.restore_failed == 0u);
+
+    mock_live_hw_init(&hw);
+    hw.force_arb_lost = 1u;
+    gsia9177_live_default_cfg(&cfg);
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_EBUS);
+    assert(res.aborts_issued > 0u && res.restore_failed == 0u);
+
+    mock_live_hw_init(&hw);
+    hw.force_s7_stuck_off = 1u;
+    gsia9177_live_default_cfg(&cfg);
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_ECLOCK);
+    assert(res.step_failed == GSIA9177_LIVE_STEP_CLOCK && hw.se_accesses == 0u);
+    assert(hw.gcc_vote1 == res.vote1_before && res.restore_failed == 0u);
+
+    mock_live_hw_init(&hw);
+    hw.se_ios = 0x1u; /* SCL stuck low */
+    gsia9177_live_default_cfg(&cfg);
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_EBUS);
+    assert(res.step_failed == GSIA9177_LIVE_STEP_BUS_IDLE && res.restore_failed == 0u);
+
+    mock_live_hw_init(&hw);
+    hw.amp_regs[0][GSIA9177_REG_CHIP_ID] = 0xdeadu;
+    hw.amp_regs[0][GSIA9177_REG_INT_STAT] = 0x0004u;
+    hw.amp_regs[1][GSIA9177_REG_CHIP_ID] = 0xbeefu;
+    gsia9177_live_default_cfg(&cfg);
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_EID);
+    assert(res.ch[0].rc == GSIA9177_EID && res.ch[0].int_stat == 0x0004u);
+
+    mock_live_hw_init(&hw);
+    hw.amp_regs[1][GSIA9177_REG_INT_STAT] = GSIA9177_FAULT_OTPI;
+    gsia9177_live_default_cfg(&cfg);
+    assert(gsia9177_live_probe_amps(&io, &cfg, &res) == GSIA9177_EFAULT);
+    assert(res.ch[1].critical_fault == 1u && (res.ch[1].faults & GSIA9177_FAULT_OTPI) != 0u);
+
+    /* Formatter edge cases (NULL, cap=0, cap=1, tiny truncation). */
+    char tiny[24], one[1];
+    assert(gsia9177_format_live_probe(NULL, buf, sizeof(buf)) > 0u);
+    assert(strstr(buf, "result=null") != NULL);
+    assert(gsia9177_format_live_probe(&res, tiny, 0u) == 0u);
+    assert(gsia9177_format_live_probe(&res, one, 1u) == 0u && one[0] == '\0');
+    assert(gsia9177_format_live_probe(&res, tiny, sizeof(tiny)) == 23u && tiny[23] == '\0');
+}
+
 int main(void)
 {
     test_topology_and_dump_table();
@@ -514,6 +1007,7 @@ int main(void)
     test_chip_ro_probe_and_soft_mute();
     test_geni_i2c4_clock_gated_probe();
     test_pinmux_clk_formatter();
-    puts("Ace 5 SIA9177 register map, soft-mute/volume tables, and clock-gated GENI I2C4 probe passed");
+    test_live_i2c4_amp_probe();
+    puts("Ace 5 SIA9177 register map, soft-mute/volume tables, clock-gated GENI I2C4 probe, and live amp prober passed");
     return 0;
 }
