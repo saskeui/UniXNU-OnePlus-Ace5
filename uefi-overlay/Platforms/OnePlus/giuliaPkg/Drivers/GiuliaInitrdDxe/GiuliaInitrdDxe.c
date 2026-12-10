@@ -200,7 +200,11 @@ IsReadableRamRange (
         continue;
       }
 
-      if ((Entry->Attribute & (EFI_MEMORY_RUNTIME | EFI_MEMORY_RP | EFI_MEMORY_UC)) != 0) {
+      // EDK2 GetMemoryMap() exposes supported cacheability capabilities (SYS_MEM_CAP
+      // includes EFI_MEMORY_UC | WC | WT | WB), so require EFI_MEMORY_WB instead of
+      // rejecting EFI_MEMORY_UC; uncacheable MMIO/PIL carveouts lack EFI_MEMORY_WB.
+      if (((Entry->Attribute & (EFI_MEMORY_RUNTIME | EFI_MEMORY_RP)) != 0) ||
+          ((Entry->Attribute & EFI_MEMORY_WB) == 0)) {
         continue;
       }
 
@@ -477,10 +481,18 @@ GiuliaInitrdDxeEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTabl
   Start = ReadAddress (StartProp, StartLength);
   End = ReadAddress (EndProp, EndLength);
   // First try exact initrd range from ABL (supporting unaligned vendor_ramdisk
-  // prefix on boot_b UFS boot and any readable non-MMIO/non-runtime RAM region).
+  // prefix on boot_b UFS boot and any readable WB non-MMIO/non-runtime RAM region).
   if ((End > Start) && ((End - Start) >= GIULIA_PAYLOAD_BYTES) &&
       IsReadableRamRange (Start, End)) {
     Status = ScanInitrdUnaligned (Start, End, 8);
+    if (!EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+  // Also scan the platform's reserved Kernel window unaligned in case ABL
+  // placed vendor_ramdisk + boot_b ramdisk inside [0xA8000000, 0xB8000000).
+  if ((Start < 0xA8000000ULL) || (End > 0xB8000000ULL)) {
+    Status = ScanInitrdUnaligned (0xA8000000ULL, 0xB8000000ULL, 13);
     if (!EFI_ERROR (Status)) {
       return Status;
     }
