@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as directory:
     audio_report=report.get('audio_runtime')
     audio_meta={'audio_runtime_included':bool(audio_report),
                 'audio_firmware':audio_report.get('firmware') if audio_report else None}
-    audio_runtime=check_audio_runtime((temporary/'kernel.macho').read_bytes(),audio_meta)
+    audio_runtime=check_audio_runtime((temporary/'kernel.macho').read_bytes(),audio_meta) if (report.get('audio_prepare') or audio_report) else None
     if audio_runtime!=audio_report:
         raise SystemExit('Audio firmware/coordinator binding differs from the embedded kernel')
     modem_report=report.get('modem_contract')

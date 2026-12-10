@@ -72,7 +72,7 @@ def main():
                             b'GIULIA SLIDER: handoff-missing gh=' not in a.kernel.read_bytes()):
         raise ValueError('Slider requires a GUI root and the compiled guarded AK09970 worker')
     gpu_runtime=check_gpu_runtime(a.kernel.read_bytes(),report)
-    audio_runtime=check_audio_runtime(a.kernel.read_bytes(),report)
+    audio_runtime=check_audio_runtime(a.kernel.read_bytes(),report) if (a.audio_prepare or report.get('audio_firmware')) else None
     modem_root=json.loads(a.root_report.read_text()) if a.root_report else None
     modem_contract=check_modem_contract(a.kernel.read_bytes(),report,a.adt.read_bytes(),modem_root,a.modem_mode)
     if a.modem_mode and (not a.root_report or not platform_match.get('gui')):
