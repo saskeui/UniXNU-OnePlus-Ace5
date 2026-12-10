@@ -56,6 +56,21 @@ def keys_terminal_source(gui=False):
             '    printf("GIULIA SLIDER: compiled=0 service=unavailable\\n");return 1;\n}\n')
 
 
+def display_terminal_source(gui=False):
+    if gui:
+        return ('#define GIULIA_DISPLAY_CTRL_INCLUDED 1\n'
+                'extern int giulia_display_dpu_status(void);\n'
+                'extern int giulia_display_set_brightness_pct(unsigned);\n'
+                'extern int giulia_display_set_hz(unsigned);\n')
+    return ('#define GIULIA_DISPLAY_CTRL_INCLUDED 0\n'
+            'static int giulia_display_dpu_status(void) {\n'
+            '    printf("GIULIA DPU: compiled=0 service=unavailable stage=not-compiled\\n");return 0;\n}\n'
+            'static int giulia_display_set_brightness_pct(unsigned pct) {\n'
+            '    (void)pct;printf("GIULIA DISPLAY: compiled=0 service=unavailable stage=not-compiled\\n");return 0;\n}\n'
+            'static int giulia_display_set_hz(unsigned hz) {\n'
+            '    (void)hz;printf("GIULIA DISPLAY: compiled=0 service=unavailable stage=not-compiled\\n");return 0;\n}\n')
+
+
 def audio_terminal_source(audio=False):
     """Embed board metadata queries without acquiring audio hardware resources."""
     root = Path(__file__).resolve().parents[1]
@@ -70,12 +85,16 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
     if 'giulia_terminal_command' in usb.read_text():
         raise ValueError('Terminal integration already applied')
     root = Path(__file__).resolve().parents[1]
+    usb_core = kernel_source((root/'ios16/terminal/giulia_terminal_usb.h').read_text()).replace('#include <stdint.h>\n', '')
     abi = kernel_source((root/'ios16/common/giulia_debug_abi.h').read_text()).replace('#include <stdint.h>\n', '')
     shell = kernel_source((root/'ios16/terminal/giulia_shell.inc').read_text()).replace(
         '/* GIULIA_DEBUG_ABI is embedded here by the profile generator. */', abi)
     reboot = kernel_source((root/'ios16/platform/giulia_reboot.inc').read_text()).replace(
         '/* GIULIA_REBOOT_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/platform/giulia_reboot.h').read_text()).replace('#include <stdint.h>\n', ''))
+    haptics = kernel_source((root/'ios16/platform/giulia_platform_haptics.inc').read_text()).replace(
+        '/* GIULIA_HAPTICS_CORE is embedded here by the profile generator. */',
+        kernel_source((root/'ios16/platform/giulia_platform_haptics.h').read_text()).replace('#include <stdint.h>\n', ''))
     screen = kernel_source((root/'ios16/terminal/giulia_screen.inc').read_text()).replace(
         '/* GIULIA_SCREEN_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/terminal/giulia_screen.h').read_text()).replace('#include <stdint.h>\n','').replace('#include <stddef.h>\n',''))
@@ -92,9 +111,10 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          'static int giulia_remote_touch(unsigned d,unsigned x,unsigned y) {(void)d;(void)x;(void)y;return 0;}\n'
          'static int giulia_remote_hid(unsigned p,unsigned u,unsigned d) {(void)p;(void)u;(void)d;return 0;}'))
     screen = screen.replace('/* GIULIA_INPUT_CORE is embedded here by the profile generator. */', remote)
-    code = (keys_terminal_source(gui) + gpu_terminal_source(gpu) + 'extern unsigned long gPhysBase, gPhysSize;\n' + shell + '\n' +
+    code = (keys_terminal_source(gui) + display_terminal_source(gui) + gpu_terminal_source(gpu) + 'extern unsigned long gPhysBase, gPhysSize;\n' +
+            usb_core + '\n' + shell + '\n' +
             kernel_source((root/'ios16/terminal/giulia_mmio.inc').read_text()) + '\n' +
-            reboot + '\n' + screen + '\n' + audio_terminal_source(audio) + '\n' +
+            reboot + '\n' + haptics + '\n' + screen + '\n' + audio_terminal_source(audio) + '\n' +
             kernel_source((root / 'ios16/terminal/giulia_terminal.inc').read_text()))
     if audio:
         code = code.replace('audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0',
@@ -118,8 +138,8 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          '    else if (giulia_terminal_command(u.command)) {}\n'
          '    else if (!strcmp(u.command,"ping"))')
     edit(usb, 'commands help status ping replay',
-         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
-         + ' keys.status slider.status slider.calibrate slider.hid slider.stop'
+         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
+         + ' keys.status power.status slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz'
          + (' audio.preflight audio.start audio.stop audio.test' if audio else ''))
     if modem:
         edit(usb, 'audio.status audio.map',
@@ -138,7 +158,7 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          '        if(screen_n) { transfer(3,TX,screen_n,T_NORMAL);u.tx_bytes+=screen_n; }\n'
          '        return;\n    }\n'
          '    unsigned shell_n=0;\n'
-         '    if (gs_transmit((char *)(u.dma+TX),u.mps-1,&shell_n)) {\n'
+         '    if (gs_transmit((char *)(u.dma+TX),TX_SIZE-1,u.mps,&shell_n)) {\n'
          '        if(shell_n) { transfer(3,TX,shell_n,T_NORMAL);u.tx_bytes+=shell_n; }\n'
          '        return;\n    }\n'
          '    unsigned n=vermeer_debug_copy(&u.cursor,(char *)(u.dma+TX),TX_SIZE);')

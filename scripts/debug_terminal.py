@@ -18,13 +18,15 @@ from ios16_screen import ScreenWire, ScreenStore, ScreenViewer, ScreenControl
 DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
                    'wifi.start','wifi.status','reboot.fastboot','reboot.status',
+                   'haptics.status',
                    'gpu.status','gpu.observe',
-                   'keys.status',
+                   'keys.status','power.status',
+                   'display.dpu.status',
                    'slider.status','slider.stop',
                    'audio.status','audio.map','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.cmddb','gpu.stack','gpu.share',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
 TOPICS = {
@@ -33,12 +35,13 @@ TOPICS = {
     'audio': r'GIULIA AUDIO:|LPASS|ADSP|SoundWire|WCD93|SIA91|WSA88',
     'modem': r'GIULIA MODEM:|GIULIA PLATFORM:|MPSS|CommCenter|RMTFS|RMNET|\bIPA\b',
     'touch': r'TOUCH|HID|TouchCom',
-    'display': r'FB:|framebuffer|display|scanout|backboard',
+    'display': r'FB:|framebuffer|display|scanout|backboard|GIULIA DPU:|GIULIA BACKLIGHT:|GIULIA DISPLAY',
     'ufs': r'UFS|BLOCK:|ROOT:|HFS|I/O error',
     'usb': r'USB|DEBUG:|TERM:.*usb',
     'process': r'SMP |pid=|launchd|SpringBoard|backboard',
     'panic': r'panic|fault|exception|crash|abort',
-    'power': r'power|clock|GDSC|regulator|PMIC|battery',
+    'power': r'GIULIA POWER:|GIULIA CPUFREQ:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
+    'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
     'all': r'.',
 }
 HELP = '''Device commands (new kernel needed except help/ping/status/replay/sample):
@@ -52,6 +55,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.hfi.query           enqueue warmboot query; manual doorbell still required
   gpu.hfi.poll            drain bounded HFI reply/debug packets
   gpu.hfi.log             read the first 64 words of the GMU log buffer
+  gpu.cmddb               read-only cmd-db (0x81c60000) ARC/BCM & HFI table audit
+  gpu.gmu.probe           read-only GMU/GPUCC/SMMU pre-TCM status probe (mode 3)
   audio.status           audio implementation stage; no live hardware query
   audio.map              firmware/source board metadata; does not map MMIO
   audio.preflight        opted-in runtime firmware/provider status
@@ -62,12 +67,18 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   modem.suspend / modem.resume   coordinated storage/DMA and remote state transition
   reboot.fastboot         sync disks and restart into Fastboot (debug kernel)
   reboot.status           inspect a pending reboot request
+  haptics.status          read-only PM8550B SPMI v7 HV-Haptics probe (no writes)
+  haptics.buzz MS [MV]    opt-in direct-play buzz (10..500 ms, 500..3500 mV; requires giulia_debug=1 giulia_haptics=1)
   screen.start            live screen with mouse/keyboard controls in browser
   screen.stop             stop screen transfer (logs and commands continue)
   screen.snapshot         save a real framebuffer screenshot as PNG
   screen.configure N FPS  maximum edge 160..2780, target FPS 1..30 (USB limited)
   input.status            actual touch/keyboard/button service availability
   keys.status             cached physical key readings, delivery counters and errors
+  power.status            live EPSS domain MHz, governor state, display-off and TSENS v2 C
+  display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
+  display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)
+  display.hz 60 / 120     opt-in AA577 8-cmd DCS refresh switch (AR pause/resume + auto-revert)
   slider.status           cached AK09970 state; worker is opt-in and requires gh=3
   slider.calibrate POSITION RADIUS  capture up/middle/down point; radius 1..32767
   slider.hid 0 / 1        explicit experimental ringer bridge after calibration
@@ -76,7 +87,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
 Host commands:
   :help                  this help
   logs TOPIC             retained session logs, NOT fresh hardware queries
-                         wifi gpu audio modem touch display ufs usb process panic power all
+                         wifi gpu audio modem touch display ufs usb process panic power haptics all
   all                    queue all bounded device queries
   collect                all queries + retained RAM replay + GUI sample;
                          saves a diagnostic bundle after 15 seconds
@@ -104,10 +115,24 @@ def wire_command(line):
     register_arity = {'reg.map': 2, 'reg.maps': 0, 'reg.unmap': 1,
                       'reg.read': 2, 'reg.write': 3, 'reg.rmw': 4, 'reg.dump': 3,
                       'shell.size': 2}
-    if words and words[0] in ('slider.calibrate','slider.hid'):
+    if words and words[0] == 'haptics.buzz':
+        valid = len(words) in (2, 3) and all(re.fullmatch(r'[0-9]{1,5}', w) for w in words[1:])
+        if valid:
+            ms = int(words[1])
+            mv = int(words[2]) if len(words) == 3 else 1250
+            valid = 10 <= ms <= 500 and 500 <= mv <= 3500
+        if not valid:
+            raise ValueError('Usage: haptics.buzz <10..500 ms> [500..3500 mV]')
+    elif words and words[0] in ('slider.calibrate','slider.hid'):
         valid = (len(words)==2 and words[1] in ('0','1')) if words[0]=='slider.hid' else (
             len(words)==3 and words[1] in ('up','middle','down') and bool(re.fullmatch(r'[0-9]{1,5}',words[2])) and 1<=int(words[2])<=32767)
         if not valid: raise ValueError('Invalid slider diagnostic command.')
+    elif words and words[0] in ('display.brightness','display.hz'):
+        if words[0] == 'display.brightness':
+            valid = len(words) == 2 and bool(re.fullmatch(r'[0-9]{1,3}', words[1])) and 0 <= int(words[1]) <= 100
+        else:
+            valid = len(words) == 2 and words[1] in ('60', '120')
+        if not valid: raise ValueError('Invalid display command; use display.brightness 0..100 or display.hz 60|120.')
     elif words and words[0] in ('screen.configure', 'input.touch', 'input.key', 'input.button'):
         command = words[0]
         if command == 'input.button':
@@ -353,7 +378,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','reboot.fastboot','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','reboot.fastboot','haptics.buzz','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:
@@ -365,7 +390,7 @@ class Commands:
             if self.queue or self.save_at is not None:
                 raise ValueError('A collection is already pending.')
             self.watch = None
-            self.queue.extend(('features','info','uptime','memory','ps','bootargs','display','usb','ufs','gpu.status','modem.status','status'))
+            self.queue.extend(('features','info','uptime','memory','ps','bootargs','display','usb','ufs','power.status','gpu.status','modem.status','status'))
             if cmd == 'collect':
                 self.queue.extend(('replay','sample'))
                 self.save_at = time.monotonic() + 15

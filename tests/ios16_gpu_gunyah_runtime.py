@@ -125,6 +125,8 @@ public:
     static int gunyahDelay(void *,unsigned);
     static int gunyahNotification(void *,uint32_t,const void *,size_t);
     int gmuCommand(unsigned){return 1;} /* production adapter needs IOKit + SID5 */
+    int cmdDbCommand(){return 1;}
+    int gmuProbeCommand(){return 1;}
     /* HFI allocation glue compiled in the worker/stop methods: this fixture has
      * no pool or mappings, so the pump stays unavailable. */
     struct gga_pool hfiAllocPool{};

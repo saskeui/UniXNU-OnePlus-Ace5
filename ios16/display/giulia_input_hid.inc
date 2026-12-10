@@ -19,14 +19,17 @@ SweetHIDButtons::sourceKey(UInt32 usage, bool down, bool remote)
     UInt32 &source = remote ? fRemoteButtons : fPhysicalButtons;
     UInt32 next = down ? source | bit : source & ~bit;
     UInt32 after = next | (remote ? fPhysicalButtons : fRemoteButtons);
+    bool changed = false;
     if ((before ^ after) & bit) {
         IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), 12, usage, !!(after & bit));
         if (!event) { IOLockUnlock(fButtonLock); return false; }
         source = next;
         dispatchEvent(event);
         event->release();
+        changed = true;
     } else source = next;
     IOLockUnlock(fButtonLock);
+    if (changed) giulia_cpufreq_boost();
     return true;
 }
 
@@ -67,6 +70,7 @@ extern "C" int giulia_remote_touch(unsigned down, unsigned x, unsigned y)
     SweetHIDTouch *service = os_atomic_load(&gSweetTouch, acquire);
     if (!service || down > 1 || x > 65535 || y > 65535) return 0;
     /* Remote contact 10 never aliases hardware contacts 0..9. */
+    giulia_cpufreq_boost();
     service->touch(10, down != 0, (int)((uint64_t)x * (GD_WIDTH - 1) / 65535),
         (int)((uint64_t)y * (GD_HEIGHT - 1) / 65535));
     return 1;
@@ -77,7 +81,11 @@ extern "C" int giulia_remote_hid(unsigned page, unsigned usage, unsigned down)
     if (down > 1) return 0;
     if (page == 7 && usage >= 4 && usage <= 231) {
         GiuliaHIDKeyboard *service = os_atomic_load(&gGiuliaKeyboard, acquire);
-        return service && service->key(usage, down != 0);
+        if (service && service->key(usage, down != 0)) {
+            giulia_cpufreq_boost();
+            return 1;
+        }
+        return 0;
     }
     if (page == 12 && (usage == 0x30 || usage == 0x40 || usage == 0xe9 || usage == 0xea)) {
         SweetHIDButtons *service = os_atomic_load(&gSweetButtons, acquire);

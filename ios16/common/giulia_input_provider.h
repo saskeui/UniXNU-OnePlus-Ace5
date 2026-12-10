@@ -14,6 +14,11 @@ unsigned giulia_remote_ready(void);
 void sweet_hid_touch(int finger, int down, int x, int y);
 int giulia_display_is_off(void);
 void giulia_display_register_wake(void (*callback)(void));
+void giulia_display_unregister_wake(void (*callback)(void));
+void giulia_cpufreq_boost(void);
+int giulia_display_dpu_status(void);
+int giulia_display_set_brightness_pct(unsigned percent);
+int giulia_display_set_hz(unsigned hz);
 #ifdef __cplusplus
 }
 #endif

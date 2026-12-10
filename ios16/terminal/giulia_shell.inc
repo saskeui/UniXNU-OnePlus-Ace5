@@ -55,7 +55,7 @@ static int gs_read(dev_t dev, struct uio *io, int flags)
 {
     (void)dev;(void)flags;
     if (!uio_resid(io)) return 0;
-    unsigned char data[512]; unsigned n=0;
+    unsigned char data[2048]; unsigned n=0;
     lck_mtx_lock(&gs_lock);
     while (gs.active && gs.rout!=gs.rin && n<sizeof(data) && n<(unsigned)uio_resid(io))
         data[n++]=gs.rx[gs.rout++ % GS_SIZE];
@@ -65,7 +65,7 @@ static int gs_read(dev_t dev, struct uio *io, int flags)
 static int gs_write(dev_t dev, struct uio *io, int flags)
 {
     (void)dev;(void)flags;
-    unsigned char data[512];
+    unsigned char data[2048];
     if (!uio_resid(io)) return 0;
     lck_mtx_lock(&gs_lock);
     if (!gs.active) { lck_mtx_unlock(&gs_lock); return EPIPE; }
@@ -154,13 +154,16 @@ static int gs_receive(const uint8_t *data,unsigned length)
     lck_mtx_unlock(&gs_lock);
     return 1;
 }
-static int gs_transmit(char *out,unsigned capacity,unsigned *length)
+static int gs_transmit(char *out,unsigned capacity,unsigned mps,unsigned *length)
 {
     lck_mtx_lock(&gs_lock);
     if(!gs.active && !gs.ending) { lck_mtx_unlock(&gs_lock); return 0; }
-    unsigned n=0;
-    while(gs.tout!=gs.tin && n<capacity) out[n++]=(char)gs.tx[gs.tout++ % GS_SIZE];
-    if(gs.ending && gs.tin==gs.tout && capacity-n>=sizeof(GIULIA_SHELL_FINISH)-1) {
+    unsigned avail=gs.tin-gs.tout;
+    unsigned copy_n=0,append_finish=0;
+    gtusb_shell_chunk(avail,capacity,mps,gs.ending,sizeof(GIULIA_SHELL_FINISH)-1,&copy_n,&append_finish);
+    for(unsigned i=0;i<copy_n;i++) out[i]=(char)gs.tx[gs.tout++ % GS_SIZE];
+    unsigned n=copy_n;
+    if(append_finish) {
         memcpy(out+n,GIULIA_SHELL_FINISH,sizeof(GIULIA_SHELL_FINISH)-1);
         n+=sizeof(GIULIA_SHELL_FINISH)-1;gs.ending=false;
     }

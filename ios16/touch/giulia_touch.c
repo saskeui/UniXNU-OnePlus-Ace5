@@ -295,6 +295,7 @@ static void gt_thread(__unused void *arg,__unused wait_result_t result)
             struct gt_frame frame;
             err=gt_decode(msg.code,msg.data,msg.size,mx,my,1,&gt.state,&frame);
             if(!err) {
+                if(frame.count>0)giulia_cpufreq_boost();
                 for(unsigned i=0;i<frame.count;i++) {
                     struct gt_event *e=&frame.events[i];sweet_hid_touch(e->id,e->down,e->x,e->y);
                 }
@@ -306,7 +307,7 @@ static void gt_thread(__unused void *arg,__unused wait_result_t result)
         } else errors=0;
     }
 done:
-    giulia_display_register_wake(NULL);
+    giulia_display_unregister_wake(gt_panel_wake);
     gt_release();
     gt_gpio_restore();
     printf("GIULIA TOUCH: worker stopped result=%d; GUI continues\n",err);

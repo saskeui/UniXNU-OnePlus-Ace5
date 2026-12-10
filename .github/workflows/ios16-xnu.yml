@@ -148,6 +148,10 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_debug_userland.py'
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/ios16_reboot.c -o /tmp/reboot-test
           /tmp/reboot-test
+          clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/ios16_cpufreq.c -o /tmp/cpufreq-test
+          /tmp/cpufreq-test
+          clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/ios16_cpufreq_governor.c -o /tmp/cpufreq-gov-test
+          /tmp/cpufreq-gov-test
       - name: Validate physical key decoding and terminal status
         run: |
           bash scripts/test-ios16-keys.sh
@@ -213,7 +217,7 @@ jobs:
           python3 profile/check-kernel.py dxb/fakeroot/System/Library/Kernels/kernel.development.sweet ${{ inputs.profile == 'gui' && '--gui' || '' }}
           python3 tests/ios16_platform_match.py --reference reference --kernel dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
           python3 scripts/fix-ios16-high-physical-cache.py --kernel dxb/fakeroot/System/Library/Kernels/kernel.development.sweet --check
-          python3 -c "from pathlib import Path; b=Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes(); assert all(m in b for m in (b'GIULIA SHELL: /dev/giulia-debug ready;',b'GIULIA REG: mapped slot=',b'GIULIA TERM: protocol=2'))"
+          python3 -c "from pathlib import Path; b=Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes(); assert all(m in b for m in (b'GIULIA SHELL: /dev/giulia-debug ready;',b'GIULIA REG: mapped slot=',b'GIULIA TERM: protocol=2',b'GIULIA CPUFREQ:',b'GIULIA POWER:'))"
           if [ '${{ inputs.touch }}' = true ]; then
             python3 -c "from pathlib import Path; assert b'GIULIA TOUCH: controller result=' in Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes()"
           fi

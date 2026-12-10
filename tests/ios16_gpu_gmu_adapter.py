@@ -22,15 +22,18 @@ STUB = r'''
 typedef uint64_t IOByteCount;
 typedef uint32_t IOOptionBits;
 enum { kIODirectionInOut = 3, kIODirectionIn = 1,
-       kIOMapInhibitCache = 0x100, kIOMapReadOnly = 0x200 };
-struct IOMemoryMap { void *getVirtualAddress(); };
+       kIOMapInhibitCache = 0x100, kIOMapReadOnly = 0x200,
+       kIOMapWriteCombineCache = 0x500 };
+struct IOMemoryMap { void *getVirtualAddress(); void release(); };
 struct IOBufferMemoryDescriptor {
     void *getBytesNoCopy();
 };
 struct IOMemoryDescriptor {
     static IOMemoryDescriptor *withPhysicalAddress(uint64_t, uint64_t, uint32_t);
     IOMemoryMap *map(IOOptionBits);
+    void release();
 };
+#define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
 void IODelay(unsigned);
 void *IOMalloc(size_t);
 void IOFree(void *, size_t);
@@ -38,6 +41,9 @@ void IOLog(const char *, ...);
 #include "giulia_gpu_pack.h"
 #include "giulia_gpu_memory.h"
 #include "giulia_gpu_gmu_boot.h"
+#include "giulia_gpu_cmd_db.h"
+#include "giulia_gpu_a750_legacy_hfi.h"
+#include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
 #include "giulia_gpu_control.h"
@@ -61,6 +67,11 @@ struct GiuliaGPU {
     struct gg_gmu_ops gmuOps();
     int gmuCommand(unsigned);
     void gmuReport();
+    int cmdDbCommand();
+    int gmuProbeCommand();
+    static int readRegister(void *, unsigned, uint32_t, uint32_t *);
+    static int gmuProbeRead(void *, unsigned, uint32_t, uint32_t *);
+    static int gmuProbeDelay(void *, unsigned);
     static int gmuReadWord(void *, uint32_t, uint32_t *);
     static int gmuWriteWord(void *, uint32_t, uint32_t);
     static int gmuBarrierFn(void *);

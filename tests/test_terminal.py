@@ -34,6 +34,28 @@ class Terminal(unittest.TestCase):
             with self.assertRaises(ValueError):
                 terminal.wire_command(command)
 
+    def test_gpu_g3_probe_commands_require_exact_syntax_and_stay_explicit(self):
+        for command in ('gpu.cmddb', 'gpu.gmu.probe'):
+            self.assertEqual(terminal.wire_command(command), (command + '\n').encode())
+            for suffix in (' now', ';ping', '\nping'):
+                with self.assertRaises(ValueError):
+                    terminal.wire_command(command + suffix)
+        for command in ('gpu.cmddb.write', 'gpu.gmu.reset', 'gpu.gmu'):
+            with self.assertRaises(ValueError):
+                terminal.wire_command(command)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                commands = terminal.Commands(capture, 'fake')
+                for command in ('gpu.cmddb', 'gpu.gmu.probe'):
+                    with self.assertRaises(ValueError):
+                        commands.accept(f'watch {command} 1')
+                commands.accept('all')
+                self.assertNotIn('gpu.cmddb', commands.queue)
+                self.assertNotIn('gpu.gmu.probe', commands.queue)
+            finally:
+                capture.close()
+
     def test_keys_status_is_exact_read_only_query_and_can_be_watched(self):
         self.assertEqual(terminal.wire_command('keys.status'), b'keys.status\n')
         for command in ('keys.status now', 'keys.status;ping', 'keys.status\nping', 'keys.start'):
@@ -47,6 +69,22 @@ class Terminal(unittest.TestCase):
             finally:
                 capture.close()
 
+    def test_power_status_is_exact_read_only_query_and_topic_matched(self):
+        self.assertEqual(terminal.wire_command('power.status'), b'power.status\n')
+        for command in ('power.status now', 'power.status;ping', 'power.status\nping', 'power.set 3'):
+            with self.assertRaises(ValueError): terminal.wire_command(command)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                capture.feed(b'GIULIA POWER: mode=3 state=active thermal=normal\nGIULIA CPUFREQ: gov active->idle\n')
+                matched = capture.filtered('power')
+                self.assertEqual(len(matched), 2)
+                commands = terminal.Commands(capture, 'fake')
+                self.assertEqual(commands.accept('watch power.status 2'), 'Polling enabled.')
+                self.assertEqual(commands.watch, ('power.status', 2))
+            finally:
+                capture.close()
+
     def test_slider_commands_require_explicit_positions_and_bounds(self):
         for command in ('slider.status','slider.stop','slider.calibrate up 1',
                         'slider.calibrate middle 32767','slider.calibrate down 100','slider.hid 0','slider.hid 1'):
@@ -54,6 +92,35 @@ class Terminal(unittest.TestCase):
         for command in ('slider.start','slider.calibrate up 0','slider.calibrate down 32768',
                         'slider.calibrate top 100','slider.hid 2','slider.status\nping','slider.hid 1;ping'):
             with self.assertRaises(ValueError): terminal.wire_command(command)
+
+    def test_display_dpu_brightness_and_hz_wire_validation(self):
+        for command in ('display.dpu.status', 'display.brightness 0', 'display.brightness 50',
+                        'display.brightness 100', 'display.hz 60', 'display.hz 120'):
+            self.assertEqual(terminal.wire_command(command), (command + '\n').encode())
+        for command in ('display.dpu.status now', 'display.brightness', 'display.brightness -1',
+                        'display.brightness 101', 'display.brightness 0x32', 'display.brightness 50 extra',
+                        'display.hz', 'display.hz 90', 'display.hz 144', 'display.hz 120;ping',
+                        'display.hz 60\nping', 'display.unknown'):
+            with self.assertRaises(ValueError):
+                terminal.wire_command(command)
+
+    def test_haptics_commands_validate_read_only_probe_and_buzz_bounds(self):
+        self.assertEqual(terminal.wire_command('haptics.status'), b'haptics.status\n')
+        for command in ('haptics.buzz 10', 'haptics.buzz 500', 'haptics.buzz 40 500', 'haptics.buzz 80 3500'):
+            self.assertEqual(terminal.wire_command(command), (command + '\n').encode())
+        for command in ('haptics.status now', 'haptics.buzz', 'haptics.buzz 9', 'haptics.buzz 501',
+                        'haptics.buzz 50 499', 'haptics.buzz 50 3501', 'haptics.buzz 50 1250 extra',
+                        'haptics.buzz 50;ping', 'haptics.buzz 50\nping', 'haptics.start'):
+            with self.assertRaises(ValueError): terminal.wire_command(command)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                commands = terminal.Commands(capture, 'fake')
+                self.assertEqual(commands.accept('watch haptics.status 2'), 'Polling enabled.')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch haptics.buzz 2')
+            finally:
+                capture.close()
 
     def test_split_utf8_and_historical_topic_export(self):
         with tempfile.TemporaryDirectory() as directory:

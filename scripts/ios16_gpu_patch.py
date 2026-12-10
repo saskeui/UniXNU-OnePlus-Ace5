@@ -29,6 +29,10 @@ def gpu_patch(out, root):
              '     "   {"\n')
     names = ['GiuliaGPU.cpp', *units, *[p.name for p in sorted((root/'ios16/gpu').glob('giulia_gpu_*.h'))]]
     sources = {name: source_path(root, name).read_text() for name in names}
+    required_g3 = ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h')
+    missing_g3 = [name for name in required_g3 if name not in sources]
+    if missing_g3:
+        raise FileNotFoundError('Missing required G3 GPU headers: ' + ', '.join(missing_g3))
     sources["giulia_gpu_gunyah_report.h"] = (root/"uefi-overlay/Platforms/OnePlus/giuliaPkg/Drivers/GiuliaInitrdDxe/GpuGunyahReport.h").read_text()
     for path in sorted((root/'ios16/vendor/ArmSmmu4K').glob('*')):
         if path.name.startswith('test_') or (path.suffix not in ('.c','.h') and path.name not in ('LICENSE','SOURCE.json')): continue

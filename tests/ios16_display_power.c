@@ -3,8 +3,8 @@
 #include <string.h>
 #include "../ios16/display/giulia_display_power.h"
 static struct {
-    uint32_t registers[0x1000],fifo[2],irq_original;
-    uint32_t last_w0[8],last_w1[8],last_len[8];
+    uint32_t registers[0x1000],fifo[6],irq_original;
+    uint32_t last_w0[12],last_w1[12],last_w2[12],last_w3[12],last_len[12],last_words[12];
     unsigned writes,commands,fifo_words,reset_after_start,started,polls,complete_after;
     unsigned stuck,missing_done,drop_ack,restore_drop,setup_drop,all_ones,done_generated,drop_final_ack;
     unsigned total_sleep_us;
@@ -38,10 +38,16 @@ static void write32(void *cookie,unsigned offset,uint32_t value)
         return;
     }
     if(offset==0x1ec) {if(hw.started)hw.reset_after_start++;hw.fifo_words=0;return;}
-    if(offset==0x17c) {assert(hw.fifo_words<2);hw.fifo[hw.fifo_words++]=value;return;}
+    if(offset==0x17c) {assert(hw.fifo_words<6);hw.fifo[hw.fifo_words++]=value;return;}
     if(offset==0x90) {
-        assert(value==1 && hw.fifo_words==2);
-        if(hw.commands<8){hw.last_w0[hw.commands]=hw.fifo[0];hw.last_w1[hw.commands]=hw.fifo[1];hw.last_len[hw.commands]=hw.registers[0x4c/4];}
+        assert(value==1 && hw.fifo_words>=2 && (hw.fifo_words&1u)==0u);
+        if(hw.commands<12){
+            hw.last_w0[hw.commands]=hw.fifo[0];hw.last_w1[hw.commands]=hw.fifo[1];
+            hw.last_w2[hw.commands]=hw.fifo_words>2?hw.fifo[2]:0u;
+            hw.last_w3[hw.commands]=hw.fifo_words>3?hw.fifo[3]:0u;
+            hw.last_len[hw.commands]=hw.registers[0x4c/4];
+            hw.last_words[hw.commands]=hw.fifo_words;
+        }
         hw.commands++;hw.started=1;hw.polls=0;hw.done_generated=0;
         hw.registers[8/4]|=2;return;
     }
@@ -123,12 +129,25 @@ int main(void)
     assert(state.known && state.on && !state.sleeping && state.transitions==2 && hw.commands==6);
     assert(hw.last_w0[2]==0x80050011u && hw.last_w0[3]==0x80150035u &&
            hw.last_w0[4]==0x80152053u && hw.last_w0[5]==0x80050029u && hw.total_sleep_us==140000u);
-    /* Verify long write DCS 0x39 packing (e.g. AA577 DBV 0x51 0x06 0x66). */
+    /* Verify long write DCS 0x39 packing (3B DBV, 9B AA577 b0 block, 5B odd-DWORD pad). */
     const uint8_t dbv[3]={0x51u,0x06u,0x66u};
     unsigned acked=0;
     assert(gdp_send_dcs(&sleep_io,&state,0x39u,dbv,3u,&acked)==GDP_OK && acked==1u);
-    assert(hw.last_w0[6]==0xc0390003u && hw.last_w1[6]==0xff660651u && hw.last_len[6]==8u);
+    assert(hw.last_w0[6]==0xc0390003u && hw.last_w1[6]==0xff660651u && hw.last_len[6]==8u && hw.last_words[6]==2u);
+    const uint8_t blk9[9]={0xb0u,0x00u,0x80u,0x00u,0x10u,0x00u,0x00u,0x00u,0x00u};
+    assert(gdp_send_dcs(&sleep_io,&state,0x39u,blk9,9u,&acked)==GDP_OK && acked==1u);
+    assert(hw.last_w0[7]==0xc0390009u && hw.last_w1[7]==0x008000b0u &&
+           hw.last_w2[7]==0x00000010u && hw.last_w3[7]==0xffffff00u &&
+           hw.last_len[7]==16u && hw.last_words[7]==4u);
+    const uint8_t blk5[5]={0xaa,0xbb,0xcc,0xdd,0xee};
+    assert(gdp_send_dcs(&sleep_io,&state,0x39u,blk5,5u,&acked)==GDP_OK && acked==1u);
+    assert(hw.last_w0[8]==0xc0390005u && hw.last_w1[8]==0xddccbbaau &&
+           hw.last_w2[8]==0xffffffeeu && hw.last_w3[8]==0u &&
+           hw.last_len[8]==12u && hw.last_words[8]==4u);
+    const uint8_t oversize[17]={0};
+    assert(gdp_send_dcs(&sleep_io,&state,0x39u,oversize,0u,&acked)==GDP_ARGUMENT);
+    assert(gdp_send_dcs(&sleep_io,&state,0x39u,oversize,17u,&acked)==GDP_ARGUMENT);
     cases++;
-    printf("Native display power: %u DCS on/off, deep-sleep, long-write, W1C preservation, inherited-state, duplicate, stale-done, fault and restoration cases passed\n",cases);
+    printf("Native display power: %u DCS on/off, deep-sleep, multi-dword long-write, W1C preservation, inherited-state, duplicate, stale-done, fault and restoration cases passed\n",cases);
     return 0;
 }

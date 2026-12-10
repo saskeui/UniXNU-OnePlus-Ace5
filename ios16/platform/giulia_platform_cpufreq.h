@@ -1,23 +1,59 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * SM8650 Qualcomm EPSS (qcom,cpufreq-epss) frequency table decoder and
- * thermally-safe sustained OPP selector. Pure logic shared with host tests.
+ * SM8650 Qualcomm EPSS (qcom,cpufreq-epss) frequency table decoder,
+ * thermally-safe sustained OPP selector, and Wave 2 dynamic display/activity/
+ * thermal governor pure state machine. Shared with host tests (-mgeneral-regs-only).
  */
 #ifndef GIULIA_PLATFORM_CPUFREQ_H
 #define GIULIA_PLATFORM_CPUFREQ_H
 #include <stdint.h>
 #include <stddef.h>
+#include "giulia_platform_thermal.h"
 
-#define GCF_MAX_ROWS          40u
-#define GCF_DOMAIN_COUNT      4u
-#define GCF_DOMAIN_SIZE       0x1000u
+#define GCF_MAX_ROWS              40u
+#define GCF_DOMAIN_COUNT          4u
+#define GCF_DOMAIN_SIZE           0x1000u
 
-#define GCF_REG_ENABLE        0x000u
-#define GCF_REG_DOMAIN_STATE  0x020u
-#define GCF_REG_FREQ_LUT      0x100u
-#define GCF_REG_VOLT_LUT      0x200u
-#define GCF_REG_PERF_STATE    0x320u
+#define GCF_REG_ENABLE            0x000u
+#define GCF_REG_DOMAIN_STATE      0x020u
+#define GCF_REG_FREQ_LUT          0x100u
+#define GCF_REG_VOLT_LUT          0x200u
+#define GCF_REG_PERF_STATE        0x320u
 
-#define GCF_SUSTAINED_PCT     80u
+/* Frequency ceiling tiers (% of each domain's max LUT frequency). */
+#define GCF_SUSTAINED_PCT         80u
+#define GCF_IDLE_PCT              50u
+#define GCF_THERMAL_WARN_PCT      60u
+#define GCF_THERMAL_CRIT_PCT      40u
+
+/* Dynamic governor timing intervals (milliseconds, integer-only). */
+#define GCF_IDLE_TIMEOUT_MS       1500ULL
+#define GCF_POLL_ACTIVE_MS        100u
+#define GCF_POLL_IDLE_MS          200u
+#define GCF_POLL_DARK_MS          500u
+#define GCF_THERMAL_POLL_ON_MS    500ULL
+#define GCF_THERMAL_POLL_DARK_MS  2000ULL
+
+/* TSENS v2 thermal guard thresholds in deciCelsius (0.1 C) with 5.0 C hysteresis. */
+#define GCF_TEMP_WARN_HIGH_DC     750   /* >= 75.0 C -> cap at 60% */
+#define GCF_TEMP_WARN_LOW_DC      700   /* <  70.0 C -> clear warn */
+#define GCF_TEMP_CRIT_HIGH_DC     850   /* >= 85.0 C -> cap at 40% */
+#define GCF_TEMP_CRIT_LOW_DC      800   /* <  80.0 C -> step to warn */
+
+enum gcf_gov_state {
+    GCF_GOV_DISABLED = 0,
+    GCF_GOV_AUDIT    = 1,
+    GCF_GOV_STATIC   = 2,
+    GCF_GOV_ACTIVE   = 3,
+    GCF_GOV_IDLE     = 4,
+    GCF_GOV_DARK     = 5,
+    GCF_GOV_THERMAL  = 6,
+};
+
+enum gcf_thermal_level {
+    GCF_THERM_NORMAL = 0,
+    GCF_THERM_WARN   = 1,
+    GCF_THERM_CRIT   = 2,
+};
 
 struct gcf_domain_desc {
     const char *name;
@@ -31,6 +67,30 @@ static const struct gcf_domain_desc gcf_sm8650_domains[GCF_DOMAIN_COUNT] = {
     { "prime-x4",    0x17d93000ULL, 0x80u }, /* cpu7    */
     { "goldl-a720",  0x17d94000ULL, 0x1cu }, /* cpu2..4 */
 };
+
+static inline const char *gcf_state_name(unsigned state)
+{
+    switch (state) {
+    case GCF_GOV_DISABLED: return "disabled";
+    case GCF_GOV_AUDIT:    return "audit";
+    case GCF_GOV_STATIC:   return "static";
+    case GCF_GOV_ACTIVE:   return "active";
+    case GCF_GOV_IDLE:     return "idle";
+    case GCF_GOV_DARK:     return "dark";
+    case GCF_GOV_THERMAL:  return "thermal";
+    default:               return "unknown";
+    }
+}
+
+static inline const char *gcf_thermal_name(unsigned level)
+{
+    switch (level) {
+    case GCF_THERM_NORMAL: return "normal";
+    case GCF_THERM_WARN:   return "warn";
+    case GCF_THERM_CRIT:   return "crit";
+    default:               return "unknown";
+    }
+}
 
 static inline uint32_t gcf_entry_khz(uint32_t entry)
 {
@@ -59,12 +119,15 @@ static inline unsigned gcf_parse_lut(const uint32_t *raw, unsigned raw_count,
     return n;
 }
 
-static inline unsigned gcf_pick_sustained_row(const uint32_t *khz, unsigned count,
-                                              uint32_t cap_khz)
+/* Select the highest OPP row <= pct% of max frequency (further bounded by
+ * optional cap_khz). pct == 0 always selects row 0 (floor frequency). */
+static inline unsigned gcf_pick_row_pct(const uint32_t *khz, unsigned count,
+                                        unsigned pct, uint32_t cap_khz)
 {
-    if (!khz || count == 0) return 0;
+    if (!khz || count == 0 || pct == 0) return 0;
+    if (pct > 100u) pct = 100u;
     uint32_t max_khz = khz[count - 1];
-    uint32_t target = (uint32_t)(((uint64_t)max_khz * GCF_SUSTAINED_PCT) / 100ULL);
+    uint32_t target = (uint32_t)(((uint64_t)max_khz * (uint64_t)pct) / 100ULL);
     if (cap_khz > 0 && cap_khz < target) target = cap_khz;
     unsigned chosen = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -72,5 +135,129 @@ static inline unsigned gcf_pick_sustained_row(const uint32_t *khz, unsigned coun
         else break;
     }
     return chosen;
+}
+
+static inline unsigned gcf_pick_sustained_row(const uint32_t *khz, unsigned count,
+                                              uint32_t cap_khz)
+{
+    return gcf_pick_row_pct(khz, count, GCF_SUSTAINED_PCT, cap_khz);
+}
+
+static inline unsigned gcf_thermal_cap_pct(unsigned level)
+{
+    if (level == GCF_THERM_CRIT) return GCF_THERMAL_CRIT_PCT;
+    if (level == GCF_THERM_WARN) return GCF_THERMAL_WARN_PCT;
+    return 100u;
+}
+
+/* Update thermal throttle level with 5.0 C hysteresis.
+ * Fail-safe: if TSENS is unavailable/unreadable, stay GCF_THERM_NORMAL. */
+static inline unsigned gcf_thermal_update(unsigned prev_level, int32_t peak_dc,
+                                          int tsens_valid)
+{
+    if (!tsens_valid || peak_dc == GTS_TEMP_INVALID) {
+        return GCF_THERM_NORMAL;
+    }
+    if (peak_dc >= GCF_TEMP_CRIT_HIGH_DC) {
+        return GCF_THERM_CRIT;
+    }
+    if (prev_level == GCF_THERM_CRIT) {
+        if (peak_dc >= GCF_TEMP_CRIT_LOW_DC) return GCF_THERM_CRIT;
+        if (peak_dc >= GCF_TEMP_WARN_LOW_DC) return GCF_THERM_WARN;
+        return GCF_THERM_NORMAL;
+    }
+    if (peak_dc >= GCF_TEMP_WARN_HIGH_DC) {
+        return GCF_THERM_WARN;
+    }
+    if (prev_level == GCF_THERM_WARN) {
+        if (peak_dc >= GCF_TEMP_WARN_LOW_DC) return GCF_THERM_WARN;
+        return GCF_THERM_NORMAL;
+    }
+    return GCF_THERM_NORMAL;
+}
+
+struct gcf_gov_ctx {
+    unsigned state;
+    unsigned thermal_level;
+    unsigned target_pct;
+    unsigned transitions;
+    int initialized;
+};
+
+struct gcf_gov_decision {
+    unsigned state;
+    unsigned thermal_level;
+    unsigned target_pct;
+    unsigned poll_ms;
+    int active;
+    int need_boost_wake;
+    int changed;
+};
+
+static inline void gcf_gov_init(struct gcf_gov_ctx *ctx)
+{
+    if (!ctx) return;
+    ctx->state = GCF_GOV_ACTIVE;
+    ctx->thermal_level = GCF_THERM_NORMAL;
+    ctx->target_pct = GCF_SUSTAINED_PCT;
+    ctx->transitions = 0u;
+    ctx->initialized = 0;
+}
+
+/* Evaluate one dynamic governor step. Pure logic, deterministic, zero FP. */
+static inline void gcf_gov_step(struct gcf_gov_ctx *ctx, uint64_t now_ms,
+                                uint64_t last_activity_ms, int display_off,
+                                int32_t peak_dc, int tsens_valid,
+                                struct gcf_gov_decision *out)
+{
+    if (!ctx || !out) return;
+    unsigned prev_state = ctx->state;
+    unsigned prev_therm = ctx->thermal_level;
+    unsigned therm = gcf_thermal_update(prev_therm, peak_dc, tsens_valid);
+    unsigned therm_cap = gcf_thermal_cap_pct(therm);
+    unsigned next_state;
+    unsigned target_pct;
+    unsigned poll_ms;
+    int active = 0;
+    int need_boost_wake = 0;
+
+    if (display_off != 0) {
+        next_state = GCF_GOV_DARK;
+        target_pct = 0u;
+        poll_ms = GCF_POLL_DARK_MS;
+        active = 0;
+        need_boost_wake = 1;
+    } else {
+        active = (now_ms <= last_activity_ms) ||
+            ((now_ms - last_activity_ms) < GCF_IDLE_TIMEOUT_MS);
+        unsigned base_pct = active ? GCF_SUSTAINED_PCT : GCF_IDLE_PCT;
+        if (therm_cap < base_pct) {
+            target_pct = therm_cap;
+            next_state = GCF_GOV_THERMAL;
+        } else {
+            target_pct = base_pct;
+            next_state = active ? GCF_GOV_ACTIVE : GCF_GOV_IDLE;
+        }
+        poll_ms = active ? GCF_POLL_ACTIVE_MS : GCF_POLL_IDLE_MS;
+        need_boost_wake = active ? 0 : 1;
+    }
+
+    int changed = !ctx->initialized || (next_state != prev_state) ||
+        (therm != prev_therm) || (target_pct != ctx->target_pct);
+    if (ctx->initialized && (next_state != prev_state || therm != prev_therm)) {
+        ctx->transitions++;
+    }
+    ctx->state = next_state;
+    ctx->thermal_level = therm;
+    ctx->target_pct = target_pct;
+    ctx->initialized = 1;
+
+    out->state = next_state;
+    out->thermal_level = therm;
+    out->target_pct = target_pct;
+    out->poll_ms = poll_ms;
+    out->active = active;
+    out->need_boost_wake = need_boost_wake;
+    out->changed = changed;
 }
 #endif

@@ -112,6 +112,12 @@ with tempfile.TemporaryDirectory() as directory:
         raise SystemExit('Wi-Fi wait requires a matching runtime and debug terminal')
     if report.get('debug_terminal_enabled') and b'GIULIA SHELL: /dev/giulia-debug ready;' not in (temporary/'kernel.macho').read_bytes():
         raise SystemExit('Missing debug terminal kernel implementation')
+    if report.get('cpufreq'):
+        if report['cpufreq'] not in (1,2,3) or f"giulia_cpufreq={report['cpufreq']}" not in debug_args:
+            raise SystemExit('CPUFreq boot argument/report mismatch')
+        kbytes=(temporary/'kernel.macho').read_bytes()
+        if b'GIULIA CPUFREQ:' not in kbytes or (report['cpufreq']==3 and b'GIULIA POWER:' not in kbytes):
+            raise SystemExit('CPUFreq mode missing matching kernel implementation')
     entry=next(e for e in config['entry'] if e['id']=='xnu')
     if entry['type']!='xnu' or entry['args']!=report['kernel_args']:
         raise SystemExit('Unexpected boot entry')

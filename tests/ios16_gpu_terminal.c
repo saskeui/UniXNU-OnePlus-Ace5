@@ -19,18 +19,24 @@ static void *requester(void *cookie)
 int main(void)
 {
     struct gg_terminal_mailbox m={0};
-    const char *bad[]={"gpu.status ","gpu.observe now","gpu.status\nping","gpu.observe;ping","gpu","gpu.start","GPU.status","",NULL};
+    const char *bad[]={"gpu.status ","gpu.observe now","gpu.status\nping","gpu.observe;ping","gpu","gpu.start","GPU.status","gpu.cmddb now","gpu.cmddb;ping","gpu.gmu.probe now","gpu.gmu.probe\nping","",NULL};
     unsigned i;
     assert(gg_terminal_command("gpu.status")==GGT_STATUS);
     assert(gg_terminal_command("gpu.observe")==GGT_OBSERVE);
+    assert(gg_terminal_command("gpu.cmddb")==GGT_CMDDB);
+    assert(gg_terminal_command("gpu.gmu.probe")==GGT_GMU_PROBE);
+    assert((GGT_HFI_COMMANDS & (GGT_CMDDB | GGT_GMU_PROBE | GGT_STACK | GGT_SHARE)) == 0);
     for(i=0;i<sizeof(bad)/sizeof(bad[0]);++i)assert(!gg_terminal_command(bad[i]));
     assert(!gg_terminal_request(&m,GGT_STATUS));
     assert(gg_terminal_open(&m));assert(!gg_terminal_open(&m));
     assert(!gg_terminal_request(&m,GGT_STATUS|GGT_OBSERVE));
+    assert(!gg_terminal_request(&m,GGT_CMDDB|GGT_GMU_PROBE));
     assert(!gg_terminal_request(&m,GGT_ACTIVE));
     for(i=0;i<1000;++i)assert(gg_terminal_request(&m,GGT_STATUS));
     assert(gg_terminal_request(&m,GGT_OBSERVE));
-    assert(gg_terminal_take(&m)==(GGT_STATUS|GGT_OBSERVE));
+    assert(gg_terminal_request(&m,GGT_CMDDB));
+    assert(gg_terminal_request(&m,GGT_GMU_PROBE));
+    assert(gg_terminal_take(&m)==(GGT_STATUS|GGT_OBSERVE|GGT_CMDDB|GGT_GMU_PROBE));
     assert(!gg_terminal_take(&m));
     assert(gg_terminal_request(&m,GGT_STATUS));
     assert(gg_terminal_close(&m)==GGT_STATUS);

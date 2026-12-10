@@ -12,10 +12,16 @@ int main(void) {
  assert(!vu_dma_allowed(gPhysBase-0x4000,1,0x01000000,0x5111));
  assert(!vu_dma_allowed(gPhysBase+gPhysSize-0x4000,1,0x01000000,0x5111));
  assert(vusb_dma_allowed(gPhysBase,0x4000,36));
+ assert(vusb_dma_allowed(gPhysBase,0x8000,36));
+ assert(!vusb_dma_allowed(gPhysBase,0x2000,36));
+ assert(!vusb_dma_allowed(gPhysBase,0x6000,36));
+ assert(!vusb_dma_allowed(gPhysBase,0x10000,36));
  assert(!vusb_dma_allowed(gPhysBase,0x4000,32));
  assert(!vusb_dma_allowed(gPhysBase+gPhysSize,0x4000,36));
+ assert(!vusb_dma_allowed(gPhysBase+gPhysSize-0x4000,0x8000,36));
  assert(!vusb_dma_allowed(gPhysBase+1,0x4000,36));
  assert(!vusb_dma_allowed(UINT64_MAX-0x3fff,0x4000,64));
+ assert(!vusb_dma_allowed(UINT64_MAX-0x7fff,0x8000,64));
 #if VI_FIRST == 52931584ULL
  assert(VI_PART_BLOCKS==8388608ULL);
  assert(vi_write_allowed(1,52931584ULL,8388608ULL,52931584ULL,2));

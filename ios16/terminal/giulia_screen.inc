@@ -73,10 +73,20 @@ static int gscreen_transmit(uint8_t *out,unsigned capacity,unsigned *length)
         gscreen.width=width;gscreen.height=height;gscreen.bytes=width*height*2u;
         gscreen.offset=0;gscreen.crc=gsc_crc(gscreen.frame,gscreen.bytes);gscreen.active=1;
     }
-    unsigned n=gsc_packet_size(out,capacity,u.mps,gscreen.frame,gscreen.id,
-        gscreen.snapshot,gscreen.offset,gscreen.crc,gscreen.width,gscreen.height);
-    if(!n) {gscreen_disconnect();printf("GIULIA SCREEN: invalid transport bounds\n");return 0;}
-    gscreen.offset+=n-GSC_HEADER_BYTES;
-    if(gscreen.offset==gscreen.bytes)gscreen.active=0;
-    gscreen.yield_log=1;*length=n;return 1;
+    unsigned total=0;
+    while(gscreen.active) {
+        if(total && capacity-total<GSC_HEADER_BYTES+GSC_CHUNK_BYTES)break;
+        unsigned n=gsc_packet_size(out+total,capacity-total,u.mps,gscreen.frame,gscreen.id,
+            gscreen.snapshot,gscreen.offset,gscreen.crc,gscreen.width,gscreen.height);
+        if(!n) {
+            if(total)break;
+            gscreen_disconnect();printf("GIULIA SCREEN: invalid transport bounds\n");return 0;
+        }
+        /* Keep combined multi-packet Bulk IN transfers off exact USB MPS multiples. */
+        if(total && (u.mps==64u || u.mps==512u) && !((total+n)%u.mps))break;
+        total+=n;
+        gscreen.offset+=n-GSC_HEADER_BYTES;
+        if(gscreen.offset==gscreen.bytes)gscreen.active=0;
+    }
+    gscreen.yield_log=1;*length=total;return 1;
 }

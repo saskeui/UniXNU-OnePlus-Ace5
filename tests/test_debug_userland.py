@@ -79,7 +79,7 @@ class DebugUserland(unittest.TestCase):
             block.write_text((reference/'vermeer_ufs_block.c').read_text())
             ios16_terminal.terminal_sources(usb,block,edit)
             result=usb.read_text()
-            self.assertIn('gs_transmit((char *)(u.dma+TX),u.mps-1',result)
+            self.assertIn('gs_transmit((char *)(u.dma+TX),TX_SIZE-1,u.mps',result)
             self.assertIn('gs_receive((const uint8_t *)(u.dma+RX)',result)
             self.assertIn('gs_register();\n    while (!u.failed)',result)
             with self.assertRaises(ValueError):ios16_terminal.terminal_sources(usb,block,edit)

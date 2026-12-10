@@ -31,6 +31,8 @@ MARKERS = (
     b'GIULIA GPU FENCE: unavailable reason=provider-not-registered',
     b'GIULIA GPU FENCE: bytes=',
     b'GIULIA GPU ZAP: pas=13 authenticated=1',
+    b'GIULIA GPU CMDDB: result=',
+    b'GIULIA GPU GMU PROBE: result=',
 )
 SYMBOLS = tuple('_giulia_gpu_' + name for name in (
     'power_acquire', 'power_release', 'smmu_start', 'smmu_stop',

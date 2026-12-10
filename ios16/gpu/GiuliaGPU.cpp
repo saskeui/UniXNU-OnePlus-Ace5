@@ -39,6 +39,9 @@ extern "C" { extern unsigned long gPhysBase, gPhysSize, gVirtBase; }
 #include "giulia_gpu_power.h"
 #include "giulia_gpu_control.h"
 #include "giulia_gpu_gmu_boot.h"
+#include "giulia_gpu_cmd_db.h"
+#include "giulia_gpu_a750_legacy_hfi.h"
+#include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_terminal.h"
 #include "../platform/giulia_platform_power.h"
 #include "giulia_gpu_gunyah_boot.h"
@@ -240,6 +243,10 @@ class GiuliaGPU : public IOService {
     struct gg_gmu_ops gmuOps();
     int gmuCommand(unsigned);
     void gmuReport();
+    int cmdDbCommand();
+    int gmuProbeCommand();
+    static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
+    static int gmuProbeDelay(void *,unsigned);
     static int gmuReadWord(void *,uint32_t,uint32_t *);
     static int gmuWriteWord(void *,uint32_t,uint32_t);
     static int gmuBarrierFn(void *);
@@ -268,6 +275,7 @@ public:
     void stop(IOService *) override;
     void free() override;
 };
+static_assert(sizeof(GiuliaGPU) <= 16384u, "GiuliaGPU exceeds XNU 16 KiB KALLOC_TYPE_SIZE_CHECK");
 OSDefineMetaClassAndStructors(GiuliaGPU, IOService)
 
 bool GiuliaGPU::init(OSDictionary *dictionary)
@@ -819,9 +827,11 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_GMU_LOAD)self->gmuCommand(1);
         if(requests&GGT_GMU_START)self->gmuCommand(2);
         if(requests&GGT_GMU_STATUS)self->gmuCommand(0);
+        if(requests&GGT_GMU_PROBE)self->gmuProbeCommand();
+        if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();
-        if(requests&(GGT_COMMANDS&~(GGT_STATUS|GGT_OBSERVE|GGT_GMU_COMMANDS)))self->hfiCommand(requests);
+        if(requests&GGT_HFI_COMMANDS)self->hfiCommand(requests);
         if(requests&GGT_OBSERVE) {
             IOLog("GIULIA GPU: command=gpu.observe phase=begin device_writes=0\n");
             self->observePower();

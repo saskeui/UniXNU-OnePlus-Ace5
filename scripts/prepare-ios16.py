@@ -67,7 +67,7 @@ def emit_smp_poc_patch(profile: Path, repo: Path, has_gpu: bool):
     if not has_gpu:
         # Adapt pe_fiq.c hunks when 0085-giulia-gunyah-irq.patch is not included.
         old_h1 = (
-            '@@ -82,16 +85,17 @@ find_gicr_pe_base()\n'
+            '@@ -82,16 +91,17 @@ find_gicr_pe_base()\n'
             ' void\n'
             ' pe_init_fiq()\n'
             ' {\n'
@@ -91,7 +91,7 @@ def emit_smp_poc_patch(profile: Path, repo: Path, has_gpu: bool):
             ' \t\tif (error != kSuccess) {\n'
         )
         new_h1 = (
-            '@@ -76,13 +79,14 @@ find_gicr_pe_base()\n'
+            '@@ -76,13 +85,14 @@ find_gicr_pe_base()\n'
             ' void\n'
             ' pe_init_fiq()\n'
             ' {\n'
@@ -109,7 +109,7 @@ def emit_smp_poc_patch(profile: Path, repo: Path, has_gpu: bool):
             ' \t\tif (error != kSuccess) {\n'
         )
         old_h2 = (
-            '@@ -216,16 +220,20 @@ pe_init_fiq()\n'
+            '@@ -216,16 +226,20 @@ pe_init_fiq()\n'
             ' \t__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);\n'
             ' \n'
             ' #if defined(SWEET)\n'
@@ -139,7 +139,7 @@ def emit_smp_poc_patch(profile: Path, repo: Path, has_gpu: bool):
             ' \tuint32_t gicd_ctlr = gicd_read32(GICD_CTLR);\n'
         )
         new_h2 = (
-            '@@ -207,15 +210,17 @@ pe_init_fiq()\n'
+            '@@ -207,15 +216,17 @@ pe_init_fiq()\n'
             ' \t__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);\n'
             ' \n'
             ' #if defined(SWEET)\n'
@@ -170,7 +170,7 @@ def emit_smp_poc_patch(profile: Path, repo: Path, has_gpu: bool):
     (profile / '0087-giulia-smp-gicv4-poc.patch').write_text(src, errors='surrogateescape')
 
 
-def emit_cpufreq_patch(profile: Path, repo: Path):
+def emit_cpufreq_patch(profile: Path, repo: Path, has_gui: bool = False):
     from ios16_sources import kernel_source
     patch = (
         '--- a/bsd/conf/files\n+++ b/bsd/conf/files\n'
@@ -194,8 +194,10 @@ def emit_cpufreq_patch(profile: Path, repo: Path):
         ' \tlock_trace = 1;\n'
         ' }\n'
     )
-    for name in ('giulia_platform_cpufreq.h', 'giulia_platform_cpufreq.c'):
+    for name in ('giulia_platform_thermal.h', 'giulia_platform_cpufreq.h', 'giulia_platform_cpufreq.c'):
         data = kernel_source((repo / 'ios16/platform' / name).read_text())
+        if name == 'giulia_platform_cpufreq.c':
+            data = f'#define GIULIA_HAS_DISPLAY_POWER {1 if has_gui else 0}\n' + data
         patch += ''.join(difflib.unified_diff([], data.splitlines(True),
                                               fromfile='/dev/null', tofile='b/bsd/dev/' + name))
     (profile / '0092-giulia-cpufreq.patch').write_text(patch, encoding='utf-8', newline='\n')
@@ -236,6 +238,7 @@ def main():
          'if (pa < gPhysBase || gPhysSize < VU_DMA_SIZE || pa - gPhysBase > gPhysSize - VU_DMA_SIZE) return 0;\n    if (pa <= 0x100000000ULL - VU_DMA_SIZE) return 1;')
     edit(v/'vermeer_ufs_dma.h', 'pa >= 0x8c0000000ULL && pa <= 0x940000000ULL - VU_DMA_SIZE',
          'pa <= (1ULL << 36) - VU_DMA_SIZE')
+    edit(v/'vermeer_usb_protocol.h', 'size!=0x4000 ||', '(size!=0x4000 && size!=0x8000) ||')
     edit(v/'vermeer_usb_protocol.h', 'pa<0x8c0000000ULL ||\n        pa>=0x940000000ULL || size>0x940000000ULL-pa',
          'pa<gPhysBase ||\n        gPhysSize<size || pa-gPhysBase>gPhysSize-size')
     for path in [usb, probe]:
@@ -393,14 +396,18 @@ def main():
         edit(usb,'help/status/ping/replay','help/status/ping/replay/sample')
         edit(usb,'commands help status ping replay;','commands help status ping replay sample;')
     terminal_sources(usb, block, edit, wifi=a.wifi, gui=a.gui, gpu=a.gpu, audio=a.audio, modem=a.modem)
-    # C7: Adaptive USB debug poll backoff (1 ms active, 8 ms after 50 ms idle).
+    # Wave 2: High-Speed USB 2.0 CDC ACM 32 KiB DMA (16 KiB Bulk IN TX, 4 KiB Bulk OUT RX)
+    # and zero-backoff active burst pacing (0 us burst -> 200 us active -> 1 ms warm -> 8 ms idle).
+    edit(usb,
+         '#define RX 0x1800\n#define TX 0x2000\n#define RX_SIZE 512\n#define TX_SIZE 2048\n#define DMA_SIZE 0x4000',
+         '#define RX 0x2000\n#define TX 0x4000\n#define RX_SIZE 4096\n#define TX_SIZE 16384\n#define DMA_SIZE 0x8000')
     edit(usb, '    gs_register();\n    while (!u.failed) {\n        unsigned count=rd(GEVNTCOUNT)&0xffff;',
-         '    gs_register();\n    unsigned idle_ms=0;\n    while (!u.failed) {\n'
+         '    gs_register();\n    struct gtusb_pacing pace={0,0,0};\n    while (!u.failed) {\n'
          '        uint64_t tx_before=u.tx_bytes;\n        unsigned count=rd(GEVNTCOUNT)&0xffff;')
     edit(usb, '        uint64_t deadline;clock_interval_to_deadline(1,NSEC_PER_MSEC,&deadline);',
-         '        if (count || u.tx_bytes!=tx_before || u.busy[3]) idle_ms=0;\n'
-         '        else if (idle_ms<50) idle_ms++;\n'
-         '        uint64_t deadline;clock_interval_to_deadline(idle_ms>=50?8:1,NSEC_PER_MSEC,&deadline);')
+         '        unsigned wait_us=gtusb_pace_step(&pace,count!=0,u.tx_bytes!=tx_before,u.busy[3]);\n'
+         '        if (!wait_us) continue;\n'
+         '        uint64_t deadline;clock_interval_to_deadline(wait_us,NSEC_PER_USEC,&deadline);')
     # Keep KernelConfigTables.cpp CPU IONameMatch from 0020, drop stale Vermeer SweetCPU.cpp logs
     # so upstream 0065-sweet-smp-psci.patch and 0078-sweet-smp-8-cores.patch apply unmodified.
     cpu_match = v / '0020-vermeer-boot-cpu-match.patch'
@@ -487,7 +494,7 @@ def main():
         capture=capture.replace("[ValidateSet('help','status','ping','replay')]","[ValidateSet('help','status','ping','replay','sample')]")
     emit_aks_quiet_patch(a.out)
     emit_smp_poc_patch(a.out, Path(__file__).resolve().parents[1], has_gpu=a.gpu)
-    emit_cpufreq_patch(a.out, Path(__file__).resolve().parents[1])
+    emit_cpufreq_patch(a.out, Path(__file__).resolve().parents[1], has_gui=a.gui)
     (a.out/'capture-debug.ps1').write_text(capture)
     for name in ('debug-terminal.cmd', 'debug_terminal.py', 'ios16_screen.py', 'ios16_screen_viewer.html', 'terminal-requirements.txt'):
         shutil.copyfile(Path(__file__).resolve().parents[1]/'scripts'/name, a.out/name)
@@ -510,6 +517,11 @@ def main():
             if b'\r\n' in raw:generated.write_bytes(raw.replace(b'\r\n',b'\n'))
     (a.out/'profile.json').write_text(json.dumps({'device':'OnePlus Ace 5 PKG110',
         'usb_terminal_protocol':2,
+        'usb_cdc_high_speed_tuning':True,
+        'usb_tx_buffer_bytes':16384,
+        'usb_rx_buffer_bytes':4096,
+        'haptics_probe_included':True,
+        'haptics_hardware':'PM8550B SPMI v7 SID 7 HAP525_HV (0xf000/0xf100/0xf200)',
         'high_physical_cache_sync_fix':True,
         'debug_userland_trust_included':bool(debug_trust),
         'usb_terminal_host':'debug-terminal.cmd',

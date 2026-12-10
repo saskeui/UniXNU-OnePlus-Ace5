@@ -14,6 +14,10 @@ with tempfile.TemporaryDirectory() as folder:
     assert 'static int gaudio_command(const char *cmd)' in source
     assert 'audio.status audio.map' in source
     assert 'if(!strcmp(cmd,"keys.status")) {giulia_keys_debug();return 1;}' in source
+    assert 'if(!strcmp(cmd,"power.status")) {giulia_power_status();return 1;}' in source
+    assert 'GIULIA TERM: power=power.status' in source
+    assert 'if(!strcmp(cmd,"display.dpu.status")) {(void)giulia_display_dpu_status();return 1;}' in source
+    assert 'display.dpu.status display.brightness display.hz' in source
     if (profile/'0083-giulia-physical-keys.patch').is_file():
         assert '#define GIULIA_KEYS_INCLUDED 1' in source
         assert 'extern void giulia_keys_debug(void);' in source
@@ -26,6 +30,11 @@ with tempfile.TemporaryDirectory() as folder:
     assert 'GIULIA SHELL: /dev/giulia-debug ready;' in source
     assert 'GIULIA REG: mapped slot=' in source
     assert 'gr_command(cmd)' in source
+    assert 'ghap_command(cmd)' in source
+    assert 'gtusb_pace_step(&pace,' in source
+    assert '#define TX_SIZE 16384' in source
+    assert '#define RX_SIZE 4096' in source
+    assert '#define DMA_SIZE 0x8000' in source
     assert 'reboot_kernel(RB_AUTOBOOT,NULL)' in source
     assert 'int giulia_reboot_finish(void)' in source
     assert '0x84000009u' in source

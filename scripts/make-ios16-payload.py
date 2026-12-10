@@ -49,7 +49,7 @@ def main():
     p.add_argument('--fb-threads',type=int,choices=range(1,5),metavar='1..4',default=None,help='Optional parallel framebuffer stripe threads (1..4; omitted lets kernel auto-size from cpus)')
     p.add_argument('--keys',action=argparse.BooleanOptionalAction,default=None,help='Explicitly emit giulia_keys=1 or giulia_keys=0 (omitted keeps kernel default enabled=1)')
     p.add_argument('--display-sleep',action='store_true',help='Opt-in true 0-nit AA577 OLED deep sleep (DCS 0x28+0x10 / 0x11+0x35+0x53+0x29)')
-    p.add_argument('--cpufreq',type=int,choices=(0,1,2),default=0,help='Opt-in SM8650 EPSS CPUFreq mode (0=off, 1=audit, 2=sustained boost)')
+    p.add_argument('--cpufreq',type=int,choices=(0,1,2,3),default=0,help='Opt-in SM8650 EPSS CPUFreq mode (0=off, 1=audit, 2=sustained boost, 3=dynamic display/thermal governor)')
     p.add_argument('--quiet-tracers',action='store_true',help='Silence default-on kernel tracers (sweetiolog=- sweetnull=- sweetsample=-)')
     a=p.parse_args()
     if a.trace_launch_services:a.trace_services=True
@@ -116,6 +116,8 @@ def main():
         raise ValueError('Multi-core --cpus requires an SMP-enabled kernel')
     if a.cpufreq and b'GIULIA CPUFREQ:' not in a.kernel.read_bytes():
         raise ValueError('--cpufreq requires a kernel compiled with SM8650 EPSS support')
+    if a.cpufreq == 3 and b'GIULIA POWER:' not in a.kernel.read_bytes():
+        raise ValueError('--cpufreq 3 requires a kernel compiled with the dynamic EPSS/TSENS governor')
     args=f'-v serial=3 debug=0x14e cpus={a.cpus} rd=vermeerufs0 vermeer_usb=1 vermeer_ufs_highdma=1'
     if a.cpufreq:args+=f' giulia_cpufreq={a.cpufreq}'
     if a.debug_terminal:

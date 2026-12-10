@@ -17,6 +17,13 @@ for flags in product((False, True), repeat=3):
             arm = folder / 'iokit/Kernel/arm'
             assert 'giulia_sha256.h' in (arm / 'giulia_gpu_pack.h').read_text()
             assert 'giulia_platform_power_report.h' in (arm / 'giulia_platform_power.h').read_text()
+            gpu_cpp = (arm / 'GiuliaGPU.cpp').read_text()
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h'):
+                assert (arm / header).is_file(), header
+                assert f'#include "{header}"' in gpu_cpp, header
+                body = (arm / header).read_text()
+                assert '#include <stdint.h>' not in body and '#include <stddef.h>' not in body, header
+            assert 'static_assert(sizeof(GiuliaGPU) <= 16384u' in gpu_cpp
             for source in (Path(__file__).resolve().parents[1] / 'ios16/gpu').iterdir():
                 expected = 'giulia_gpu_fence_native.cpp' if source.name == 'giulia_gpu_fence_native.c' else source.name
                 assert (arm / expected).is_file(), expected

@@ -52,6 +52,8 @@ struct SweetHIDTouch {
 };
 static SweetHIDButtons *gSweetButtons;
 static SweetHIDTouch *gSweetTouch;
+static unsigned boost_count;
+extern "C" void giulia_cpufreq_boost(void) { boost_count++; }
 #include "../ios16/display/giulia_input_hid.inc"
 int main()
 {
@@ -88,5 +90,6 @@ int main()
     assert(giulia_slider_ring(1) && buttons.count==6);
     failEvent=true;assert(!giulia_slider_ring(0) && buttons.fSliderRing==1);
     failEvent=false;assert(giulia_slider_ring(0) && buttons.count==7 && !buttons.last.down);
+    assert(boost_count > 0);
     puts("Remote HID provider: service readiness, native endpoint transform, isolated contact slot and page/usage validation passed");
 }

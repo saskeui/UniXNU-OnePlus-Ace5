@@ -2,22 +2,58 @@
 #include "../common/giulia_input_provider.h"
 extern "C" vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
 static volatile unsigned giulia_panel_off_flag;
-static void (*giulia_panel_wake_cb)(void);
+#define GIULIA_DISPLAY_WAKE_SLOTS 4u
+static void (*giulia_panel_wake_cbs[GIULIA_DISPLAY_WAKE_SLOTS])(void);
+static void (*giulia_panel_backlight_wake_cb)(void);
 extern "C" int giulia_display_is_off(void)
 {return __atomic_load_n(&giulia_panel_off_flag,__ATOMIC_ACQUIRE)!=0u;}
 extern "C" void giulia_display_register_wake(void (*callback)(void))
-{__atomic_store_n(&giulia_panel_wake_cb,callback,__ATOMIC_RELEASE);}
+{
+    if(!callback)return;
+    for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+        if(__atomic_load_n(&giulia_panel_wake_cbs[i],__ATOMIC_ACQUIRE)==callback)return;
+    }
+    for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+        void (*expected)(void)=NULL;
+        if(__atomic_compare_exchange_n(&giulia_panel_wake_cbs[i],&expected,callback,
+                0,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+    }
+}
+extern "C" void giulia_display_unregister_wake(void (*callback)(void))
+{
+    if(!callback)return;
+    for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+        void (*expected)(void)=callback;
+        (void)__atomic_compare_exchange_n(&giulia_panel_wake_cbs[i],&expected,
+            (void (*)(void))NULL,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    }
+}
+static inline __attribute__((unused)) void giulia_display_register_backlight_wake(void (*callback)(void))
+{__atomic_store_n(&giulia_panel_backlight_wake_cb,callback,__ATOMIC_RELEASE);}
 static uint32_t giulia_panel_read(void *context,unsigned offset)
 {
-    vm_offset_t base=(vm_offset_t)context;
-    uint32_t value=*(volatile uint32_t *)(base+offset);
-    __asm__ volatile("dsb sy" ::: "memory");return value;
+    vm_offset_t addr=(vm_offset_t)context+offset;
+#if defined(__aarch64__)
+    uint32_t value;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(addr) : "memory");
+    __asm__ volatile("dmb oshld" ::: "memory");
+    return value;
+#else
+    uint32_t value=*(volatile uint32_t *)addr;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return value;
+#endif
 }
 static void giulia_panel_write(void *context,unsigned offset,uint32_t value)
 {
-    vm_offset_t base=(vm_offset_t)context;
-    *(volatile uint32_t *)(base+offset)=value;
+    vm_offset_t addr=(vm_offset_t)context+offset;
+#if defined(__aarch64__)
+    __asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(addr) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    *(volatile uint32_t *)addr=value;
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
 }
 static void giulia_panel_delay(void *context,unsigned us)
 {
@@ -51,8 +87,12 @@ IOReturn AppleCLCD::setDisplayPower(uint64_t requested)
     }
     if(!error && requested) {
         wakeVsyncFast();
-        void (*cb)(void)=__atomic_load_n(&giulia_panel_wake_cb,__ATOMIC_ACQUIRE);
-        if(cb)cb();
+        void (*bl_cb)(void)=__atomic_load_n(&giulia_panel_backlight_wake_cb,__ATOMIC_ACQUIRE);
+        if(bl_cb)bl_cb();
+        for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+            void (*cb)(void)=__atomic_load_n(&giulia_panel_wake_cbs[i],__ATOMIC_ACQUIRE);
+            if(cb)cb();
+        }
     }
     setProperty("GiuliaDisplayPowerRequested",requested,64);
     setProperty("GiuliaDisplayPowerKnown",fDisplayPower.known!=0);

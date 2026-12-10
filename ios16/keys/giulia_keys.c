@@ -79,6 +79,7 @@ static void gkeys_worker(void *arg,wait_result_t result)
         for(unsigned k=0;k<3;k++)if(changed&(1u<<k)) {
             unsigned down=!!(gkeys.filter.stable&(1u<<k));
             if(giulia_physical_button(gkeys_usage[k],down)) {
+                giulia_cpufreq_boost();
                 gkeys.filter.delivered^=1u<<k;
                 GK_STATUS_INC(events);
                 printf("GIULIA KEYS: usage=%#x down=%u pon=%#x gpio=%#x\n",gkeys_usage[k],down,pon,gpio);
