@@ -718,31 +718,40 @@ class TestIos16DualbootUfsBindingAndCWriteLock(unittest.TestCase):
                     ios16_dualboot_ufs.parse_crc32(forbidden)
 
             # Test binding on BOTH raw upstream Vermeer sources AND pre-patched single-boot Ace 5 sources
+            # across BOTH explicit "guid" selector and legacy post-repartition hex CRC32 input.
             for mode in ("upstream_vermeer", "ace5_singleboot"):
-                v_dir = td / mode
-                v_dir.mkdir()
-                self._stage_vermeer_sources(v_dir)
-                blk = v_dir / "vermeer_ufs_block.c"
-                prb = v_dir / "vermeer_ufs_probe.c"
-                pol = v_dir / "vermeer_media_policy.h"
+                for sel_tag, sel_val in (("crc", post_crc), ("guid", "guid")):
+                    v_dir = td / f"{mode}_{sel_tag}"
+                    v_dir.mkdir()
+                    self._stage_vermeer_sources(v_dir)
+                    blk = v_dir / "vermeer_ufs_block.c"
+                    prb = v_dir / "vermeer_ufs_probe.c"
+                    pol = v_dir / "vermeer_media_policy.h"
 
-                if mode == "ace5_singleboot":
-                    prb.write_text(prb.read_text().replace("61842431U", "61321215U").replace("0x45fbee46U", "0x3ce69154U"))
-                    pol.write_text(pol.read_text().replace("2570304ULL", "3920350ULL").replace("59272123ULL", "57400861ULL"))
-                    blk.write_text(blk.read_text().replace("g.first != 2570304 || g.blocks != 59272123", "g.first != 3920350 || g.blocks != 57400861"))
+                    if mode == "ace5_singleboot":
+                        prb.write_text(prb.read_text().replace("61842431U", "61321215U").replace("0x45fbee46U", "0x3ce69154U"))
+                        pol.write_text(pol.read_text().replace("2570304ULL", "3920350ULL").replace("59272123ULL", "57400861ULL"))
+                        blk.write_text(blk.read_text().replace("g.first != 2570304 || g.blocks != 59272123", "g.first != 3920350 || g.blocks != 57400861"))
 
-                meta = ios16_dualboot_ufs.apply_dualboot_ios_root_binding(v_dir, blk, prb, post_crc)
-                self.assertEqual(meta["partition_name"], "ios_root")
-                self.assertEqual(meta["first_lba"], 52931584)
-                self.assertEqual(meta["part_blocks"], 8388608)
-                self.assertEqual(meta["expected_crc32"], post_crc)
-                self.assertIn(f"#define EXPECTED_CRC32 {post_crc}U", prb.read_text())
-                self.assertIn("#define EXPECTED_LAST_LBA 61321215U", prb.read_text())
-                self.assertIn("g.first != 52931584 || g.blocks != 8388608", blk.read_text())
-                self.assertIn("ios_root first=%llu blocks=%llu", blk.read_text())
+                    meta = ios16_dualboot_ufs.apply_dualboot_ios_root_binding(v_dir, blk, prb, sel_val)
+                    self.assertEqual(meta["partition_name"], "ios_root")
+                    self.assertEqual(meta["identity_mode"], "disk-guid")
+                    self.assertEqual(meta["disk_guid"], STOCK_SDA_DISK_GUID)
+                    self.assertEqual(meta["first_lba"], 52931584)
+                    self.assertEqual(meta["part_blocks"], 8388608)
+                    expected_crc_meta = post_crc if sel_tag == "crc" else None
+                    expected_crc_macro = f"{post_crc}U" if sel_tag == "crc" else "0x00000000U"
+                    self.assertEqual(meta["expected_crc32"], expected_crc_meta)
+                    prb_text = prb.read_text()
+                    self.assertIn(f"#define EXPECTED_CRC32 {expected_crc_macro}", prb_text)
+                    self.assertIn("#define EXPECTED_LAST_LBA 61321215U", prb_text)
+                    self.assertIn("gd_verify_lba01", prb_text)
+                    self.assertIn("XNU UFS READ: PASS - DUALBOOT DISK GUID MATCH", prb_text)
+                    self.assertIn("g.first != 52931584 || g.blocks != 8388608", blk.read_text())
+                    self.assertIn("ios_root first=%llu blocks=%llu", blk.read_text())
 
             # Compile and run a C verification test with ASan + UBSan against the bound headers!
-            v_bound = td / "ace5_singleboot"
+            v_bound = td / "ace5_singleboot_guid"
             c_test = td / "test_dualboot_lock.c"
             c_bin = td / "test_dualboot_lock"
             c_test.write_text(
@@ -822,6 +831,205 @@ int main(int argc, char **argv) {
             )
             run = subprocess.run([str(c_bin), str(gpt_dump)], capture_output=True, text=True, check=True)
             self.assertIn("C_WRITE_LOCK_AND_GPT_PASS", run.stdout)
+
+    def test_dualboot_disk_guid_selector_and_compiled_c_verifier(self):
+        """Verify Disk GUID + GPT header CRC32 invariants across Slot A & Slot B without needing reference checkout."""
+        gcc = shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(gcc, "gcc or clang is required to compile C Disk GUID verification test")
+
+        # 1. Selector validation (positive & negative)
+        sel_guid = ios16_dualboot_ufs.parse_dualboot_selector("guid")
+        self.assertEqual(sel_guid["identity_mode"], "disk-guid")
+        self.assertEqual(sel_guid["disk_guid"], STOCK_SDA_DISK_GUID)
+        self.assertEqual(
+            sel_guid["disk_guid_bytes_le"],
+            bytes.fromhex("7280b769c1231c54da56153bee235277"),
+        )
+        self.assertIsNone(sel_guid["reference_crc32"])
+
+        sel_uuid = ios16_dualboot_ufs.parse_dualboot_selector(f"guid:{STOCK_SDA_DISK_GUID.lower()}")
+        self.assertEqual(sel_uuid["disk_guid"], STOCK_SDA_DISK_GUID)
+        self.assertIsNone(sel_uuid["reference_crc32"])
+
+        sel_crc = ios16_dualboot_ufs.parse_dualboot_selector("0xd1a8b0c6")
+        self.assertEqual(sel_crc["identity_mode"], "disk-guid")
+        self.assertEqual(sel_crc["disk_guid"], STOCK_SDA_DISK_GUID)
+        self.assertEqual(sel_crc["reference_crc32"], 0xD1A8B0C6)
+
+        for bad in (
+            "",
+            "   ",
+            True,
+            False,
+            None,
+            0,
+            "0x45fbee46U",
+            "0x3ce69154U",
+            "00000000-0000-0000-0000-000000000000",
+            STOCK_SDE_DISK_GUID,
+            ios16_dualboot_ufs.DUALBOOT_PARTITION_GUID,
+            ios16_dualboot_ufs.DUALBOOT_TYPE_GUID,
+            "not-a-guid-or-crc",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                ios16_dualboot_ufs.parse_dualboot_selector(bad)
+
+        # 2. Patch minimal representative Vermeer UFS files and extract verbatim emitted C verifier
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            v_dir = td / "vermeer"
+            v_dir.mkdir()
+            (v_dir / "vermeer_gpt.h").write_text('const char name[] = "userdata";\n')
+            (v_dir / "vermeer_media_policy.h").write_text(
+                "#define VI_FIRST 3920350ULL\n#define VI_PART_BLOCKS 57400861ULL\n"
+            )
+            (v_dir / "vermeer_ufs_block.c").write_text(
+                'if (!error && (g.first != 3920350 || g.blocks != 57400861)) error = ENXIO;\n'
+                'printf("VERMEER BLOCK: GPT CRC/bounds verified; userdata first=%llu blocks=%llu\\n", vb.first, vb.blocks);\n'
+            )
+            prb = v_dir / "vermeer_ufs_probe.c"
+            prb.write_text(
+                "#define EXPECTED_LAST_LBA 61321215U\n"
+                "#define EXPECTED_CRC32 0x3ce69154U\n"
+                "int vermeer_ufs_probe(void)\n"
+                "{\n"
+                "    unsigned differences = vermeer_ufs_crc32(DATA, 8192) != EXPECTED_CRC32;\n"
+                '    hex(18, "BYTES READ: ", 8192);\n'
+                '    hex(19, "CRC CHECK FAILED (0=OK): ", differences);\n'
+                '    hex(20, "READ CRC32: ", vermeer_ufs_crc32(DATA, 8192));\n'
+                '    hex(21, "ANDROID CRC32: ", EXPECTED_CRC32);\n'
+                '    text(23, differences ? "UFS READ: DATA MISMATCH" : "XNU UFS READ: PASS - ANDROID CRC MATCH");\n'
+                "    rc = differences ? 13 : 0;\n"
+                "    return rc;\n"
+                "}\n"
+            )
+
+            meta = ios16_dualboot_ufs.apply_dualboot_ios_root_binding(
+                v_dir, v_dir / "vermeer_ufs_block.c", prb, "guid"
+            )
+            self.assertEqual(meta["identity_mode"], "disk-guid")
+            self.assertEqual(meta["disk_guid"], STOCK_SDA_DISK_GUID)
+            self.assertEqual(meta["disk_guid_bytes_le"], "7280b769c1231c54da56153bee235277")
+            self.assertIsNone(meta["expected_crc32"])
+
+            # Idempotent second invocation must succeed without source drift
+            meta2 = ios16_dualboot_ufs.apply_dualboot_ios_root_binding(
+                v_dir, v_dir / "vermeer_ufs_block.c", prb, "guid"
+            )
+            self.assertEqual(meta2, meta)
+
+            prb_text = prb.read_text()
+            self.assertIn("#define EXPECTED_CRC32 0x00000000U", prb_text)
+            self.assertIn("XNU UFS READ: PASS - DUALBOOT DISK GUID MATCH", prb_text)
+            begin_marker = ios16_dualboot_ufs._VERIFIER_BEGIN
+            end_marker = ios16_dualboot_ufs._VERIFIER_END
+            verifier_src = prb_text[prb_text.index(begin_marker):prb_text.index(end_marker) + len(end_marker)]
+
+            # 3. Build Slot A active and Slot B active LBA 0..1 images in memory (cross-platform, no os.pwrite)
+            mbr = bytearray(SECTOR_SIZE)
+            mbr[446 + 4] = 0xEE
+            struct.pack_into("<II", mbr, 446 + 8, 1, 0xFFFFFFFF)
+            mbr[510:512] = b"\x55\xaa"
+
+            def _make_lba01(entries_crc: int, *, disk_guid: str = STOCK_SDA_DISK_GUID,
+                            current_lba: int = 1, backup_lba: int = 61321215) -> bytes:
+                hdr = _build_gpt_header(
+                    current_lba, backup_lba, 6, 61321210, disk_guid, 2, STOCK_SDA_NUM_ENTRIES, entries_crc
+                )
+                return bytes(mbr) + hdr
+
+            slot_a_lba01 = _make_lba01(0x83328FAC)
+            slot_b_lba01 = _make_lba01(0x12345678)
+            self.assertNotEqual(_crc32(slot_a_lba01), _crc32(slot_b_lba01))
+
+            slot_a_path = td / "slot_a.bin"
+            slot_b_path = td / "slot_b.bin"
+            slot_a_path.write_bytes(slot_a_lba01)
+            slot_b_path.write_bytes(slot_b_lba01)
+
+            c_src = td / "test_gd_verify.c"
+            c_bin = td / ("test_gd_verify.exe" if os.name == "nt" else "test_gd_verify")
+            c_src.write_text(
+                "#include <assert.h>\n"
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                "#include <string.h>\n"
+                + verifier_src
+                + "\n"
+                "static void recompute_hdr_crc(uint8_t *h) {\n"
+                "    uint32_t sz = gd_le32(h + 12);\n"
+                "    h[16] = h[17] = h[18] = h[19] = 0;\n"
+                "    uint32_t crc = ~0U;\n"
+                "    for (uint32_t i = 0; i < sz; i++) {\n"
+                "        crc ^= h[i];\n"
+                "        for (unsigned bit = 0; bit < 8; bit++)\n"
+                "            crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));\n"
+                "    }\n"
+                "    crc = ~crc;\n"
+                "    h[16] = (uint8_t)(crc & 0xffU);\n"
+                "    h[17] = (uint8_t)((crc >> 8) & 0xffU);\n"
+                "    h[18] = (uint8_t)((crc >> 16) & 0xffU);\n"
+                "    h[19] = (uint8_t)((crc >> 24) & 0xffU);\n"
+                "}\n"
+                "static void load_8k(const char *path, uint8_t out[8192]) {\n"
+                '    FILE *f = fopen(path, "rb");\n'
+                "    assert(f != NULL);\n"
+                "    assert(fread(out, 1, 8192, f) == 8192);\n"
+                "    fclose(f);\n"
+                "}\n"
+                "int main(int argc, char **argv) {\n"
+                "    assert(argc == 3);\n"
+                "    uint8_t a[8192], b[8192], bad[8192];\n"
+                "    uint32_t stored = 0, calc = 0;\n"
+                "    load_8k(argv[1], a);\n"
+                "    load_8k(argv[2], b);\n"
+                "    /* Both Slot A and Slot B LBA 0..1 MUST pass with identical kernel verifier */\n"
+                "    assert(gd_verify_lba01(a, 61321215ULL, &stored, &calc) == 0 && stored == calc);\n"
+                "    assert(gd_verify_lba01(b, 61321215ULL, &stored, &calc) == 0 && stored == calc);\n"
+                "    /* 1. Missing PMBR 0x55AA -> rc=1 */\n"
+                "    memcpy(bad, a, 8192); bad[510] = 0;\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 1);\n"
+                "    /* 2. Missing PMBR 0xEE -> rc=2 */\n"
+                "    memcpy(bad, a, 8192); bad[450] = 0x83;\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 2);\n"
+                "    /* 3. Bad EFI PART signature -> rc=3 */\n"
+                "    memcpy(bad, a, 8192); bad[4096] = 'X';\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 3);\n"
+                "    /* 4. Bad revision -> rc=4 */\n"
+                "    memcpy(bad, a, 8192); bad[4096 + 8] = 1;\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 4);\n"
+                "    /* 5. Bad hdr_size -> rc=5 */\n"
+                "    memcpy(bad, a, 8192); bad[4096 + 12] = 91;\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 5);\n"
+                "    /* 6. Non-zero reserved -> rc=6 */\n"
+                "    memcpy(bad, a, 8192); bad[4096 + 20] = 1;\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 6);\n"
+                "    /* 7. Corrupted GPT header CRC32 -> rc=7 */\n"
+                "    memcpy(bad, a, 8192); bad[4096 + 88] ^= 1;\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 7 && stored != calc);\n"
+                "    /* 8. Wrong current_lba (with recomputed CRC) -> rc=8 */\n"
+                "    memcpy(bad, a, 8192); bad[4096 + 24] = 2; recompute_hdr_crc(bad + 4096);\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 8);\n"
+                "    /* 9. Wrong backup_lba (K70 61842431, with recomputed CRC) -> rc=9 */\n"
+                "    memcpy(bad, a, 8192);\n"
+                "    uint64_t k70_last = 61842431ULL;\n"
+                "    for (unsigned i = 0; i < 8; i++) bad[4096 + 32 + i] = (uint8_t)(k70_last >> (8 * i));\n"
+                "    recompute_hdr_crc(bad + 4096);\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 9);\n"
+                "    /* 10. Wrong Disk GUID (1 bit flipped, with recomputed CRC) -> rc=10 */\n"
+                "    memcpy(bad, a, 8192); bad[4096 + 56] ^= 0x01; recompute_hdr_crc(bad + 4096);\n"
+                "    assert(gd_verify_lba01(bad, 61321215ULL, &stored, &calc) == 10);\n"
+                '    printf("C_DISK_GUID_SLOT_AB_PASS\\n");\n'
+                "    return 0;\n"
+                "}\n"
+            )
+            cmd = [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror"]
+            if os.name != "nt":
+                cmd.append("-fsanitize=address,undefined")
+            cmd += [str(c_src), "-o", str(c_bin)]
+            subprocess.run(cmd, check=True)
+            run = subprocess.run([str(c_bin), str(slot_a_path), str(slot_b_path)], capture_output=True, text=True, check=True)
+            self.assertIn("C_DISK_GUID_SLOT_AB_PASS", run.stdout)
 
 
 class TestGiuliaInitrdDxeSourceContract(unittest.TestCase):

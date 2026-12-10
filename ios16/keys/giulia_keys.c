@@ -47,9 +47,9 @@ static void gkeys_write(void *ctx,unsigned space,unsigned offset,uint32_t value)
 }
 static void gkeys_delay(void *ctx,unsigned us){(void)ctx;delay(us);}
 static const struct gk_io gkeys_io={NULL,gkeys_read,gkeys_write,gkeys_delay};
-static void gkeys_wait(void)
+static void gkeys_wait(unsigned ms)
 {
-    uint64_t deadline;clock_interval_to_deadline(20,NSEC_PER_MSEC,&deadline);
+    uint64_t deadline;clock_interval_to_deadline(ms,NSEC_PER_MSEC,&deadline);
     assert_wait_deadline((event_t)&gkeys,THREAD_UNINT,deadline);
     thread_block(THREAD_CONTINUE_NULL);
 }
@@ -72,9 +72,10 @@ static void gkeys_worker(void *arg,wait_result_t result)
         error=gk_read(&gkeys_io,&gkeys.hw,&gkeys.hw.pon,0x10,&pon);if(error)break;
         error=gk_read(&gkeys_io,&gkeys.hw,&gkeys.hw.gpio,0x10,&gpio);if(error)break;
         uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
-        unsigned changed=gk_filter_sample(&gkeys.filter,gk_decode(pon,gpio),ns/1000000);
+        unsigned raw=gk_decode(pon,gpio);
+        unsigned changed=gk_filter_sample(&gkeys.filter,raw,ns/1000000);
         GK_STATUS_SET(pon,pon);GK_STATUS_SET(gpio,gpio);
-        GK_STATUS_SET(raw,gk_decode(pon,gpio));GK_STATUS_INC(samples);
+        GK_STATUS_SET(raw,raw);GK_STATUS_INC(samples);
         for(unsigned k=0;k<3;k++)if(changed&(1u<<k)) {
             unsigned down=!!(gkeys.filter.stable&(1u<<k));
             if(giulia_physical_button(gkeys_usage[k],down)) {
@@ -84,7 +85,7 @@ static void gkeys_worker(void *arg,wait_result_t result)
             } else GK_STATUS_INC(retries);
         }
         gkeys_publish(2,GK_OK);
-        gkeys_wait();
+        gkeys_wait((raw || raw!=gkeys.filter.stable)?10u:20u);
     }
 done:
     if(error)GK_STATUS_INC(errors);
@@ -98,7 +99,7 @@ done:
             } else GK_STATUS_INC(retries);
         }
         gkeys_publish(4,error);
-        if(gkeys.filter.delivered)gkeys_wait();
+        if(gkeys.filter.delivered)gkeys_wait(20u);
     }
     printf("GIULIA KEYS: stopped error=%d status=%#x; GUI continues\n",error,gkeys.hw.status);
     gkeys_publish(5,error);

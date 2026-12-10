@@ -14,7 +14,7 @@ struct model {
     unsigned cx_after_delay,lose_cx_at_final,cx_reads;
     unsigned cfg_reads,lose_cfg_at_final,drop_final_reg;
     unsigned reset_reads,release_reset_read,reset_proven,inherit_gmu_after_bus;
-    unsigned inherited_gmu,gmu_enable_calls,keep_halt,ahb_stays_zero;
+    unsigned inherited_gmu,gmu_enable_calls,keep_halt,ahb_stays_zero,hub_stays_zero;
     unsigned enabled_reads[GPP_REGISTER_COUNT];
     unsigned reg_reads[GPP_REGISTER_COUNT];
     unsigned resources[64],operations[64];
@@ -77,6 +77,7 @@ static uint64_t resource(void *cookie,unsigned id,unsigned op,uint32_t requested
             if(!m->cx_after_delay)m->regs[GPP_REG_CX_HW]|=0x80000000u;
         } else if(id==GPP_AXI_CLK)m->regs[reg]|=1u; /* HALT_SKIP need not toggle */
         else if(id==GPP_AHB_CLK && m->ahb_stays_zero) { /* provider-return proof */ }
+        else if(id==GPP_HUB_CLK && m->hub_stays_zero) { m->regs[reg]=0u; }
         else if(m->keep_halt && id!=GPP_CXO_CLK)m->regs[reg]|=1u; /* VOTED */
         else m->regs[reg]=(m->regs[reg]&~0x80000000u)|1u;
     } else {
@@ -104,7 +105,8 @@ static uint64_t read_reg(void *cookie,unsigned reg,uint32_t *value)
     if(reg==GPP_REG_SYSRESET) {
         unsigned i;assert(m->rates[1]==200000000u);
         for(i=GPP_REG_CXO;i<=GPP_REG_SMMU;i++)
-            if(!(i==GPP_REG_AHB && m->ahb_stays_zero))assert(m->regs[i]&1);
+            if(!(i==GPP_REG_AHB && m->ahb_stays_zero) &&
+               !(i==GPP_REG_HUB && m->hub_stays_zero))assert(m->regs[i]&1);
         if(!m->inherited_gmu && !m->reset_reads)
             assert(!m->rates[0] && !(m->regs[GPP_REG_GMU]&1));
     }
@@ -243,11 +245,16 @@ int main(void)
     assert(run(&m,&r)==GPP_ERR_RATE && !(r.flags&GPP_READY));
     reset_model(&m);m.inherit_gmu_after_bus=1;
     assert(run(&m,&r)==GPP_ERR_INITIAL);no_gmu_mutation(&m);
-    /* VOTED branches keep their hardware halt bit; AHB reads CBCR=0 on this
-     * board after a successful enable. Neither may block the preparation. */
+    /* VOTED branches keep their hardware halt bit; AHB and HUB (AON) read
+     * CBCR=0 (CLK_OFF=0) on this board after a successful enable. Neither may
+     * block preparation, while HUB stuck at 0x80000000 (halted-off) still fails. */
     reset_model(&m);m.keep_halt=1;assert(run(&m,&r)==GPP_OK);
     reset_model(&m);m.ahb_stays_zero=1;m.regs[GPP_REG_AHB]=0;assert(run(&m,&r)==GPP_OK);
     assert(r.values[GPP_REG_AHB]==0);
+    reset_model(&m);m.hub_stays_zero=1;m.regs[GPP_REG_HUB]=0;assert(run(&m,&r)==GPP_OK);
+    assert(r.values[GPP_REG_HUB]==0 && (r.flags&GPP_READY));
+    reset_model(&m);m.regs[GPP_REG_HUB]=0x80000000u;m.dropped_resource=GPP_HUB_CLK+1;
+    assert(run(&m,&r)==GPP_ERR_TIMEOUT && r.failure_resource==GPP_HUB_CLK && !(r.flags&GPP_READY));
     reset_model(&m);m.all_ones=GPP_REG_SYSRESET;
     assert(run(&m,&r)==GPP_ERR_READ);no_gmu_mutation(&m);
     reset_model(&m);m.release_reset_read=2;

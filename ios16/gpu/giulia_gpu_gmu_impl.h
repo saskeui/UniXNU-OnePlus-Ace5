@@ -32,24 +32,36 @@ int GiuliaGPU::gmuReadWord(void *cookie,uint32_t reg,uint32_t *value)
 {
     GiuliaGPU *self=(GiuliaGPU *)cookie;
     uint64_t offset;
+    uintptr_t address;
     if(!self || !value)return 1;
     offset=(uint64_t)reg*4u;
     if(offset<GGU_GMU_FIRST || offset+4u>GGU_GMU_LAST)return 1;
     if(!self->gmuEnsureWindow())return 1;
-    *value=*(volatile uint32_t *)((uintptr_t)self->gmuMap->getVirtualAddress()+
-        (size_t)(offset-GGU_GMU_FIRST));
+    address=(uintptr_t)self->gmuMap->getVirtualAddress()+(size_t)(offset-GGU_GMU_FIRST);
+#if defined(__aarch64__)
+    uint32_t v;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(address) : "memory");
+    *value=v;
+#else
+    *value=*(volatile uint32_t *)address;
+#endif
     return 0;
 }
 int GiuliaGPU::gmuWriteWord(void *cookie,uint32_t reg,uint32_t value)
 {
     GiuliaGPU *self=(GiuliaGPU *)cookie;
     uint64_t offset;
+    uintptr_t address;
     if(!self)return 1;
     offset=(uint64_t)reg*4u;
     if(offset<GGU_GMU_FIRST || offset+4u>GGU_GMU_LAST)return 1;
     if(!self->gmuEnsureWindow() || self->gmuFaulted)return 1;
-    *(volatile uint32_t *)((uintptr_t)self->gmuMap->getVirtualAddress()+
-        (size_t)(offset-GGU_GMU_FIRST))=value;
+    address=(uintptr_t)self->gmuMap->getVirtualAddress()+(size_t)(offset-GGU_GMU_FIRST);
+#if defined(__aarch64__)
+    __asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(address) : "memory");
+#else
+    *(volatile uint32_t *)address=value;
+#endif
     return 0;
 }
 int GiuliaGPU::gmuBarrierFn(void *cookie)

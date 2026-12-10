@@ -45,7 +45,10 @@ def main():
     p.add_argument('--audio-prepare',action='store_true',help='Validate local audio pack and start coordinator; does not establish native platform ownership')
     p.add_argument('--modem-mode',choices=('diagnostic','managed'),help='Enable the unified modem service; managed requires native provider and matching cellular root policy')
     p.add_argument('--cpus',type=int,choices=range(1,9),default=1,help='SM8650 CPU count to boot (1..8, default 1)')
-    p.add_argument('--fb-hz',type=int,choices=range(15,61),metavar='15..60',default=30,help='Framebuffer VSync/present rate in Hz (15..60, default 30)')
+    p.add_argument('--fb-hz',type=int,choices=range(15,121),metavar='15..120',default=30,help='Framebuffer VSync/present rate in Hz (15..120, default 30)')
+    p.add_argument('--fb-threads',type=int,choices=range(1,5),metavar='1..4',default=None,help='Optional parallel framebuffer stripe threads (1..4; omitted lets kernel auto-size from cpus)')
+    p.add_argument('--keys',action=argparse.BooleanOptionalAction,default=None,help='Explicitly emit giulia_keys=1 or giulia_keys=0 (omitted keeps kernel default enabled=1)')
+    p.add_argument('--display-sleep',action='store_true',help='Opt-in true 0-nit AA577 OLED deep sleep (DCS 0x28+0x10 / 0x11+0x35+0x53+0x29)')
     p.add_argument('--cpufreq',type=int,choices=(0,1,2),default=0,help='Opt-in SM8650 EPSS CPUFreq mode (0=off, 1=audit, 2=sustained boost)')
     p.add_argument('--quiet-tracers',action='store_true',help='Silence default-on kernel tracers (sweetiolog=- sweetnull=- sweetsample=-)')
     a=p.parse_args()
@@ -83,8 +86,8 @@ def main():
         raise ValueError('Native Wi-Fi runtime requires the matching PCIe handoff')
     if a.wifi_pcie and not wifi:
         raise ValueError('PCIe bring-up requires the Qualcomm wlan ADT declaration')
-    if wifi and (not a.root_report or not a.trace_all):
-        raise ValueError('Wi-Fi service bring-up requires a root entry and --trace-all')
+    if wifi and (not a.root_report or (not a.trace_all and not a.quiet_tracers)):
+        raise ValueError('Wi-Fi service bring-up requires a root entry and --trace-all or --quiet-tracers')
     catalog=None
     if a.trust_catalog:
         catalog=json.loads((a.trust_catalog.parent/'trust-catalog.json').read_text())
@@ -101,6 +104,14 @@ def main():
         raise ValueError('Touch requires a GUI kernel containing the Ace 5 hardware driver')
     if a.touch_gpio and (not a.enable_touch or b'GIULIA TOUCH: GPIO SPI mode 0 active;' not in a.kernel.read_bytes()):
         raise ValueError('GPIO SPI requires the corresponding kernel driver and --enable-touch')
+    if a.keys is True and (not a.root_report or not platform_match.get('gui') or
+                           b'GIULIA KEYS: observer polling active' not in a.kernel.read_bytes()):
+        raise ValueError('--keys requires a GUI root and the compiled Ace 5 physical-keys worker')
+    if a.display_sleep and (not a.root_report or not platform_match.get('gui') or
+                            b'GiuliaDisplayPowerSleep' not in a.kernel.read_bytes()):
+        raise ValueError('--display-sleep requires a GUI root and a kernel compiled with deep-sleep display power')
+    if a.fb_threads is not None and (not a.root_report or not platform_match.get('gui')):
+        raise ValueError('--fb-threads requires a GUI root entry')
     if a.cpus>1 and b'SWEET CPU: only single-CPU bring-up is supported' in a.kernel.read_bytes():
         raise ValueError('Multi-core --cpus requires an SMP-enabled kernel')
     if a.cpufreq and b'GIULIA CPUFREQ:' not in a.kernel.read_bytes():
@@ -138,6 +149,8 @@ def main():
             # The GUI driver mutes only ordinary screen text after its first
             # presentation. USB logging and panic text remain available.
             root_args+=f' sweetfb_hz={a.fb_hz} sweetfb_noconsole=1'
+            if a.fb_threads is not None:root_args+=f' sweetfb_threads={a.fb_threads}'
+            if a.display_sleep:root_args+=' giulia_display_sleep=1'
         if a.trace_services:
             if b'sweetsample\0' not in a.kernel.read_bytes():
                 raise ValueError('Kernel lacks the process sampler')
@@ -162,6 +175,7 @@ def main():
         if a.quiet_tracers:root_args+=' sweetiolog=- sweetnull=- sweetsample=-'
         if a.enable_touch:root_args+=' giulia_touch=1'
         if a.touch_gpio:root_args+=' giulia_touch_gpio=1'
+        if a.keys is not None:root_args+=f' giulia_keys={1 if a.keys else 0}'
         if a.gpu_mode:root_args+=' giulia_gpu='+str(a.gpu_mode)
         if a.audio_prepare:root_args+=' giulia_audio=1'
         if a.enable_slider:root_args+=' giulia_slider=1'
@@ -170,7 +184,12 @@ def main():
                  'path = "Payloads/kernel.macho"\nargs = '+json.dumps(root_args)+'\n')
         if a.default_root:config=config.replace('default = "xnu"','default = "ios16"')
     for e in tomllib.loads(config)['entry']:
-        if len(e['args'].encode('ascii'))>=608:raise ValueError('Boot line too long')
+        raw_len=len(e['args'].encode('ascii'))
+        if raw_len>=608:raise ValueError('Boot line too long')
+        # GiuliaAppendWifiDiagnostic reserves sizeof(Extra)=240 bytes inside
+        # Darwin22's CommandLine[608], requiring pre-append length <= 367 B.
+        if a.wifi_pcie and raw_len>367:
+            raise ValueError(f'Wi-Fi PCIe handoff requires boot line <= 367 bytes (got {raw_len})')
     a.out.mkdir(parents=True)
     image=a.out/'payload.img'
     env=dict(os.environ,MTOOLS_SKIP_CHECK='1',TZ='UTC')
@@ -210,6 +229,9 @@ def main():
             result['physical_slider_worker']=True
             result['hall_prepare_handoff']=True
         if a.fb_hz!=30:result['fb_hz']=a.fb_hz
+        if a.fb_threads is not None:result['fb_threads']=a.fb_threads
+        if a.keys is not None:result['physical_keys_worker']=bool(a.keys)
+        if a.display_sleep:result['display_deep_sleep']=True
         if a.quiet_tracers:result['quiet_tracers']=True
     if a.cpus!=1:result['cpus']=a.cpus
     if a.cpufreq:result['cpufreq']=a.cpufreq

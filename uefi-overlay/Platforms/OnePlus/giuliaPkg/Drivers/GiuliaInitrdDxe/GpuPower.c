@@ -159,7 +159,12 @@ STATIC GPP_U64 Resource (VOID *Cookie,unsigned Id,unsigned Operation,UINT32 Requ
     CallBegin("get-previous-configured-hz",Id,0);
     Status=mClock->GetClockFreqHz(mClock,mIds[Id],&Previous);
     CallEnd("get-previous-configured-hz",Id,Status,Previous);
-    if(EFI_ERROR(Status))return Status;
+    /* Pinned SM8650 ClockDxe returns EFI_NOT_STARTED (ClockResult=-8) before
+     * any rate is configured on a domain (pDomain->pActiveMuxConfig == NULL).
+     * Treat that cold-domain state as Previous=0 and proceed to SetClockFreqHz;
+     * still fail closed on unexpected protocol or ID errors.
+     */
+    if(EFI_ERROR(Status) && Status!=EFI_NOT_STARTED)return Status;
     CallBegin("set-configured-hz-exact",Id,Requested);
     Status=mClock->SetClockFreqHz(mClock,mIds[Id],Requested,EFI_CLOCK_FREQUENCY_HZ_EXACT,Actual);
     CallEnd("set-configured-hz-exact",Id,Status,*Actual);

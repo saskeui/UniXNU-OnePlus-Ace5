@@ -38,9 +38,16 @@ static inline unsigned ggph_decode(const void *bytes,unsigned length,struct gpp_
          * provider-observable proof. AXI (HALT_SKIP) and AHB (HALT_DELAY) are
          * confirmed by the provider's accepted enable; their raw CBCR is not
          * required and AHB reads 0 on this board after a successful enable.
+         * HUB (gpu_cc_hub_aon_clk, 0x3d993e8) uses clk_branch2_aon_ops and
+         * also reads 0 (CLK_OFF=0) on Ace 5 after enable: reject halted-off
+         * (0x80000000) while accepting 0, bit0=1, or voted-halted.
          */
         for(i=3;i<=10;i++) {
             if(i==5 || i==8)continue;
+            if(i==9) {
+                if((r.values[i]&0x80000001u)==0x80000000u)return GGPH_INVALID;
+                continue;
+            }
             if((r.values[i]&(i==4?0x80000001u:1u))!=1)return GGPH_INVALID;
         }
     } else if(r.code==GPP_OK)return GGPH_INVALID;

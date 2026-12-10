@@ -30,6 +30,8 @@ def synthetic_kernel(smp=True, cpufreq=True, gui=True):
             b'IOMobileFramebufferUserClient',
             b'IOCoreSurfaceRoot',
             b'SWEET HID: touch registered',
+            b'GIULIA KEYS: observer polling active',
+            b'GiuliaDisplayPowerSleep',
         ]
     if not smp:
         parts.append(b'SWEET CPU: only single-CPU bring-up is supported')
@@ -108,21 +110,23 @@ class PerfAndSMPOptions(unittest.TestCase):
             subprocess.run([sys.executable, str(ROOT / 'scripts/verify-payload.py'),
                             str(out_default)], check=True, capture_output=True)
 
-            # 2. SMP + EPSS + quiet tracers + custom fb-hz
+            # 2. SMP + EPSS + quiet tracers + custom 120 Hz fb-hz + --no-keys
             out_smp = d / 'pay-smp'
             subprocess.run([sys.executable, str(ROOT / 'scripts/make-ios16-payload.py'),
                             '--kernel', str(kernel), '--adt', str(adt_path),
                             '--root-report', str(root_report), '--default-root',
-                            '--cpus', '8', '--fb-hz', '60', '--cpufreq', '2',
-                            '--quiet-tracers', '--out', str(out_smp)],
+                            '--cpus', '8', '--fb-hz', '120', '--cpufreq', '2',
+                            '--no-keys', '--quiet-tracers', '--out', str(out_smp)],
                            check=True, capture_output=True)
             rep_smp = json.loads((out_smp / 'payload.json').read_text())
             self.assertIn('cpus=8', rep_smp['kernel_args'])
             self.assertIn('giulia_cpufreq=2', rep_smp['kernel_args'])
             self.assertIn('sweetiolog=- sweetnull=- sweetsample=-', rep_smp['root_kernel_args'])
+            self.assertIn('giulia_keys=0', rep_smp['root_kernel_args'])
             self.assertEqual(rep_smp['cpus'], 8)
             self.assertEqual(rep_smp['cpufreq'], 2)
-            self.assertEqual(rep_smp['fb_hz'], 60)
+            self.assertEqual(rep_smp['fb_hz'], 120)
+            self.assertFalse(rep_smp['physical_keys_worker'])
             self.assertTrue(rep_smp['quiet_tracers'])
             subprocess.run([sys.executable, str(ROOT / 'scripts/verify-payload.py'),
                             str(out_smp)], check=True, capture_output=True)

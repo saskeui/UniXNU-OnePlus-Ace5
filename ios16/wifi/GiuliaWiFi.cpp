@@ -703,14 +703,22 @@ static int gw_bringup(giulia_wifi_runtime *r) {
     e=gn_prepare(r);if(e)return e;
     r->error_domain="WMI";r->operation="wmi-initialize";
     r->stage=7;e=gww_initialize(&r->wmi,&r->wio,r->mac);
-    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u c=%u cs=%u mm=%u sr=%u ext=%u ext2=%u fr=%u\n",
-        (unsigned)e,r->wmi.htc_ready,r->wmi.endpoint,r->wmi.credit_total,r->wmi.credits,
-        r->wmi.credit_size,r->wmi.max_message,r->wmi.service_ready,r->wmi.service_ext,
-        r->wmi.service_ext2,r->wmi.fw_ready);return e;}
+    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u sr=%u ext=%u ext2=%u fr=%u le=0x%x ce=%u\n",
+        (unsigned)e,r->wmi.htc_ready,r->wmi.endpoint,r->wmi.credit_total,r->wmi.credit_alloc,r->wmi.credits,
+        r->wmi.credit_size,r->wmi.max_endpoints,r->wmi.max_message,r->wmi.service_ready,r->wmi.service_ext,
+        r->wmi.service_ext2,r->wmi.fw_ready,r->wmi.last_event,r->ce.error);return e;}
+    IOLog("GIULIA WMI: ready ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u chains=%u bands=0x%x tx=0x%x rx=0x%x\n",
+        r->wmi.endpoint,r->wmi.credit_total,r->wmi.credit_alloc,r->wmi.credits,r->wmi.credit_size,
+        r->wmi.max_endpoints,r->wmi.max_message,r->wmi.chains,r->wmi.bands,r->wmi.tx_chain_mask,r->wmi.rx_chain_mask);
     r->operation="regulatory-country";
-    e=gww_set_country_cn(&r->wmi,&r->wio);if(e)return e;
+    e=gww_set_country_cn(&r->wmi,&r->wio);
+    if(e){IOLog("GIULIA WMI: reg fail err=%u valid=%u reg_err=%u gen=%u count=%u le=0x%x\n",
+        (unsigned)e,r->wmi.regulatory.valid,r->wmi.regulatory.error,r->wmi.regulatory.generation,
+        r->wmi.regulatory.count,r->wmi.last_event);return e;}
     r->error_domain="DATA";r->operation="datapath-start";
-    e=gn_start(r);if(e)return e;
+    e=gn_start(r);
+    if(e){IOLog("GIULIA DP: start fail err=%u stage=%u ep=%u ver=0x%x\n",
+        (unsigned)e,r->dp.stage,r->dp.endpoint,r->dp.version);return e;}
     r->stage=8;return 0;
 }
 static void gw_shutdown(giulia_wifi_runtime *r) {

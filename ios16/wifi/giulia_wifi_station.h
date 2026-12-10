@@ -312,7 +312,7 @@ static inline void gwt_event(void *context,unsigned event,const uint8_t *p,size_
     } else if(event==0x7001) {
         v=gww_field(p,n,44,&z);if(!v || z<68)return;
         unsigned bytes=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);
-        const uint8_t *frame=gww_field(p,n,17,&z);if(!frame || bytes>z)return;
+        const uint8_t *frame=gww_first_field(p,n,17,&z);if(!frame || bytes>z)return;
         if(s->request.pmf && s->security_ops.mgmt_rx) {
             uint8_t normalized[GWT_MGMT_MAX];size_t used=sizeof(normalized);
             if(!s->security_ops.mgmt_rx(s->security_ops.context,frame,bytes,status,freq,normalized,&used) && used<=sizeof(normalized))

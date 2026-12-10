@@ -20,34 +20,43 @@ enum {kIOReturnSuccess=0,kIOReturnNotReady=1,kIOReturnBusy=2,kIOReturnIOError=3}
 struct IOLock { bool held=false;unsigned entries=0; };
 static void IOLockLock(IOLock *l){assert(l && !l->held);l->held=true;l->entries++;}
 static void IOLockUnlock(IOLock *l){assert(l && l->held);l->held=false;}
-static unsigned map_count,commands,last_on;
+static unsigned map_count,commands,last_on,last_sleep,fast_wakes,touch_wakes;
 static int map_available=1,native_error,native_known=1;
 extern "C" vm_offset_t ml_io_map(vm_offset_t address,vm_size_t bytes) {
  assert(address==0xae94000 && bytes==0x4000);map_count++;return map_available?0x1000:0;
 }
 static void IODelay(unsigned) {}
+static void IOSleep(unsigned) {}
+static void on_touch_wake(void) { touch_wakes++; }
 static IOLock power_lock,capture_lock,frame_lock;
-static int native_power(const struct gdp_io *,struct gdp_state *s,unsigned on) {
+static int native_power_mode(const struct gdp_io *,struct gdp_state *s,unsigned on,unsigned deep) {
  assert(power_lock.held && capture_lock.held && !frame_lock.held);
- commands++;last_on=on;s->known=native_known;s->on=on;s->error=native_error;
+ commands++;last_on=on;last_sleep=deep;s->known=native_known;s->on=on;s->sleeping=deep&&!on;s->error=native_error;
  return native_error;
 }
-#define gdp_power native_power
+#define gdp_power_mode native_power_mode
 #define IOLog std::printf
 struct AppleCLCD {
  IOLock *fDisplayPowerLock=&power_lock,*fCaptureLock=&capture_lock,*fLock=&frame_lock;
  vm_offset_t fDisplayRegisters=0;gdp_state fDisplayPower={};
- bool fDisplayPowerOff=false,fDirty=false;
+ unsigned fDisplaySleepMode=0;
+ bool fDisplayPowerOff=false,fDarkStandby=false,fDirty=false;
  void setProperty(const char *,uint64_t,unsigned=0) {}
+ void wakeVsyncFast() { fast_wakes++; }
  IOReturn setDisplayPower(uint64_t requested);
 };
 '''
 checks=r'''
 int main() {
  AppleCLCD fb;
- assert(fb.setDisplayPower(0)==kIOReturnSuccess && fb.fDisplayPowerOff && !fb.fDirty);
- assert(commands==1 && !last_on && map_count==1);
- assert(fb.setDisplayPower(2)==kIOReturnSuccess && !fb.fDisplayPowerOff && fb.fDirty);
+ giulia_display_register_wake(on_touch_wake);
+ assert(!giulia_display_is_off());
+ assert(fb.setDisplayPower(0)==kIOReturnSuccess && fb.fDisplayPowerOff && fb.fDarkStandby && !fb.fDirty);
+ assert(giulia_display_is_off() && fast_wakes==0 && touch_wakes==0);
+ assert(commands==1 && !last_on && !last_sleep && map_count==1);
+ fb.fDisplaySleepMode=1;
+ assert(fb.setDisplayPower(2)==kIOReturnSuccess && !fb.fDisplayPowerOff && !fb.fDarkStandby && fb.fDirty);
+ assert(!giulia_display_is_off() && fast_wakes==1 && touch_wakes==1 && last_sleep==1);
  assert(commands==2 && last_on==1 && map_count==1);
  native_error=GDP_BUSY;native_known=0;
  assert(fb.setDisplayPower(0)==kIOReturnBusy && !fb.fDisplayPowerOff);

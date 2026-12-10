@@ -96,8 +96,9 @@ static void mgmt_rx(struct fixture *f,const uint8_t *frame,size_t n,unsigned sta
     uint8_t payload[512]={0};struct ath12k_wmi_mgmt_rx_params header={0};
     header.buf_len=(uint32_t)n;header.chan_freq=f->request.bss.frequency;header.pdev_id=2;header.status=status;
     gww_tlv(payload,WMI_TAG_MGMT_RX_HDR,sizeof(header));memcpy(payload+4,&header,sizeof(header));
-    size_t at=4+sizeof(header);gww_tlv(payload+at,WMI_TAG_ARRAY_BYTE,(unsigned)n);memcpy(payload+at+4,frame,n);
-    receive(f,WMI_MGMT_RX_EVENTID,payload,at+4+n);
+    size_t at=4+sizeof(header),padded=(n+3u)&~3u;gww_tlv(payload+at,WMI_TAG_ARRAY_BYTE,(unsigned)padded);memcpy(payload+at+4,frame,n);
+    at+=4+padded;gww_tlv(payload+at,WMI_TAG_ARRAY_BYTE,0);at+=4; /* trailing bpcc_bufp ARRAY_BYTE */
+    receive(f,WMI_MGMT_RX_EVENTID,payload,at);
 }
 static void response(struct fixture *f,unsigned subtype,uint8_t frame[64]) {
     memset(frame,0,64);frame[0]=(uint8_t)subtype;

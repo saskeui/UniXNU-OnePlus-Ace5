@@ -38,8 +38,8 @@ with tempfile.TemporaryDirectory() as directory:
     if wifi!=report.get('wifi_bringup'):
         raise SystemExit('Wi-Fi platform declaration differs from build report')
     if wifi:
-        if not report.get('root_finder_id') or not report.get('complete_boot_logging'):
-            raise SystemExit('Wi-Fi service bring-up requires a root entry and full logging')
+        if not report.get('root_finder_id') or (not report.get('complete_boot_logging') and not report.get('quiet_tracers')):
+            raise SystemExit('Wi-Fi service bring-up requires a root entry and full or quiet logging')
         print('WCN7850 platform declaration verified')
     runtime_report=report.get('wifi_runtime')
     runtime_meta={'wifi_runtime_included':bool(runtime_report),
@@ -127,6 +127,14 @@ with tempfile.TemporaryDirectory() as directory:
             expected+=' launchd_unsecure_cache=1'
         if report.get('platform_match',{}).get('gui'):
             expected+=f" sweetfb_hz={report.get('fb_hz',30)} sweetfb_noconsole=1"
+            if report.get('fb_threads') is not None:
+                if report['fb_threads'] not in (1,2,3,4):
+                    raise SystemExit('Unexpected framebuffer stripe thread count')
+                expected+=f" sweetfb_threads={report['fb_threads']}"
+            if report.get('display_deep_sleep'):
+                if b'GiuliaDisplayPowerSleep' not in (temporary/'kernel.macho').read_bytes():
+                    raise SystemExit('Display deep-sleep support missing from the GUI kernel')
+                expected+=' giulia_display_sleep=1'
         if report.get('trace_services'):
             if not report.get('platform_match',{}).get('gui') or b'sweetsample\0' not in (temporary/'kernel.macho').read_bytes():
                 raise SystemExit('Service sampler is not present in the GUI kernel')
@@ -167,6 +175,13 @@ with tempfile.TemporaryDirectory() as directory:
             if not report.get('physical_touch_worker') or b'GIULIA TOUCH: GPIO SPI mode 0 active;' not in (temporary/'kernel.macho').read_bytes():
                 raise SystemExit('GPIO SPI worker missing from the kernel')
             expected+=' giulia_touch_gpio=1'
+        if 'physical_keys_worker' in report:
+            if report['physical_keys_worker']:
+                if not report.get('platform_match',{}).get('gui') or b'GIULIA KEYS: observer polling active' not in (temporary/'kernel.macho').read_bytes():
+                    raise SystemExit('Ace 5 physical keys worker missing from the GUI kernel')
+                expected+=' giulia_keys=1'
+            else:
+                expected+=' giulia_keys=0'
         if report.get('gpu_mode'):expected+=' giulia_gpu='+str(report['gpu_mode'])
         if report.get('audio_prepare'):expected+=' giulia_audio=1'
         if report.get('physical_slider_worker'):
@@ -183,6 +198,8 @@ with tempfile.TemporaryDirectory() as directory:
         if (len(roots)!=1 or roots[0]['type']!='xnu' or roots[0]['path']!=entry['path']
                 or roots[0]['args']!=expected or config['boot']['default']!=report['default_entry']):
             raise SystemExit('Root entry/default/volume identity mismatch')
+        if report.get('wifi_pcie_handoff') and len(roots[0]['args'].encode('ascii'))>367:
+            raise SystemExit('Wi-Fi PCIe handoff root boot line exceeds 367-byte reservation')
         print('Root mount entry, explicit write enable, volume identity and default selection verified')
     if report.get('dram_handoff'):
         blob=(temporary/'kernel.macho.adt').read_bytes()

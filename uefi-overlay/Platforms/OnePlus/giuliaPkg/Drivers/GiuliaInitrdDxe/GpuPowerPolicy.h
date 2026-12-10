@@ -120,6 +120,10 @@ static inline int gpp_enable(const struct gpp_io *io,struct gpp_report *r,unsign
  * decided by the hardware voter. gpu_cc_ahb_clk is BRANCH_HALT_DELAY and
  * gcc_ddrss_gpu_axi_clk is BRANCH_HALT_SKIP, so their raw CBCR is not an
  * enable proof at all; the provider's accepted enable is the supported one.
+ * gpu_cc_hub_aon_clk (0x3d993e8) uses clk_branch2_aon_ops and reads 0 on Ace 5
+ * silicon even after an enable write (CLK_OFF=0, matching ClockDxe IsClockOn):
+ * after EnableClock succeeds, reject halted-and-disabled (0x80000000) and bus
+ * errors (0xffffffff), while accepting 0 (AON active), bit0=1, or voted-halted.
  */
 static inline int gpp_branch_raw(unsigned resource)
 {
@@ -127,7 +131,32 @@ static inline int gpp_branch_raw(unsigned resource)
 }
 static inline GPP_U32 gpp_branch_mask(unsigned resource)
 {
-    return resource==GPP_CXO_CLK?0x80000001u:1u;
+    return (resource==GPP_CXO_CLK || resource==GPP_HUB_CLK)?0x80000001u:1u;
+}
+static inline int gpp_branch_ready(unsigned resource,GPP_U32 value)
+{
+    if(resource==GPP_HUB_CLK)return (value&0x80000001u)!=0x80000000u;
+    return (value&gpp_branch_mask(resource))==1u;
+}
+static inline int gpp_wait_branch(const struct gpp_io *io,struct gpp_report *r,
+    unsigned resource,unsigned reg)
+{
+    unsigned poll;
+    GPP_U32 mask=gpp_branch_mask(resource);
+    for(poll=0;poll<GPP_POLL_LIMIT;poll++) {
+        if(!gpp_read_value(io,r,reg))return 0;
+        r->expected=1u;r->mask=mask;
+        r->flags|=GPP_EXPECTED_VALID|GPP_MASK_VALID;
+        if(gpp_branch_ready(resource,r->values[reg]))return 1;
+        r->polls++;
+        if(poll+1<GPP_POLL_LIMIT) {
+            GPP_U64 status;
+            r->operation=GPP_OP_DELAY;
+            status=io->delay(io->cookie,GPP_POLL_DELAY_US);r->last_firmware_status=status;
+            if(status) { (void)gpp_fail(r,GPP_ERR_RESOURCE,status);return 0; }
+        }
+    }
+    r->operation=GPP_OP_VALIDATE;(void)gpp_fail(r,GPP_ERR_TIMEOUT,0);return 0;
 }
 static inline int gpp_set_rate(const struct gpp_io *io,struct gpp_report *r,
     unsigned resource,GPP_U32 requested,unsigned value_slot)
@@ -220,8 +249,7 @@ static inline unsigned gpp_prepare(const struct gpp_io *io,struct gpp_report *r)
         if(!gpp_branch_raw(branches[i])) {
             /* Record the raw value for diagnostics; never gate on it. */
             if(!gpp_read_value(io,r,registers[i]))return r->code;
-        } else if(!gpp_wait_register(io,r,registers[i],
-            gpp_branch_mask(branches[i]),1u)) {
+        } else if(!gpp_wait_branch(io,r,branches[i],registers[i])) {
             return r->code;
         }
         r->confirmed|=1u<<branches[i];
@@ -289,8 +317,7 @@ static inline unsigned gpp_prepare(const struct gpp_io *io,struct gpp_report *r)
         r->resource=branches[i];
         if(!gpp_branch_raw(branches[i])) {
             if(!gpp_read_value(io,r,registers[i]))return r->code;
-        } else if(!gpp_wait_register(io,r,registers[i],
-            gpp_branch_mask(branches[i]),1u)) {
+        } else if(!gpp_wait_branch(io,r,branches[i],registers[i])) {
             return r->code;
         }
     }

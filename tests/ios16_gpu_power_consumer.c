@@ -34,7 +34,7 @@ int main(void)
         assert(!ggph_qmp_available(&bad,sizeof(bad)));
     }
     for(i=0;i<513;i++)if(i!=256)assert(!ggph_decode(&r,i,&out));
-    for(i=0;i<22;i++) {
+    for(i=0;i<23;i++) {
         struct gpp_report bad=r;
         if(i<14)bad.valid_reads&=~(1u<<i);
         else if(i==14)bad.values[12]=260000000;
@@ -47,9 +47,19 @@ int main(void)
          * (GMU, memnoc, DVM, hub, SMMU) is accepted, and AHB/AXI raw CBCR is
          * not part of the handoff proof. */
         else if(i==20)bad.values[4]|=0x80000000u;
+        else if(i==21)bad.values[9]=0x80000000u;
         else bad.retained=0;
         gpp_report_seal(&bad);
         assert(!ggph_decode(&bad,sizeof(bad),&out));
+    }
+    /* HUB (gpu_cc_hub_aon_clk, values[9]) reads 0 (CLK_OFF=0) on Ace 5 after
+     * ClockDxe enable; both 0 and voted-halted (0x80000001) are valid. */
+    {
+        struct gpp_report hub_ok=prepared();
+        hub_ok.values[9]=0u;gpp_report_seal(&hub_ok);
+        assert(ggph_decode(&hub_ok,sizeof(hub_ok),&out)==GGPH_PREPARED && out.values[9]==0u);
+        hub_ok.values[9]=0x80000001u;gpp_report_seal(&hub_ok);
+        assert(ggph_decode(&hub_ok,sizeof(hub_ok),&out)==GGPH_PREPARED);
     }
     r=prepared();r.flags&=~GPP_READY;r.code=GPP_ERR_ACD;r.phase=GPP_PHASE_ACD;
     r.firmware_status=UINT64_C(0x8000000000000012);

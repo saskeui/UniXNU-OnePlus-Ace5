@@ -31,7 +31,7 @@ on:
         type: boolean
         default: false
       dualboot_ios_root:
-        description: Optional post-repartition sda LBA 0..1 CRC32 (e.g. 0x12345678) to bind UFS strictly to sda16 ios_root
+        description: Optional dual-boot LUN 0 identity ('guid' recommended for Slot A/B, explicit Disk GUID UUID, or post-repartition CRC32 0x...) to bind UFS strictly to sda16 ios_root
         type: string
         required: false
         default: ''
@@ -235,7 +235,7 @@ jobs:
             python3 scripts/check-ios16-gpu-kernel.py dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
           fi
           if [ -n '${{ inputs.dualboot_ios_root }}' ]; then
-            python3 -c "from pathlib import Path; b=Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes(); assert b'ios_root first=%llu blocks=%llu' in b, 'Missing dualboot ios_root binding in kernel'"
+            python3 -c "from pathlib import Path; b=Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes(); assert b'ios_root first=%llu blocks=%llu' in b and b'XNU UFS READ: PASS - DUALBOOT DISK GUID MATCH' in b, 'Missing dualboot ios_root Disk GUID binding in kernel'"
           fi
           if [ '${{ inputs.modem }}' = true ]; then
             python3 -c "import sys; sys.path.insert(0,'scripts'); from pathlib import Path; from ios16_modem import kernel_declaration; d=kernel_declaration(Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes()); assert d['modem_runtime_included'] and d['modem_platform_broker_included']"

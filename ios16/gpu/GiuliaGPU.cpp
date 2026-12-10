@@ -541,7 +541,14 @@ int GiuliaGPU::readRegister(void *cookie,unsigned window,uint32_t offset,uint32_
             return 3;
         }
     }
-    *value=*(volatile uint32_t *)(self->registerMaps[window]->getVirtualAddress()+offset);
+    uintptr_t address=(uintptr_t)self->registerMaps[window]->getVirtualAddress()+offset;
+#if defined(__aarch64__)
+    uint32_t v;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(address) : "memory");
+    *value=v;
+#else
+    *value=*(volatile uint32_t *)address;
+#endif
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }

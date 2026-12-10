@@ -32,7 +32,7 @@ struct gww_io {
     void (*scan_done)(void *,unsigned,uint32_t);
 };
 struct gww_state {
-    unsigned error,htc_ready,connecting,endpoint,credits,credit_total,credit_size,max_message,seq;
+    unsigned error,htc_ready,connecting,endpoint,credits,credit_total,credit_alloc,credit_size,max_endpoints,max_message,seq;
     unsigned service_ready,fw_ready,initializing,vdev,chains,bss_count,scanning,scan_started,scan_status;
     unsigned scan_cancel_pending,scan_failure,scan_reg_generation;
     uint32_t scan_id,last_event;uint64_t scan_deadline;uint8_t mac[6],tx[2048];
@@ -60,6 +60,15 @@ static inline const uint8_t *gww_field(const uint8_t *p,size_t n,unsigned wanted
         if(tag==wanted){if(found)return NULL;found=p+4;*size=z;}p+=4+z;n-=4+z;}
     return found;
 }
+/* Some WMI events carry multiple TLVs of the same generic array tag (such as
+ * WMI_MGMT_RX_EVENTID with bufp, bpcc_bufp and ie_data as ARRAY_BYTE).
+ * Validate the entire outer TLV stream and return the first matching entry. */
+static inline const uint8_t *gww_first_field(const uint8_t *p,size_t n,unsigned wanted,size_t *size) {
+    const uint8_t *found=NULL;*size=0;
+    while(n){if(n<4)return NULL;unsigned z=gwq_u16(p),tag=gwq_u16(p+2);if(z>n-4)return NULL;
+        if(tag==wanted && !found){found=p+4;*size=z;}p+=4+z;n-=4+z;}
+    return found;
+}
 /* ARRAY_STRUCT may occur repeatedly. Validate the entire outer stream before
  * choosing its indexed occurrence, just as the Linux TLV iterator does. */
 static inline const uint8_t *gww_array(const uint8_t *p,size_t n,unsigned index,size_t *size) {
@@ -72,22 +81,25 @@ static inline int gww_hardware(struct gww_state *s,const uint8_t *p,size_t n) {
     size_t z=0;const uint8_t *v=gww_field(p,n,428,&z);
     if(!v || z<76 || s->service_ext)return gww_fail(s,GWW_FRAME);
     v=gww_field(p,n,530,&z);if(!v || z<8)return gww_fail(s,GWW_FRAME);
-    unsigned modes=gwq_u32(v),single=0,count=0;
-    if(!modes || modes>6)return gww_fail(s,GWW_FIRMWARE);
+    unsigned modes=gwq_u32(v),single=0,has_mode=0,chosen_mode=0,count=0;
+    /* WCN7850/kiwi firmware advertises >6 hw modes (DBS/SBS/EMLSR/AUX). */
+    if(!modes || modes>32)return gww_fail(s,GWW_FIRMWARE);
     const uint8_t *a=gww_array(p,n,0,&z);if(!a)return gww_fail(s,GWW_FRAME);
     while(z){if(z<16 || gwq_u16(a)<12 || gwq_u16(a)>z-4 || gwq_u16(a+2)!=529)return gww_fail(s,GWW_FRAME);
-        if(!gwq_u32(a+4)){if(single++ || gwq_u32(a+8)!=1)return gww_fail(s,GWW_FIRMWARE);}
+        unsigned mode_id=gwq_u32(a+4),phy_map=gwq_u32(a+8);
+        if(!mode_id){if(single++ || !(phy_map&1))return gww_fail(s,GWW_FIRMWARE);chosen_mode=0;has_mode=1;}
+        else if(!has_mode && (phy_map&1)){chosen_mode=mode_id;has_mode=1;}
         count++;unsigned used=4+gwq_u16(a);a+=used;z-=used;}
-    if(count!=modes || !single)return gww_fail(s,GWW_FIRMWARE);
-    v=gww_field(p,n,532,&z);if(!v || z<4 || !gwq_u32(v) || gwq_u32(v)>3)return gww_fail(s,GWW_FRAME);
+    if(count!=modes || !has_mode)return gww_fail(s,GWW_FIRMWARE);
+    v=gww_field(p,n,532,&z);if(!v || z<4 || !gwq_u32(v) || gwq_u32(v)>8)return gww_fail(s,GWW_FRAME);
     a=gww_array(p,n,1,&z);if(!a)return gww_fail(s,GWW_FRAME);unsigned found=0;
     while(z){if(z<4 || gwq_u16(a)<212 || gwq_u16(a)>z-4 || gwq_u16(a+2)!=528)return gww_fail(s,GWW_FRAME);
         v=a+4;
-        if(!gwq_u32(v)) {
-            if(found++ || gwq_u32(v+8) || gwq_u32(v+196)>1)return gww_fail(s,GWW_FIRMWARE);
+        if(gwq_u32(v)==chosen_mode && !gwq_u32(v+8)) {
+            if(found++ || gwq_u32(v+196)>3)return gww_fail(s,GWW_FIRMWARE);
             unsigned bands=gwq_u32(v+16),fw_pdev=gwq_u32(v+4)&0xffff;
             unsigned tx=gwq_u32(v+((bands&1)?48:80)),rx=gwq_u32(v+((bands&1)?52:84));
-            if(!(bands&3) || !fw_pdev || fw_pdev>3 || !tx || !rx || tx>3 || rx>3)return gww_fail(s,GWW_FIRMWARE);
+            if(!(bands&3) || !fw_pdev || fw_pdev>4 || !tx || !rx || tx>15 || rx>15)return gww_fail(s,GWW_FIRMWARE);
             s->fw_pdev=fw_pdev;s->phy=0;s->bands=bands;s->tx_chain_mask=tx;s->rx_chain_mask=rx;
             /* ath12k_wmi_ext_soc_hal_reg_caps_parse + single_pdev_only;
              * WCN7850 hw_ops maps host radio index 0 to lmac 0. */
@@ -165,7 +177,8 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         v=gww_field(p,n,32,&z); /* WMI_SERVICE_READY_EVENT */
         if(!v || z<76 || s->service_ready)return gww_fail(s,GWW_FRAME);
         s->chains=gwq_u32(v+36);
-        if(!s->chains || s->chains>2 || gwq_u32(v+72))return gww_fail(s,GWW_FIRMWARE);
+        if(!s->chains || s->chains>4)return gww_fail(s,GWW_FIRMWARE);
+        if(s->chains>2)s->chains=2;
         /* Linux v6.12 ath12k_wmi_service_bitmap_copy: only the low four
          * bits of each 32-bit service word are meaningful. The first
          * ARRAY_UINT32 is the legacy 128-service map, not a linear bitmap. */
@@ -191,7 +204,7 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         if(!s->service_ready || gww_hardware(s,p,n))return gww_fail(s,GWW_FIRMWARE);
     } else if(event==0x4022) {
         v=gww_field(p,n,820,&z);
-        if(!s->service_ext || s->service_ext2 || !v || z<52)return gww_fail(s,GWW_FRAME);
+        if(!s->service_ext || s->service_ext2 || !v || z<32)return gww_fail(s,GWW_FRAME);
         s->service_ext2=1;
     } else if(event==2) {
         v=gww_field(p,n,35,&z);
@@ -213,7 +226,7 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
     } else if(event==0x7001) {
         v=gww_field(p,n,44,&z);if(!v || z<68)return gww_fail(s,GWW_FRAME);
         unsigned len=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);int rssi=(int32_t)gwq_u32(v+44);
-        const uint8_t *bytes=gww_field(p,n,17,&z);
+        const uint8_t *bytes=gww_first_field(p,n,17,&z);
         if(!bytes || len>z)return gww_fail(s,GWW_FRAME);
         if(!status)gww_beacon(s,io,bytes,len,freq,rssi);
     }
@@ -226,7 +239,7 @@ static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsign
     if(!s || !io || !io->now_ms || !p || n<8 || n>2048 || (pipe!=1&&pipe!=2))return GWW_ARGUMENT;
     if(s->error)return (int)s->error;
     unsigned endpoint=p[0],flags=p[1],len=gwq_u16(p+2),trailer=p[4];
-    if(len>n-8 || n-8-len>3 || (flags&0xf0))return gww_fail(s,GWW_FRAME);
+    if(len>n-8 || (flags&0xf0))return gww_fail(s,GWW_FRAME);
     p+=8;
     if(flags&2) {
         if(trailer<4 || trailer>len)return gww_fail(s,GWW_FRAME);
@@ -236,7 +249,12 @@ static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsign
             if(t[0]==1) {
                 if(t[1]%4)return gww_fail(s,GWW_FRAME);
                 for(unsigned i=4;i<4u+t[1];i+=4)if(t[i]==s->endpoint && s->endpoint) {
-                    if(t[i+1]>s->credit_total-s->credits)return gww_fail(s,GWW_CREDITS);s->credits+=t[i+1];
+                    /* Match Linux ath12k_htc_process_credit_report and OnePlus
+                     * qca-wifi-host-cmn htc_process_credit_rpt: firmware may
+                     * report credits exceeding initial credit_total (e.g. on
+                     * SETUP_COMPLETE_EX); guard only against 8-bit overflow. */
+                    if(s->credits>255u || t[i+1]>255u-s->credits)return gww_fail(s,GWW_CREDITS);
+                    s->credits+=t[i+1];
                 }
             }
             unsigned used=t[1]+4;left-=used;t+=used;
@@ -248,9 +266,14 @@ static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsign
         if(len<8)return gww_fail(s,GWW_FRAME);unsigned msg=gwq_u16(p);
         if(msg==1) {
             if(s->htc_ready)return gww_fail(s,GWW_STATE);
-            s->credit_total=gwq_u16(p+2);s->credit_size=gwq_u16(p+4);
-            if(!s->credit_total || s->credit_total>255 || !s->credit_size || s->credit_size>2048 || p[6]<2)return gww_fail(s,GWW_CREDITS);
-            s->credits=s->credit_total;s->htc_ready=1;
+            s->credit_total=gwq_u16(p+2);s->credit_size=gwq_u16(p+4);s->max_endpoints=p[6];
+            /* Match Linux ath12k_htc_wait_target and OnePlus htc_wait_target:
+             * only zero credit_count or credit_size is invalid. WCN7850/kiwi
+             * firmware can advertise credit_size > 2048 (e.g. 2184) and does
+             * not require MaxEndpoints >= 2 on PCIe. Clamp 8-bit RECV_ALLOC. */
+            if(!s->credit_total || !s->credit_size)return gww_fail(s,GWW_CREDITS);
+            s->credit_alloc=s->credit_total>255u?255u:s->credit_total;
+            s->credits=s->credit_alloc;s->htc_ready=1;
         } else if(msg==3) {
             if(len<12)return gww_fail(s,GWW_FRAME);
             if(gwq_u16(p+2)!=0x100) {
@@ -293,7 +316,7 @@ static inline int gww_initialize(struct gww_state *s,const struct gww_io *io,con
     if(!s || !io || !mac || (mac[0]&1) || s->vdev)return GWW_ARGUMENT;
     unsigned nonzero=0;for(unsigned i=0;i<6;i++)nonzero|=mac[i];if(!nonzero)return GWW_ARGUMENT;
     if(gww_wait(s,io,&s->htc_ready))return (int)s->error;
-    uint8_t cmd[512]={0};gwq_w32(cmd,0x01000002);gwq_w32(cmd+4,s->credit_total<<8);s->connecting=1;
+    uint8_t cmd[512]={0};gwq_w32(cmd,0x01000002);gwq_w32(cmd+4,s->credit_alloc<<8);s->connecting=1;
     if(gww_send(s,io,0,cmd,8) || gww_wait(s,io,&s->endpoint))return (int)s->error;
     if(s->connect_services && s->connect_services(s->service_context))return gww_fail(s,GWW_TRANSPORT);
     gwq_w32(cmd,5);gwq_w32(cmd+4,0);gwq_w32(cmd+8,0);

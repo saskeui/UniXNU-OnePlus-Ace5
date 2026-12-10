@@ -19,7 +19,7 @@ void giulia_keys_debug(void)
     printf("GIULIA KEYS: version=%#x pon_apid=%u gpio_apid=%u status=%#x error=%d thread_error=%d errors=%u\n",
         GK_STATUS_GET(version), GK_STATUS_GET(pon_apid), GK_STATUS_GET(gpio_apid),
         GK_STATUS_GET(status), GK_STATUS_GET(error), GK_STATUS_GET(thread_error), GK_STATUS_GET(errors));
-    printf("GIULIA KEYS: samples=%u pon=%#x gpio=%#x raw=%#x stable=%#x delivered=%#x events=%u retries=%u debounce_ms=40 poll_ms=10\n",
+    printf("GIULIA KEYS: samples=%u pon=%#x gpio=%#x raw=%#x stable=%#x delivered=%#x events=%u retries=%u debounce_ms=40 poll_ms=20\n",
         GK_STATUS_GET(samples), GK_STATUS_GET(pon), GK_STATUS_GET(gpio),
         GK_STATUS_GET(raw), GK_STATUS_GET(stable), GK_STATUS_GET(delivered),
         GK_STATUS_GET(events), GK_STATUS_GET(retries));

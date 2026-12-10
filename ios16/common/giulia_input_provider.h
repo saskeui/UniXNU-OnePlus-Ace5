@@ -12,6 +12,8 @@ int giulia_physical_button(unsigned usage, unsigned down);
 int giulia_slider_ring(unsigned enabled);
 unsigned giulia_remote_ready(void);
 void sweet_hid_touch(int finger, int down, int x, int y);
+int giulia_display_is_off(void);
+void giulia_display_register_wake(void (*callback)(void));
 #ifdef __cplusplus
 }
 #endif

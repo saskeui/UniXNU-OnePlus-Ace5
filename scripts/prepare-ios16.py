@@ -212,7 +212,7 @@ def main():
     p.add_argument('--audio', action='store_true', help='Include ADSP/GLINK/SIPA coordinator; native platform/PCM provider still required')
     p.add_argument('--modem', action='store_true', help='Include unified modem lifecycle and shared resource broker (GUI profile)')
     p.add_argument('--debug-userland', type=Path, help='Exact signed debug daemon/shell manifest from offline staging')
-    p.add_argument('--dualboot-ios-root', help='Optional post-repartition sda LBA 0..1 CRC32 (0x...) to bind XNU UFS strictly to sda16 ios_root instead of userdata')
+    p.add_argument('--dualboot-ios-root', help='Optional dual-boot LUN 0 identity ("guid", explicit Disk GUID UUID, or post-repartition sda LBA 0..1 CRC32 0x...) to bind XNU UFS strictly to sda16 ios_root via slot-agnostic Disk GUID + GPT Header CRC32 verification')
     a = p.parse_args()
     if a.touch and not a.gui:p.error('--touch requires --gui')
     if a.wifi and not a.gui:p.error('--wifi requires --gui')
@@ -277,7 +277,7 @@ def main():
     edit(block,'g.first != 2570304 || g.blocks != 59272123','g.first != 3920350 || g.blocks != 57400861')
     if a.dualboot_ios_root:
         from ios16_dualboot_ufs import apply_dualboot_ios_root_binding
-        apply_dualboot_ios_root_binding(v, block, probe, int(a.dualboot_ios_root, 0))
+        apply_dualboot_ios_root_binding(v, block, probe, a.dualboot_ios_root)
     # C6: Fast 128 KiB non-spinning UFS transport (ported from 0069-sweet-ufs-faster.patch).
     edit(v/'vermeer_ufs_dma.h', '#define VU_DMA_SIZE 0x8000U', '#define VU_DMA_SIZE 0x24000U')
     edit(v/'vermeer_media_policy.h', 'count && count <= 2 &&', 'count && count <= 32 &&')

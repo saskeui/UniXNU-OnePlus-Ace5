@@ -223,6 +223,10 @@ static int gt_controller(void)
     gw(gt.se,0x614,0x4c003e3f);gw(gt.se,0x618,0xffffffffu);
     return gr(gt.se,0x260)==0x7f8fe && gr(gt.se,0x284)==0x7f8fe?0:10;
 }
+static void gt_panel_wake(void)
+{
+    thread_wakeup((event_t)&gt_wait_chan);
+}
 static void gt_release(void)
 {
     for(unsigned i=0;i<GT_CONTACTS;i++)if(gt.state.active&(1u<<i))
@@ -270,9 +274,19 @@ static void gt_thread(__unused void *arg,__unused wait_result_t result)
     err=gw_command(&bus,0x25,NULL,0,&msg);if(err)goto done;
     if(!gt_config_matches(msg.data,msg.size)){err=16;goto done;}
     err=gw_command(&bus,5,&touch,1,&msg);if(err)goto done;
-    printf("GIULIA TOUCH: report configuration verified; physical polling active\n");
+    int touch_sleep=1;
+    PE_parse_boot_argn("giulia_touch_sleep",&touch_sleep,sizeof(touch_sleep));
+    if(touch_sleep!=0)giulia_display_register_wake(gt_panel_wake);
+    printf("GIULIA TOUCH: report configuration verified; physical polling active touch_sleep=%d\n",touch_sleep);
     unsigned errors=0,frames=0;
+    bool dark_sleeping=false;
     for(;;) {
+        if(touch_sleep!=0 && giulia_display_is_off()) {
+            if(!dark_sleeping){gt_release();dark_sleeping=true;}
+            gt_wait(500);
+            continue;
+        }
+        if(dark_sleeping)dark_sleeping=false;
         gt_wait(gt.state.active ? 4 : 12);
         if(gr(gt.pin[6],4)&1)continue;
         err=gw_read(&bus,&msg);
@@ -292,6 +306,7 @@ static void gt_thread(__unused void *arg,__unused wait_result_t result)
         } else errors=0;
     }
 done:
+    giulia_display_register_wake(NULL);
     gt_release();
     gt_gpio_restore();
     printf("GIULIA TOUCH: worker stopped result=%d; GUI continues\n",err);
