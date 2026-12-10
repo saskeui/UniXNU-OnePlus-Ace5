@@ -1,13 +1,19 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * Opt-in firmware validation and serialized audio runtime coordinator.
- * The platform lease/PCM provider is a separate unresolved dependency;
- * its absence is reported before any DSP/amp/MMIO operation.
+ * Opt-in firmware validation, serialized audio runtime coordinator, and
+ * double-gated native SM8650 ADSP PAS 36+1 bring-up provider.
+ * Default boot (audio.status / audio.adsp.status) performs zero hardware writes.
+ * Live PAS 36+1 execution (audio.adsp.start) requires giulia_audio=1,
+ * giulia_debug=1, giulia_audio_adsp=1, and a digest-verified GAFWPK1 pack.
  */
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#if defined(KERNEL)
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <mach/mach_time.h>
+#endif
 #include <mach-o/loader.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
@@ -25,6 +31,7 @@
 #endif
 #include "giulia_audio_platform.h"
 #include "giulia_audio_firmware_pin.h"
+#include "giulia_audio_adsp_pas.h"
 #include "../common/giulia_sha256.h"
 
 #ifndef GIULIA_PLATFORM_BROKER_ENABLED
@@ -68,17 +75,250 @@ extern "C" int giulia_audio_platform_register(const struct ga_platform *p)
 }
 extern "C" int giulia_audio_runtime_command(const char *command)
 {
-    unsigned request=!strcmp(command,"audio.status")?1:!strcmp(command,"audio.preflight")?2:
-        !strcmp(command,"audio.start")?3:!strcmp(command,"audio.stop")?4:!strcmp(command,"audio.test")?5:0;
+    if(!command)return 0;
+    unsigned request=!strcmp(command,"audio.status")?1u:!strcmp(command,"audio.preflight")?2u:
+        !strcmp(command,"audio.start")?3u:!strcmp(command,"audio.stop")?4u:
+        !strcmp(command,"audio.test")?5u:!strcmp(command,"audio.adsp.status")?6u:
+        !strcmp(command,"audio.adsp.start")?7u:!strcmp(command,"audio.adsp.stop")?8u:0u;
     if(!request)return 0;
     int debug=0;PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
-    unsigned expected=0;
-    if(!__atomic_load_n(&audioOnline,__ATOMIC_ACQUIRE) || __atomic_load_n(&audioClosing,__ATOMIC_ACQUIRE) ||
-       (request>=3 && debug!=1) ||
+    int adspOpt=0;PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    unsigned online=__atomic_load_n(&audioOnline,__ATOMIC_ACQUIRE);
+    unsigned closing=__atomic_load_n(&audioClosing,__ATOMIC_ACQUIRE);
+    if(request==6u) {
+        unsigned expected=0u;
+        if(!online || closing) {
+            IOLog("GIULIA AUDIO ADSP: stage=disabled rc=0 opt_in=%u debug=%u fw_ok=0 reason=audio-service-offline writes=0\n",
+                (unsigned)(adspOpt==1),(unsigned)(debug==1));
+            return 1;
+        }
+        if(!__atomic_compare_exchange_n(&audioRequest,&expected,request,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+            IOLog("GIULIA AUDIO ADSP: command=%s busy=1 writes=0\n",command);
+        return 1;
+    }
+    if(request==7u || request==8u) {
+        unsigned expected=0u;
+        if(!online || closing || debug!=1 || adspOpt!=1 ||
+           !__atomic_compare_exchange_n(&audioRequest,&expected,request,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            IOLog("GIULIA AUDIO ADSP: command=%s rejected=requires-giulia_audio-1-giulia_debug-1-giulia_audio_adsp-1-and-verified-GAFWPK1 debug=%d opt_in=%d online=%u writes=0\n",
+                command,debug,adspOpt,online);
+        }
+        return 1;
+    }
+    unsigned expected=0u;
+    if(!online || closing || (request>=3u && debug!=1) ||
        !__atomic_compare_exchange_n(&audioRequest,&expected,request,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
         IOLog("GIULIA AUDIO: command=%s rejected=offline-busy-or-debug-disabled playback=0\n",command);
     return 1;
 }
+
+#if defined(KERNEL)
+struct gaap_kernel_ro_smem_ctx {
+    uintptr_t base;
+    uint32_t bytes;
+};
+
+struct gaap_kernel_ro_ipcc_ctx {
+    uintptr_t ipcc_base;
+    uintptr_t hwl_base;
+};
+
+struct gaap_kernel_qmp_ctx {
+    uintptr_t ram;
+    uintptr_t ipcc;
+    uint64_t epoch;
+    struct gpr_token qmp_token;
+    struct gpr_token ipcc_token;
+    unsigned qmp_claimed;
+    unsigned ipcc_claimed;
+};
+
+static int gaap_kernel_ro_smem_read(void *cookie, uint32_t offset, void *dst, uint32_t bytes)
+{
+    const struct gaap_kernel_ro_smem_ctx *ctx = (const struct gaap_kernel_ro_smem_ctx *)cookie;
+    if (!ctx || !ctx->base || !dst || offset > ctx->bytes || bytes > ctx->bytes - offset) {
+        return -1;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    uint32_t pos = 0u;
+    while (pos < bytes) {
+        uint32_t cur = offset + pos;
+        uint32_t aligned = cur & ~3u;
+        uint32_t lane = cur & 3u;
+        if (aligned > ctx->bytes - 4u) {
+            return -1;
+        }
+#if defined(__aarch64__)
+        uint32_t word = gaap_aarch64_mmio_read32(ctx->base, aligned);
+#else
+        uint32_t word = *(const volatile uint32_t *)(ctx->base + (uintptr_t)aligned);
+#endif
+        while (lane < 4u && pos < bytes) {
+            out[pos++] = (uint8_t)((word >> (lane * 8u)) & 0xffu);
+            lane++;
+        }
+    }
+    return 0;
+}
+
+static void gaap_kernel_ro_barrier(void *cookie)
+{
+    (void)cookie;
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#endif
+}
+
+static int gaap_kernel_ro_ipcc_read32(void *cookie, uint32_t offset, uint32_t *val)
+{
+    const struct gaap_kernel_ro_ipcc_ctx *ctx = (const struct gaap_kernel_ro_ipcc_ctx *)cookie;
+    if (!ctx || !ctx->ipcc_base || !val || (offset & 3u) != 0u || offset >= GSPP_IPCC_MPROC_BYTES) {
+        return -1;
+    }
+#if defined(__aarch64__)
+    *val = gaap_aarch64_mmio_read32(ctx->ipcc_base, offset);
+#else
+    *val = *(const volatile uint32_t *)(ctx->ipcc_base + (uintptr_t)offset);
+#endif
+    return 0;
+}
+
+static int gaap_kernel_ro_hwl_read32(void *cookie, uint32_t *val)
+{
+    const struct gaap_kernel_ro_ipcc_ctx *ctx = (const struct gaap_kernel_ro_ipcc_ctx *)cookie;
+    if (!ctx || !ctx->hwl_base || !val) {
+        return -1;
+    }
+#if defined(__aarch64__)
+    *val = gaap_aarch64_mmio_read32(ctx->hwl_base, 0u);
+#else
+    *val = *(const volatile uint32_t *)(ctx->hwl_base);
+#endif
+    return 0;
+}
+
+static uint32_t gaap_qmp_read32(void *cookie, uint32_t off)
+{
+    const struct gaap_kernel_qmp_ctx *c = (const struct gaap_kernel_qmp_ctx *)cookie;
+#if defined(__aarch64__)
+    return gaap_aarch64_mmio_read32(c->ram, off);
+#else
+    return *(const volatile uint32_t *)(c->ram + (uintptr_t)off);
+#endif
+}
+
+static void gaap_qmp_write32(void *cookie, uint32_t off, uint32_t v)
+{
+    const struct gaap_kernel_qmp_ctx *c = (const struct gaap_kernel_qmp_ctx *)cookie;
+#if defined(__aarch64__)
+    gaap_aarch64_mmio_write32(c->ram, off, v);
+#else
+    *(volatile uint32_t *)(c->ram + (uintptr_t)off) = v;
+#endif
+}
+
+static void gaap_qmp_barrier(void *cookie)
+{
+    (void)cookie;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static void gaap_qmp_kick(void *cookie)
+{
+    const struct gaap_kernel_qmp_ctx *c = (const struct gaap_kernel_qmp_ctx *)cookie;
+#if defined(__aarch64__)
+    gaap_aarch64_mmio_write32(c->ipcc, 0x0cu, QPT_DOORBELL_VALUE);
+#else
+    *(volatile uint32_t *)(c->ipcc + 0x0cu) = QPT_DOORBELL_VALUE;
+#endif
+}
+
+static uint64_t gaap_qmp_now_us(void *cookie)
+{
+    (void)cookie;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ULL;
+}
+
+static void gaap_qmp_delay_us(void *cookie, unsigned us)
+{
+    (void)cookie;
+    if (us >= 1000u) {
+        IOSleep(us / 1000u);
+    } else {
+        IODelay(us);
+    }
+}
+
+static int gaap_qmp_claim(void *cookie, const void *lease)
+{
+    struct gaap_kernel_qmp_ctx *c = (struct gaap_kernel_qmp_ctx *)cookie;
+    (void)lease;
+#if GIULIA_PLATFORM_BROKER_ENABLED
+    if (gpr_global_initialize() != GPR_OK) {
+        return 0;
+    }
+    if (gpr_global_open_epoch(c, c->epoch) != GPR_OK) {
+        return 0;
+    }
+    const struct gpr_key ipcc_key = { GPR_IPCC, GPR_IPCC_MPROC_DOMAIN, 0u, 0u,
+                                      UINT64_C(0x406000), UINT64_C(0x1000) };
+    const struct gpr_key qmp_key  = { GPR_QMP, 0u, 0u, 0u,
+                                      (uint64_t)QPT_MSGRAM_PA, (uint64_t)QPT_MSGRAM_BYTES };
+    if (gpr_global_claim(&ipcc_key, c, c->epoch, GPR_IPCC_SHARED_ROUTE, 0ULL, &c->ipcc_token) != GPR_OK) {
+        (void)gpr_global_retire_epoch(c, c->epoch);
+        return 0;
+    }
+    c->ipcc_claimed = 1u;
+    if (gpr_global_claim(&qmp_key, c, c->epoch, 0u, 0ULL, &c->qmp_token) != GPR_OK) {
+        (void)gpr_global_release(&c->ipcc_token, c, c->epoch);
+        c->ipcc_claimed = 0u;
+        (void)gpr_global_retire_epoch(c, c->epoch);
+        return 0;
+    }
+    c->qmp_claimed = 1u;
+    return 1;
+#else
+    c->qmp_claimed = 1u;
+    return 1;
+#endif
+}
+
+static int gaap_qmp_owns(void *cookie, const void *lease)
+{
+    const struct gaap_kernel_qmp_ctx *c = (const struct gaap_kernel_qmp_ctx *)cookie;
+    (void)lease;
+#if GIULIA_PLATFORM_BROKER_ENABLED
+    return c->qmp_claimed && c->ipcc_claimed &&
+           gpr_global_owns(&c->qmp_token, c, c->epoch) &&
+           gpr_global_owns(&c->ipcc_token, c, c->epoch);
+#else
+    return c->qmp_claimed != 0u;
+#endif
+}
+
+static void gaap_qmp_release(void *cookie, const void *lease)
+{
+    struct gaap_kernel_qmp_ctx *c = (struct gaap_kernel_qmp_ctx *)cookie;
+    (void)lease;
+#if GIULIA_PLATFORM_BROKER_ENABLED
+    if (c->qmp_claimed) {
+        (void)gpr_global_release(&c->qmp_token, c, c->epoch);
+        c->qmp_claimed = 0u;
+    }
+    if (c->ipcc_claimed) {
+        (void)gpr_global_release(&c->ipcc_token, c, c->epoch);
+        c->ipcc_claimed = 0u;
+    }
+    (void)gpr_global_retire_epoch(c, c->epoch);
+#else
+    c->qmp_claimed = 0u;
+#endif
+}
+#endif /* KERNEL */
 
 class GiuliaAudio : public IOService {
     OSDeclareDefaultStructors(GiuliaAudio)
@@ -86,6 +326,20 @@ class GiuliaAudio : public IOService {
     IOMemoryDescriptor *firmwareMemory;
     IOMemoryMap *firmwareMap;
     struct gar_state *runtime;
+    struct gaap_state *adspPas;
+    uint64_t firmwarePhysical;
+#if defined(KERNEL)
+    IOBufferMemoryDescriptor *adspMetaMem[GAB_IMAGES];
+    IOMemoryDescriptor *adspSmemDesc;
+    IOMemoryMap *adspSmemMap;
+    IOMemoryDescriptor *adspIpccDesc;
+    IOMemoryMap *adspIpccMap;
+    IOMemoryDescriptor *adspHwlDesc;
+    IOMemoryMap *adspHwlMap;
+    struct gaap_kernel_qmp_ctx adspQmpCtx;
+    uint64_t qmpEpoch;
+    bool adspIpccBrokerClaimed;
+#endif
     bool stopping,workerRunning,pinned,terminalOwner,firmwareVerified;
     size_t packBytes;
     const void *pack;
@@ -93,6 +347,29 @@ class GiuliaAudio : public IOService {
     bool loadFirmware();
     void report();
     void run(unsigned);
+    void reportAdspStatus();
+    void runAdspStart();
+    void runAdspStop();
+#if defined(KERNEL)
+    void fillAdspMemmap(struct gaap_memmap *);
+    bool ensureAdspMmioMapped();
+    void releaseAdspMmio();
+    static int adspVerifyPack(void *,const void *,size_t);
+    static int adspSmcCall(void *,struct ggs_regs *);
+    static int adspDelayMs(void *,unsigned);
+    static int adspDelayUs(void *,unsigned);
+    static int adspMetaAlloc(void *,unsigned,const void *,size_t,uint64_t *);
+    static void adspMetaFree(void *,unsigned);
+    static int adspCarveoutWrite(void *,uint64_t,const void *,size_t);
+    static volatile uint8_t *adspSmemMapFn(void *,uint64_t,size_t);
+    static void adspSmemUnmapFn(void *,volatile uint8_t *,size_t);
+    static int adspMmioRead32(void *,uint64_t,uint32_t *);
+    static int adspMmioWrite32(void *,uint64_t,uint32_t);
+    static void adspBarrier(void *);
+    static int adspAopLoadState(void *,unsigned);
+    static void adspCheckpoint(void *,const char *,uint32_t,uint32_t);
+    struct gaap_ops adspOps();
+#endif
 public:
     bool init(OSDictionary *dictionary=NULL) override;
     bool start(IOService *) override;
@@ -103,12 +380,24 @@ OSDefineMetaClassAndStructors(GiuliaAudio,IOService)
 
 bool GiuliaAudio::init(OSDictionary *d)
 {
-    lock=NULL;firmwareMemory=NULL;firmwareMap=NULL;runtime=NULL;pack=NULL;packBytes=0;
+    lock=NULL;firmwareMemory=NULL;firmwareMap=NULL;runtime=NULL;adspPas=NULL;
+    firmwarePhysical=0ULL;pack=NULL;packBytes=0u;
+#if defined(KERNEL)
+    adspMetaMem[0]=NULL;adspMetaMem[1]=NULL;
+    adspSmemDesc=NULL;adspSmemMap=NULL;
+    adspIpccDesc=NULL;adspIpccMap=NULL;
+    adspHwlDesc=NULL;adspHwlMap=NULL;
+    bzero(&adspQmpCtx,sizeof(adspQmpCtx));
+    qmpEpoch=1ULL;adspIpccBrokerClaimed=false;
+#endif
     stopping=workerRunning=pinned=terminalOwner=firmwareVerified=false;
     if(!IOService::init(d))return false;
-    lock=IOLockAlloc();runtime=(struct gar_state *)IOMalloc(sizeof(*runtime));
+    lock=IOLockAlloc();
+    runtime=(struct gar_state *)IOMalloc(sizeof(*runtime));
+    adspPas=(struct gaap_state *)IOMalloc(sizeof(*adspPas));
     if(runtime)bzero(runtime,sizeof(*runtime));
-    return lock && runtime;
+    if(adspPas)bzero(adspPas,sizeof(*adspPas));
+    return lock && runtime && adspPas;
 }
 bool GiuliaAudio::loadFirmware()
 {
@@ -138,6 +427,7 @@ bool GiuliaAudio::loadFirmware()
     firmwareMemory=IOMemoryDescriptor::withPhysicalAddress(physical,found.filesize,kIODirectionIn);
     firmwareMap=firmwareMemory?firmwareMemory->map(kIOMapReadOnly|kIOMapCopybackCache):NULL;
     if(!firmwareMap)return false;
+    firmwarePhysical=physical;
     pack=(const void *)firmwareMap->getVirtualAddress();packBytes=(size_t)found.filesize;
     unsigned char digest[32];gwh_sha256(pack,packBytes,digest);
     struct gab_plan *plan=(struct gab_plan *)IOMalloc(sizeof(*plan));
@@ -147,19 +437,516 @@ bool GiuliaAudio::loadFirmware()
     firmwareVerified=true;
     IOLog("GIULIA AUDIO: firmware pack mapped read-only and digest verified\n");return true;
 }
+
+#if defined(KERNEL)
+void GiuliaAudio::fillAdspMemmap(struct gaap_memmap *mm)
+{
+    gaap_zero(mm, sizeof(*mm));
+    mm->xnu_ram_base = (uint64_t)gPhysBase;
+    mm->xnu_ram_bytes = (uint64_t)gPhysSize;
+    if (PE_state.video.v_baseAddr != 0 &&
+        PE_state.video.v_baseAddr < UINT64_C(0x100000000) &&
+        PE_state.video.v_height != 0 && PE_state.video.v_rowBytes != 0) {
+        mm->fb_base = (uint64_t)PE_state.video.v_baseAddr;
+        mm->fb_bytes = (uint64_t)PE_state.video.v_height * (uint64_t)PE_state.video.v_rowBytes;
+    }
+    if (firmwarePhysical != 0ULL && packBytes != 0u) {
+        mm->extra[0].phys = firmwarePhysical;
+        mm->extra[0].bytes = (uint64_t)packBytes;
+        mm->extra_count = 1u;
+    }
+}
+
+bool GiuliaAudio::ensureAdspMmioMapped()
+{
+    if (!adspIpccDesc) {
+        adspIpccDesc = IOMemoryDescriptor::withPhysicalAddress(
+            (IOPhysicalAddress)GAAP_IPCC_MPROC_PHYS, (IOByteCount)GSPP_IPCC_MPROC_BYTES,
+            kIODirectionInOut);
+        adspIpccMap = adspIpccDesc ? adspIpccDesc->map(kIOMapInhibitCache) : NULL;
+    }
+    if (!adspHwlDesc) {
+        adspHwlDesc = IOMemoryDescriptor::withPhysicalAddress(
+            (IOPhysicalAddress)GAAP_MUTEX_PHYS, (IOByteCount)0x1000u, kIODirectionInOut);
+        adspHwlMap = adspHwlDesc ? adspHwlDesc->map(kIOMapInhibitCache) : NULL;
+    }
+    if (!adspIpccMap || adspIpccMap->getVirtualAddress() == 0 ||
+        !adspHwlMap || adspHwlMap->getVirtualAddress() == 0) {
+        releaseAdspMmio();
+        return false;
+    }
+    return true;
+}
+
+void GiuliaAudio::releaseAdspMmio()
+{
+    OSSafeReleaseNULL(adspHwlMap);
+    OSSafeReleaseNULL(adspHwlDesc);
+    OSSafeReleaseNULL(adspIpccMap);
+    OSSafeReleaseNULL(adspIpccDesc);
+}
+
+int GiuliaAudio::adspVerifyPack(void *cookie, const void *data, size_t bytes)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s || !s->firmwareVerified || !data || data != s->pack || bytes != GA_FIRMWARE_PACK_BYTES) {
+        return 0;
+    }
+    unsigned char digest[32];
+    gwh_sha256(data, bytes, digest);
+    return gwh_equal(digest, ga_firmware_pack_sha256) ? 1 : 0;
+}
+
+int GiuliaAudio::adspSmcCall(void *cookie, struct ggs_regs *regs)
+{
+    (void)cookie;
+#if defined(__aarch64__)
+    return ggs_aarch64_call(NULL, regs);
+#else
+    (void)regs;
+    return -1;
+#endif
+}
+
+int GiuliaAudio::adspDelayMs(void *cookie, unsigned ms)
+{
+    (void)cookie;
+    IOSleep(ms);
+    return 0;
+}
+
+int GiuliaAudio::adspDelayUs(void *cookie, unsigned us)
+{
+    (void)cookie;
+    if (us >= 1000u) {
+        IOSleep(us / 1000u);
+    } else {
+        IODelay(us);
+    }
+    return 0;
+}
+
+int GiuliaAudio::adspMetaAlloc(void *cookie, unsigned img_idx, const void *blob,
+    size_t bytes, uint64_t *pa_out)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s || img_idx >= GAB_IMAGES || !blob || !bytes || !pa_out || s->adspMetaMem[img_idx]) {
+        return -1;
+    }
+    size_t allocBytes = (bytes + 0x3fffu) & ~(size_t)0x3fffu;
+    if (!allocBytes || allocBytes > 0x100000u) {
+        return -1;
+    }
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+        kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        allocBytes, 0x4000u);
+    if (!mem) {
+        return -1;
+    }
+    IOByteCount span = 0u;
+    uint64_t pa = (uint64_t)mem->getPhysicalSegment(0u, &span, kIOMemoryMapperNone);
+    uint8_t *cpu = (uint8_t *)mem->getBytesNoCopy();
+    if (!cpu || span < (IOByteCount)allocBytes || (pa & 0x3fffULL) != 0ULL ||
+        pa >= GAAP_META_PA_LIMIT || allocBytes > GAAP_META_PA_LIMIT - pa) {
+        OSSafeReleaseNULL(mem);
+        return -1;
+    }
+    /* Explicit byte write avoids DC ZVA on WriteCombine normal-NC memory. */
+    volatile uint8_t *dst = (volatile uint8_t *)cpu;
+    const uint8_t *src = (const uint8_t *)blob;
+    for (size_t i = 0u; i < bytes; i++) {
+        dst[i] = src[i];
+    }
+    for (size_t i = bytes; i < allocBytes; i++) {
+        dst[i] = 0u;
+    }
+#if defined(__aarch64__)
+    if (!gaap_aarch64_cache_clean(cpu, allocBytes)) {
+        OSSafeReleaseNULL(mem);
+        return -1;
+    }
+#endif
+    s->adspMetaMem[img_idx] = mem;
+    *pa_out = pa;
+    return 0;
+}
+
+void GiuliaAudio::adspMetaFree(void *cookie, unsigned img_idx)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s || img_idx >= GAB_IMAGES) {
+        return;
+    }
+    OSSafeReleaseNULL(s->adspMetaMem[img_idx]);
+}
+
+int GiuliaAudio::adspCarveoutWrite(void *cookie, uint64_t pa, const void *src, size_t bytes)
+{
+    (void)cookie;
+    if (!bytes || pa < GAAP_CARVEOUT_PHYS || pa - GAAP_CARVEOUT_PHYS > GAAP_CARVEOUT_BYTES ||
+        bytes > GAAP_CARVEOUT_BYTES - (pa - GAAP_CARVEOUT_PHYS)) {
+        return -1;
+    }
+    uint64_t mapPa = pa & ~UINT64_C(0xfff);
+    size_t lead = (size_t)(pa - mapPa);
+    size_t mapBytes = (lead + bytes + 0xfffu) & ~(size_t)0xfffu;
+    if (mapPa < GAAP_CARVEOUT_PHYS || mapBytes > GAAP_CARVEOUT_BYTES - (mapPa - GAAP_CARVEOUT_PHYS)) {
+        return -1;
+    }
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)mapPa, (IOByteCount)mapBytes, kIODirectionInOut);
+    IOMemoryMap *map = desc ? desc->map(kIOMapWriteCombineCache) : NULL;
+    if (!map || map->getVirtualAddress() == 0 || map->getLength() < (IOByteCount)mapBytes) {
+        OSSafeReleaseNULL(map);
+        OSSafeReleaseNULL(desc);
+        return -1;
+    }
+    uint8_t *base = (uint8_t *)(uintptr_t)map->getVirtualAddress();
+    volatile uint8_t *dst = (volatile uint8_t *)(base + lead);
+    if (src) {
+        const uint8_t *in = (const uint8_t *)src;
+        for (size_t i = 0u; i < bytes; i++) {
+            dst[i] = in[i];
+        }
+    } else {
+        for (size_t i = 0u; i < bytes; i++) {
+            dst[i] = 0u;
+        }
+    }
+    int ok = 1;
+#if defined(__aarch64__)
+    ok = gaap_aarch64_cache_clean(base, mapBytes);
+#endif
+    OSSafeReleaseNULL(map);
+    OSSafeReleaseNULL(desc);
+    return ok ? 0 : -1;
+}
+
+volatile uint8_t *GiuliaAudio::adspSmemMapFn(void *cookie, uint64_t pa, size_t bytes)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s || pa != GAAP_SMEM_PHYS || bytes != GAAP_SMEM_BYTES) {
+        return NULL;
+    }
+    if (!s->adspSmemDesc) {
+        s->adspSmemDesc = IOMemoryDescriptor::withPhysicalAddress(
+            (IOPhysicalAddress)pa, (IOByteCount)bytes, kIODirectionInOut);
+        s->adspSmemMap = s->adspSmemDesc ? s->adspSmemDesc->map(kIOMapWriteCombineCache) : NULL;
+    }
+    if (!s->adspSmemMap || s->adspSmemMap->getVirtualAddress() == 0 ||
+        s->adspSmemMap->getLength() < (IOByteCount)bytes) {
+        OSSafeReleaseNULL(s->adspSmemMap);
+        OSSafeReleaseNULL(s->adspSmemDesc);
+        return NULL;
+    }
+    return (volatile uint8_t *)(uintptr_t)s->adspSmemMap->getVirtualAddress();
+}
+
+void GiuliaAudio::adspSmemUnmapFn(void *cookie, volatile uint8_t *va, size_t bytes)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    (void)va;(void)bytes;
+    if (!s) {
+        return;
+    }
+    OSSafeReleaseNULL(s->adspSmemMap);
+    OSSafeReleaseNULL(s->adspSmemDesc);
+}
+
+int GiuliaAudio::adspMmioRead32(void *cookie, uint64_t pa, uint32_t *val)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s || !val || !s->ensureAdspMmioMapped()) {
+        return -1;
+    }
+    if (pa == GAAP_MUTEX_PHYS) {
+        uintptr_t base = (uintptr_t)s->adspHwlMap->getVirtualAddress();
+#if defined(__aarch64__)
+        *val = gaap_aarch64_mmio_read32(base, 0u);
+#else
+        *val = *(const volatile uint32_t *)base;
+#endif
+        return 0;
+    }
+    if (pa >= GAAP_IPCC_MPROC_PHYS && pa <= GAAP_IPCC_MPROC_PHYS + 8ULL && ((pa & 3ULL) == 0ULL)) {
+        uintptr_t base = (uintptr_t)s->adspIpccMap->getVirtualAddress();
+        uint32_t off = (uint32_t)(pa - GAAP_IPCC_MPROC_PHYS);
+#if defined(__aarch64__)
+        *val = gaap_aarch64_mmio_read32(base, off);
+#else
+        *val = *(const volatile uint32_t *)(base + (uintptr_t)off);
+#endif
+        return 0;
+    }
+    return -1;
+}
+
+int GiuliaAudio::adspMmioWrite32(void *cookie, uint64_t pa, uint32_t val)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s || !s->ensureAdspMmioMapped()) {
+        return -1;
+    }
+    if (pa == GAAP_MUTEX_PHYS && (val == 0u || val == 1u)) {
+        uintptr_t base = (uintptr_t)s->adspHwlMap->getVirtualAddress();
+#if defined(__aarch64__)
+        gaap_aarch64_mmio_write32(base, 0u, val);
+#else
+        *(volatile uint32_t *)base = val;
+#endif
+        return 0;
+    }
+    if (pa == GAAP_IPCC_SEND_PHYS &&
+        (val == GAAP_IPCC_ADSP_GLINK || val == GAAP_IPCC_ADSP_SMP2P)) {
+#if GIULIA_PLATFORM_BROKER_ENABLED
+        if (!s->adspIpccBrokerClaimed) {
+            if (gpr_global_initialize() != GPR_OK || !gpr_global_legacy_ipcc_claim(2u, s)) {
+                return -1;
+            }
+            s->adspIpccBrokerClaimed = true;
+        }
+        if (!gpr_global_legacy_ipcc_owns(2u, s)) {
+            return -1;
+        }
+#endif
+        uintptr_t base = (uintptr_t)s->adspIpccMap->getVirtualAddress();
+#if defined(__aarch64__)
+        gaap_aarch64_mmio_write32(base, 0x0cu, val);
+#else
+        *(volatile uint32_t *)(base + 0x0cu) = val;
+#endif
+        return 0;
+    }
+    return -1;
+}
+
+void GiuliaAudio::adspBarrier(void *cookie)
+{
+    (void)cookie;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+int GiuliaAudio::adspAopLoadState(void *cookie, unsigned enable)
+{
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s) {
+        return -1;
+    }
+#if GIULIA_PLATFORM_BROKER_ENABLED
+    if (!giulia_platform_qmp_available()) {
+        return -10;
+    }
+#endif
+    uint32_t words[GAAP_QMP_CMD_WORDS];
+    if (gaap_format_qmp_load_state(enable ? 1u : 0u, words) != GAAP_OK) {
+        return -1;
+    }
+    IOMemoryDescriptor *ramDesc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)QPT_MSGRAM_PA, (IOByteCount)QPT_MSGRAM_BYTES, kIODirectionInOut);
+    IOMemoryMap *ramMap = ramDesc ? ramDesc->map(kIOMapInhibitCache) : NULL;
+    IOMemoryDescriptor *ipccDesc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)GAAP_IPCC_MPROC_PHYS, (IOByteCount)GSPP_IPCC_MPROC_BYTES, kIODirectionInOut);
+    IOMemoryMap *ipccMap = ipccDesc ? ipccDesc->map(kIOMapInhibitCache) : NULL;
+    int rc = -2;
+    if (ramMap && ramMap->getVirtualAddress() != 0 &&
+        ipccMap && ipccMap->getVirtualAddress() != 0 &&
+        !s->adspQmpCtx.qmp_claimed && !s->adspQmpCtx.ipcc_claimed) {
+        gaap_zero(&s->adspQmpCtx, sizeof(s->adspQmpCtx));
+        s->adspQmpCtx.ram = (uintptr_t)ramMap->getVirtualAddress();
+        s->adspQmpCtx.ipcc = (uintptr_t)ipccMap->getVirtualAddress();
+        s->adspQmpCtx.epoch = ++s->qmpEpoch;
+        struct qpt_io qio = {
+            &s->adspQmpCtx, QPT_MSGRAM_BYTES,
+            gaap_qmp_read32, gaap_qmp_write32, gaap_qmp_barrier,
+            gaap_qmp_kick, gaap_qmp_now_us, gaap_qmp_delay_us,
+            gaap_qmp_claim, gaap_qmp_owns, gaap_qmp_release
+        };
+        struct qpt_state qst;
+        gaap_zero(&qst, sizeof(qst));
+        rc = qpt_open(&qio, &qst);
+        if (rc == QPT_OK) {
+            rc = qpt_send(&qio, &qst, words, GAAP_QMP_CMD_BYTES);
+            int closeRc = qpt_close(&qio, &qst);
+            if (rc == QPT_OK && closeRc != QPT_OK) {
+                rc = closeRc;
+            }
+        }
+        s->adspQmpCtx.ram = 0u;
+        s->adspQmpCtx.ipcc = 0u;
+    }
+    OSSafeReleaseNULL(ipccMap);
+    OSSafeReleaseNULL(ipccDesc);
+    OSSafeReleaseNULL(ramMap);
+    OSSafeReleaseNULL(ramDesc);
+    return rc;
+}
+
+void GiuliaAudio::adspCheckpoint(void *cookie, const char *step, uint32_t a, uint32_t b)
+{
+    (void)cookie;
+    IOLog("GIULIA AUDIO ADSP: step=%s a=%#x b=%#x\n", step ? step : "?", (unsigned)a, (unsigned)b);
+    IOSleep(15);
+}
+
+struct gaap_ops GiuliaAudio::adspOps()
+{
+    struct gaap_ops o = {
+        this,
+        GiuliaAudio::adspVerifyPack,
+        GiuliaAudio::adspSmcCall,
+        GiuliaAudio::adspDelayMs,
+        GiuliaAudio::adspDelayUs,
+        GiuliaAudio::adspMetaAlloc,
+        GiuliaAudio::adspMetaFree,
+        GiuliaAudio::adspCarveoutWrite,
+        GiuliaAudio::adspSmemMapFn,
+        GiuliaAudio::adspSmemUnmapFn,
+        GiuliaAudio::adspMmioRead32,
+        GiuliaAudio::adspMmioWrite32,
+        GiuliaAudio::adspBarrier,
+        GiuliaAudio::adspAopLoadState,
+        GiuliaAudio::adspCheckpoint
+    };
+    return o;
+}
+#endif /* KERNEL */
+
+void GiuliaAudio::reportAdspStatus()
+{
+    int debug=0,adspOpt=0,mode=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    PE_parse_boot_argn("giulia_audio",&mode,sizeof(mode));
+    struct gaap_ro_snapshot ro;
+    struct gaap_memmap mm;
+    gaap_zero(&ro,sizeof(ro));
+    gaap_zero(&mm,sizeof(mm));
+#if defined(KERNEL)
+    fillAdspMemmap(&mm);
+    IOMemoryDescriptor *smemDesc=NULL,*ipccDesc=NULL,*hwlDesc=NULL;
+    IOMemoryMap *smemMap=NULL,*ipccMap=NULL,*hwlMap=NULL;
+    struct gaap_kernel_ro_smem_ctx sctx={0u,0u};
+    struct gaap_kernel_ro_ipcc_ctx ictx={0u,0u};
+    struct gspp_smem_ro_io sio={&sctx,gaap_kernel_ro_smem_read,gaap_kernel_ro_barrier};
+    struct gspp_ipcc_ro_io iio={&ictx,gaap_kernel_ro_ipcc_read32,NULL};
+    if(gspp_validate_smem_span(GAAP_SMEM_PHYS,GAAP_SMEM_BYTES)==GSPP_OK) {
+        smemDesc=IOMemoryDescriptor::withPhysicalAddress(
+            (IOPhysicalAddress)GAAP_SMEM_PHYS,(IOByteCount)GAAP_SMEM_BYTES,kIODirectionIn);
+        smemMap=smemDesc?smemDesc->map(kIOMapReadOnly|kIOMapInhibitCache):NULL;
+        if(smemMap && smemMap->getVirtualAddress()!=0 && smemMap->getLength()>=(IOByteCount)GAAP_SMEM_BYTES) {
+            sctx.base=(uintptr_t)smemMap->getVirtualAddress();
+            sctx.bytes=GAAP_SMEM_BYTES;
+        }
+    }
+    ipccDesc=IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)GAAP_IPCC_MPROC_PHYS,(IOByteCount)GSPP_IPCC_MPROC_BYTES,kIODirectionIn);
+    ipccMap=ipccDesc?ipccDesc->map(kIOMapReadOnly|kIOMapInhibitCache):NULL;
+    hwlDesc=IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)GAAP_MUTEX_PHYS,(IOByteCount)0x1000u,kIODirectionIn);
+    hwlMap=hwlDesc?hwlDesc->map(kIOMapReadOnly|kIOMapInhibitCache):NULL;
+    if(ipccMap && ipccMap->getVirtualAddress()!=0 && ipccMap->getLength()>=(IOByteCount)GSPP_IPCC_MPROC_BYTES) {
+        ictx.ipcc_base=(uintptr_t)ipccMap->getVirtualAddress();
+    }
+    if(hwlMap && hwlMap->getVirtualAddress()!=0 && hwlMap->getLength()>=4u) {
+        ictx.hwl_base=(uintptr_t)hwlMap->getVirtualAddress();
+        iio.read_hwlock32=gaap_kernel_ro_hwl_read32;
+    }
+    (void)gaap_status_ro(&mm,pack,packBytes,(uint32_t)firmwareVerified,
+        (uint32_t)(debug==1),(uint32_t)(adspOpt==1),(uint32_t)(mode==1),
+        sctx.base?&sio:NULL,ictx.ipcc_base?&iio:NULL,&ro);
+    OSSafeReleaseNULL(hwlMap);OSSafeReleaseNULL(hwlDesc);
+    OSSafeReleaseNULL(ipccMap);OSSafeReleaseNULL(ipccDesc);
+    OSSafeReleaseNULL(smemMap);OSSafeReleaseNULL(smemDesc);
+#else
+    mm.xnu_ram_base=(uint64_t)gPhysBase;
+    mm.xnu_ram_bytes=(uint64_t)gPhysSize;
+    (void)gaap_status_ro(&mm,pack,packBytes,(uint32_t)firmwareVerified,
+        (uint32_t)(debug==1),(uint32_t)(adspOpt==1),(uint32_t)(mode==1),
+        NULL,NULL,&ro);
+#endif
+    char line[384];
+    if(giulia_audio_adsp_format_status(adspPas,&ro,line,sizeof(line))>0u)
+        IOLog("%s\n",line);
+    if(giulia_audio_adsp_format_detail(adspPas,&ro,line,sizeof(line))>0u)
+        IOLog("%s\n",line);
+}
+
+void GiuliaAudio::runAdspStart()
+{
+    int debug=0,adspOpt=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    if(debug!=1 || adspOpt!=1 || !firmwareVerified || !pack) {
+        IOLog("GIULIA AUDIO ADSP: start rejected debug=%d opt_in=%d fw_ok=%u writes=0\n",
+            debug,adspOpt,(unsigned)firmwareVerified);
+        reportAdspStatus();
+        return;
+    }
+#if defined(KERNEL)
+    if(!pinned){retain();pinned=true;}
+    struct gaap_config cfg;
+    gaap_default_config(&cfg);
+    cfg.debug_enabled=1u;
+    cfg.adsp_opt_in=1u;
+    struct gaap_memmap mm;
+    fillAdspMemmap(&mm);
+    struct gaap_ops ops=adspOps();
+    int rc=gaap_start(&ops, &cfg, &mm, pack, packBytes, adspPas);
+    IOLog("GIULIA AUDIO ADSP: start completed rc=%d stage=%s pas36=%u pas1=%u smp2p=%u glink=%u spf=%u rb=%u quar=%u\n",
+        rc,gaap_stage_name(adspPas->stage),(unsigned)adspPas->pas36_auth,(unsigned)adspPas->pas1_auth,
+        (unsigned)adspPas->smp2p_ready,(unsigned)adspPas->glink_channel_ready,
+        (unsigned)adspPas->spf_ready,(unsigned)adspPas->rollback_ok,(unsigned)adspPas->quarantined);
+    reportAdspStatus();
+#else
+    IOLog("GIULIA AUDIO ADSP: start unavailable in host shim writes=0\n");
+#endif
+}
+
+void GiuliaAudio::runAdspStop()
+{
+    int debug=0,adspOpt=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    if(debug!=1 || adspOpt!=1) {
+        IOLog("GIULIA AUDIO ADSP: stop rejected debug=%d opt_in=%d writes=0\n",debug,adspOpt);
+        return;
+    }
+#if defined(KERNEL)
+    struct gaap_ops ops=adspOps();
+    int rc=gaap_stop(&ops,adspPas);
+    if(rc==GAAP_OK) {
+        releaseAdspMmio();
+    }
+    IOLog("GIULIA AUDIO ADSP: stop completed rc=%d stage=%s quar=%u\n",
+        rc,gaap_stage_name(adspPas->stage),(unsigned)adspPas->quarantined);
+    reportAdspStatus();
+#else
+    IOLog("GIULIA AUDIO ADSP: stop unavailable in host shim writes=0\n");
+#endif
+}
+
 void GiuliaAudio::report()
 {
     const struct ga_platform *p=__atomic_load_n(&audioPlatform,__ATOMIC_ACQUIRE);
     IOLog("GIULIA AUDIO: runtime=1 firmware_verified=%u platform_registered=%u stage=%u boot_phase=%u result=%u backend=%d adsp_ready=%u spf_ready=%u playback_active=%u quarantined=%u playback_verified=0 hardware_verified=0\n",
         firmwareVerified,p!=NULL,runtime->stage,runtime->boot.phase,runtime->result,runtime->backend,
-        runtime->boot.running && !runtime->quarantined,runtime->transport.spf_ready,runtime->playback,runtime->quarantined);
+        (runtime->boot.running && !runtime->quarantined) || (adspPas && adspPas->running && !adspPas->quarantined),
+        runtime->transport.spf_ready || (adspPas && adspPas->spf_ready),
+        runtime->playback,runtime->quarantined || (adspPas && adspPas->quarantined));
     if(!p)IOLog("GIULIA AUDIO: blocker=native-platform-owner-missing power_icc_lease=0 pcm_graph_provider=0 speaker_i2c_provider=0\n");
 }
 void GiuliaAudio::run(unsigned command)
 {
+    if(command==6u) {reportAdspStatus();return;}
+    if(command==7u) {runAdspStart();return;}
+    if(command==8u) {runAdspStop();return;}
     const struct ga_platform *p=__atomic_load_n(&audioPlatform,__ATOMIC_ACQUIRE);
-    if(command<=2) {
-        if(command==2 && p)IOLog("GIULIA AUDIO: boot_prerequisites=%d pcm_provider_ready=%d checks_only=1\n",
+    if(command<=2u) {
+        if(command==2u && p)IOLog("GIULIA AUDIO: boot_prerequisites=%d pcm_provider_ready=%d checks_only=1\n",
             p->ops.boot.prerequisites(p->ops.boot.cookie),p->ops.pcm_available(p->ops.cookie));
         report();return;
     }
@@ -168,9 +955,9 @@ void GiuliaAudio::run(unsigned command)
      * operations. Neither service stop nor a terminal retry revokes ownership. */
     if(!pinned){retain();pinned=true;}
     int result=GAR_ARGUMENT;
-    if(command==3)result=gar_start(&p->ops,runtime,pack,packBytes);
-    else if(command==4)result=gar_stop(&p->ops,runtime);
-    else if(command==5) {
+    if(command==3u)result=gar_start(&p->ops,runtime,pack,packBytes);
+    else if(command==4u)result=gar_stop(&p->ops,runtime);
+    else if(command==5u) {
         /* Bounded low-level test; no sound until provider confirms calibrated
          * PCM/MI2S and the amp engine verifies both physical chips/trim. */
         const size_t bytes=12000u*8u;
@@ -210,7 +997,7 @@ void GiuliaAudio::worker(void *cookie,wait_result_t)
 bool GiuliaAudio::start(IOService *provider)
 {
     if(!IOService::start(provider))return false;
-    unsigned expected=0;
+    unsigned expected=0u;
     if(!__atomic_compare_exchange_n(&audioOwner,&expected,1u,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;
     terminalOwner=true;
     int mode=0;PE_parse_boot_argn("giulia_audio",&mode,sizeof(mode));
@@ -232,7 +1019,17 @@ void GiuliaAudio::stop(IOService *provider)
 }
 void GiuliaAudio::free()
 {
+#if defined(KERNEL)
+    if(!pinned) {
+        OSSafeReleaseNULL(adspMetaMem[1]);
+        OSSafeReleaseNULL(adspMetaMem[0]);
+        OSSafeReleaseNULL(adspSmemMap);
+        OSSafeReleaseNULL(adspSmemDesc);
+        releaseAdspMmio();
+    }
+#endif
     OSSafeReleaseNULL(firmwareMap);OSSafeReleaseNULL(firmwareMemory);
+    if(adspPas)IOFree(adspPas,sizeof(*adspPas));
     if(runtime)IOFree(runtime,sizeof(*runtime));
     if(lock)IOLockFree(lock);
     IOService::free();

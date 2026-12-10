@@ -263,6 +263,11 @@ static int gaudio_command(const char *cmd)
     if (cmd && giulia_audio_runtime_command(cmd)) {
         return 1;
     }
+    if (cmd && (!strcmp(cmd, "audio.adsp.status") || !strcmp(cmd, "audio.adsp.start") ||
+                !strcmp(cmd, "audio.adsp.stop"))) {
+        printf("GIULIA AUDIO ADSP: command=%s compiled=0 stage=not-compiled writes=0\n", cmd);
+        return 1;
+    }
     if (cmd && !strcmp(cmd, "audio.amp.probe")) {
         gaudio_run_amp_probe();
         return 1;

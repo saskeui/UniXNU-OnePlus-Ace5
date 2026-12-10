@@ -71,6 +71,9 @@ with tempfile.TemporaryDirectory() as directory:
     if report.get('audio_prepare') and (not audio_runtime or not report.get('root_finder_id') or
                                       not report.get('platform_match',{}).get('gui')):
         raise SystemExit('Audio preparation requires the verified GUI root and audio firmware')
+    if report.get('audio_adsp') and (not report.get('audio_prepare') or not report.get('debug_terminal_enabled') or
+                                     b'GIULIA AUDIO ADSP:' not in (temporary/'kernel.macho').read_bytes()):
+        raise SystemExit('Audio ADSP PAS mode requires --audio-prepare, --debug-terminal, and Wave 8C kernel support')
     if report.get('gpu_mode') and (report['gpu_mode'] not in (1,2,3) or not gpu_runtime or
                                   not report.get('root_finder_id') or not report.get('platform_match',{}).get('gui')):
         raise SystemExit('GPU mode requires the verified GUI root and GPU firmware')
@@ -204,6 +207,7 @@ with tempfile.TemporaryDirectory() as directory:
                 expected+=' giulia_keys=0'
         if report.get('gpu_mode'):expected+=' giulia_gpu='+str(report['gpu_mode'])
         if report.get('audio_prepare'):expected+=' giulia_audio=1'
+        if report.get('audio_adsp'):expected+=' giulia_audio_adsp=1'
         if report.get('physical_slider_worker'):
             if (not report.get('platform_match',{}).get('gui') or
                 not report.get('hall_prepare_handoff') or

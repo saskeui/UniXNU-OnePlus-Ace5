@@ -25,7 +25,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'platform.pas.probe','platform.smem.status','platform.media.status',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
-                   'audio.status','audio.map','audio.amp.probe','audio.preflight','audio.start','audio.stop','audio.test',
+                   'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
                    'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.cmddb','gpu.stack','gpu.share',
@@ -68,6 +68,9 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   audio.status           audio stage + read-only SIA9177 I2C4 GCC/TLMM pinmux probe (writes=0)
   audio.map              firmware/source board metadata; does not map MMIO
   audio.amp.probe        opt-in QUPv3 I2C4 Dual SIA9177 0x6c/0x6d Chip-ID probe (giulia_debug=1 giulia_audio_probe=1)
+  audio.adsp.status      read-only SM8650 ADSP PAS 36+1 carveout/SMEM/pack status (writes=0)
+  audio.adsp.start       opt-in SM8650 ADSP PAS 36+1 bring-up (giulia_audio=1 giulia_debug=1 giulia_audio_adsp=1)
+  audio.adsp.stop        opt-in SM8650 ADSP PAS 1+36 clean shutdown (giulia_audio=1 giulia_debug=1 giulia_audio_adsp=1)
   audio.preflight        opted-in runtime firmware/provider status
   audio.start / audio.stop   require native platform lease (not yet supplied)
   audio.test             bounded speaker test; also requires calibrated PCM provider
@@ -395,7 +398,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','platform.pas.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.amp.probe','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','platform.pas.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:
