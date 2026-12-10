@@ -1158,10 +1158,11 @@ int GiuliaGPU::a750RingCommand()
     if(rc!=GG_A750_RING_OK && (res->rolled_back || res->phase>=(uint32_t)GG_A750_RING_PH_CP_SETUP))
         gmuFaulted=true;
 
-    IOLog("GIULIA GPU A750 RING: map cb0=%u restored=%u tbl=%u leaf=%u sqe=%u aqe=%u\n",
+    IOLog("GIULIA GPU A750 RING: map cb0=%u restored=%u tbl=%u leaf=%u sqe=%u aqe=%u sctlr=%#x lpac=%u\n",
         (unsigned)res->cb0_switched,(unsigned)res->cb0_restored,
         (unsigned)res->table_pages,(unsigned)res->leaf_pages,
-        (unsigned)res->sqe_payload_bytes,(unsigned)res->aqe_payload_bytes);
+        (unsigned)res->sqe_payload_bytes,(unsigned)res->aqe_payload_bytes,
+        (unsigned)res->cb0_sctlr,(unsigned)res->lpac_sid_routed);
     IOLog("GIULIA GPU A750 RING: cp gx=%u cgc=%u unhalt=%u init=%u zap=%u/%u/%u secvid=%#x->%#x\n",
         (unsigned)res->gx_regs_programmed,(unsigned)res->cgc_txdone,
         (unsigned)res->sqe_unhalted,(unsigned)res->cp_init_done,
@@ -1171,13 +1172,18 @@ int GiuliaGPU::a750RingCommand()
         (unsigned)res->wptr_submitted,(unsigned)res->rptr_observed,(unsigned)res->rptr_shadow,
         (unsigned)res->fence_val,(unsigned)res->fence_ok,
         (unsigned)res->event_ts_val,(unsigned)res->event_ts_ok);
-    IOLog("GIULIA GPU A750 RING: status rbbm=%#x->%#x r3=%#x irq=%#x cp=%#x flt=%#x prot=%#x\n",
+    IOLog("GIULIA GPU A750 RING: status rbbm=%#x->%#x r3=%#x irq=%#x cp=%#x flt=%#x prot=%#x pc=%#x\n",
         (unsigned)res->rbbm_status_before,(unsigned)res->rbbm_status_after,
         (unsigned)res->rbbm_status3,(unsigned)res->rbbm_int_0_status,
-        (unsigned)res->cp_int_status,(unsigned)res->cp_hw_fault,(unsigned)res->cp_protect_status);
-    IOLog("GIULIA GPU A750 RING: smmu gfsr=%#x cb0=%#x far=%#llx cb2=%#x op=%#x\n",
+        (unsigned)res->cp_int_status,(unsigned)res->cp_hw_fault,(unsigned)res->cp_protect_status,
+        (unsigned)res->cp_sqe_pc);
+    IOLog("GIULIA GPU A750 RING: smmu gfsr=%#x cb0=%#x far=%#llx cb2=%#x op=%#x fsynr=%#x/%#x gfsynr=%#x\n",
         (unsigned)res->smmu_gfsr,(unsigned)res->cb0_fsr,
-        (unsigned long long)res->cb0_far,(unsigned)res->cb2_fsr,(unsigned)res->cp_sqe_opcode);
+        (unsigned long long)res->cb0_far,(unsigned)res->cb2_fsr,(unsigned)res->cp_sqe_opcode,
+        (unsigned)res->cb0_fsynr0,(unsigned)res->cb0_fsynr1,(unsigned)res->smmu_gfsynr0);
+    IOLog("GIULIA GPU A750 RING: gmu pwr=%#x fnc=%#x busy=%#x fw=%#x irq=%#x\n",
+        (unsigned)res->gmu_gx_pwr_clk,(unsigned)res->gmu_ahb_fence,
+        (unsigned)res->gmu_ao_busy,(unsigned)res->gmu_fw_init,(unsigned)res->gmu_irq_info);
     IOLog("GIULIA GPU A750 RING: result=%s phase=%s err=%d sub=%d halt=%u rb=%u fence_ok=%u acceleration=0\n",
         rc==GG_A750_RING_OK?"ok":"fail",gg_a750_ring_phase_name(res->phase),
         res->error,res->sub_error,(unsigned)res->cp_halted,(unsigned)res->rolled_back,
