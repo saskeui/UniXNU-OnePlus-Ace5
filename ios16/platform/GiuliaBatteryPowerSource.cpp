@@ -22,6 +22,8 @@
 #include "giulia_battery.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern "C" int32_t giulia_thermal_get_cached_aoss_dc(void);
+extern "C" int32_t giulia_thermal_get_cached_peak_dc(void);
 extern "C" int giulia_battery_format_status(char *buf, size_t size);
 extern "C" void giulia_battery_status(void);
 extern "C" void giulia_battery_set_vbus_online(int online);
@@ -35,6 +37,8 @@ struct GiuliaBatSpmiMap {
 	vm_offset_t core;
 	vm_offset_t owner;
 	vm_offset_t observer;
+	vm_offset_t writer;
+	unsigned mapped_writer_apid;
 };
 
 /* Strict non-writeback LDR/STR so Qualcomm Gunyah EL2 always sees ESR.ISV=1. */
@@ -81,6 +85,8 @@ gbat_spmi_io_read(void *ctx, unsigned space, unsigned offset)
 		base = m->owner;
 	} else if (space == GBAT_SPMI_OBSERVER) {
 		base = m->observer;
+	} else if (space == GBAT_SPMI_WRITER) {
+		base = m->writer;
 	}
 	if (!base) {
 		return 0xffffffffu;
@@ -96,6 +102,32 @@ gbat_spmi_io_write_obs(void *ctx, unsigned offset, uint32_t value)
 		return;
 	}
 	gbat_mmio_wr32(m->observer, offset, value);
+}
+
+static int
+gbat_spmi_io_map_writer(void *ctx, unsigned apid)
+{
+	struct GiuliaBatSpmiMap *m = (struct GiuliaBatSpmiMap *)ctx;
+	if (!m || apid >= GBAT_SPMI_MAX_APIDS) {
+		return 0;
+	}
+	if (m->mapped_writer_apid != apid || !m->writer) {
+		m->writer = ml_io_map(
+			(vm_offset_t)(GBAT_SPMI_CHAN_BASE_PA + (uint64_t)GBAT_SPMI_CHAN_STRIDE * apid),
+			GBAT_SPMI_CHAN_STRIDE);
+		m->mapped_writer_apid = m->writer ? apid : GBAT_SPMI_MAX_APIDS;
+	}
+	return m->writer != 0;
+}
+
+static void
+gbat_spmi_io_write_chan(void *ctx, unsigned offset, uint32_t value)
+{
+	const struct GiuliaBatSpmiMap *m = (const struct GiuliaBatSpmiMap *)ctx;
+	if (!m || !m->writer) {
+		return;
+	}
+	gbat_mmio_wr32(m->writer, offset, value);
 }
 
 static void
@@ -121,6 +153,7 @@ private:
 	bool fTimerAdded;
 	bool fRunning;
 	bool fSpmiProbeEnabled;
+	bool fAdcOneshotEnabled;
 	int fLastSource;
 
 	void putNumber(const char *key, UInt32 value);
@@ -146,9 +179,12 @@ GiuliaBatteryPowerSource::init(OSDictionary *dictionary)
 	fSpmi.core = 0;
 	fSpmi.owner = 0;
 	fSpmi.observer = 0;
+	fSpmi.writer = 0;
+	fSpmi.mapped_writer_apid = GBAT_SPMI_MAX_APIDS;
 	fTimerAdded = false;
 	fRunning = false;
 	fSpmiProbeEnabled = false;
+	fAdcOneshotEnabled = false;
 	fLastSource = -1;
 
 	if (dictionary) {
@@ -239,6 +275,7 @@ GiuliaBatteryPowerSource::publishProps(const struct gbat_power_source_props *p)
 	putBool("GiuliaBatteryFallback", p->fallback_active != 0u);
 	putNumber("GiuliaBatteryPercent", (UInt32)p->soc_pct);
 	putString("GiuliaBatteryTelemetrySource", p->telemetry_source);
+	putString("GiuliaBatteryTempSource", p->temp_source);
 
 	OSDictionary *legacy = OSDictionary::withCapacity(7);
 	if (legacy) {
@@ -294,6 +331,11 @@ GiuliaBatteryPowerSource::pollAndPublish(void)
 		}
 	}
 
+	int32_t tsens_dc = giulia_thermal_get_cached_aoss_dc();
+	if (tsens_dc == GBAT_TEMP_INVALID) {
+		tsens_dc = giulia_thermal_get_cached_peak_dc();
+	}
+
 	struct gbat_snapshot snap;
 	if (fSpmiProbeEnabled && fSpmi.core && fSpmi.owner && fSpmi.observer) {
 		const struct gbat_spmi_io io = {
@@ -302,9 +344,14 @@ GiuliaBatteryPowerSource::pollAndPublish(void)
 			gbat_spmi_io_write_obs,
 			gbat_spmi_io_delay_us
 		};
-		gbat_probe(&io, vbus_hint, -32768, &snap);
+		const struct gbat_adc_writer_io wio = {
+			gbat_spmi_io_map_writer,
+			gbat_spmi_io_write_chan
+		};
+		gbat_probe_ex(&io, fAdcOneshotEnabled ? &wio : NULL,
+			fAdcOneshotEnabled ? 1 : 0, vbus_hint, GBAT_TEMP_INVALID, tsens_dc, &snap);
 	} else {
-		gbat_probe(NULL, vbus_hint, -32768, &snap);
+		gbat_probe_ex(NULL, NULL, 0, vbus_hint, GBAT_TEMP_INVALID, tsens_dc, &snap);
 	}
 
 	struct gbat_power_source_props props;
@@ -320,7 +367,7 @@ GiuliaBatteryPowerSource::pollAndPublish(void)
 
 	int cur_src = (int)snap.source;
 	if (cur_src != fLastSource) {
-		char line[384];
+		char line[448];
 		if (gbat_format_status(&snap, line, sizeof(line)) > 0) {
 			IOLog("%s\n", line);
 		}
@@ -350,11 +397,14 @@ GiuliaBatteryPowerSource::start(IOService *provider)
 
 	int spmi_en = 1;
 	(void)PE_parse_boot_argn("giulia_battery_spmi", &spmi_en, sizeof(spmi_en));
+	int oneshot_en = 0;
+	(void)PE_parse_boot_argn("giulia_battery_adc_oneshot", &oneshot_en, sizeof(oneshot_en));
 	if (spmi_en != 0) {
 		fSpmi.core = ml_io_map((vm_offset_t)GBAT_SPMI_CORE_PA, GBAT_SPMI_CORE_SIZE);
 		fSpmi.owner = ml_io_map((vm_offset_t)GBAT_SPMI_OWNER_PA, GBAT_SPMI_OWNER_SIZE);
 		fSpmi.observer = ml_io_map((vm_offset_t)GBAT_SPMI_OBSERVER_PA, GBAT_SPMI_OBSERVER_SIZE);
 		fSpmiProbeEnabled = (fSpmi.core != 0 && fSpmi.owner != 0 && fSpmi.observer != 0);
+		fAdcOneshotEnabled = (fSpmiProbeEnabled && oneshot_en == 1);
 	}
 
 	/* Publish complete IOPMPowerSource state BEFORE registerService wakes powerd. */
@@ -365,7 +415,8 @@ GiuliaBatteryPowerSource::start(IOService *provider)
 	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
 		fTimerAdded = true;
 		fRunning = true;
-		fTimer->setTimeoutMS(30000);
+		/* First refresh at 5s picks up TSENS v2 AOSS temp once bsd_init runs; 30s thereafter. */
+		fTimer->setTimeoutMS(5000);
 	} else {
 		IOLog("GIULIA BATTERY: poll timer unavailable; published initial state only\n");
 	}
@@ -438,7 +489,7 @@ giulia_battery_format_status(char *buf, size_t size)
 extern "C" void
 giulia_battery_status(void)
 {
-	char line[384];
+	char line[448];
 	if (giulia_battery_format_status(line, sizeof(line)) > 0) {
 		IOLog("%s\n", line);
 	}

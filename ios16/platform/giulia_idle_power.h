@@ -34,14 +34,31 @@
 #define GIP_PSCI_FEAT_EXT_STATE_BIT 0x02u
 
 /* Safe CPU retention power_state (StateType=0 -> CPU state & local timer kept).
- * Extended format: bit 30 = 0 (standby/retention), StateID = 1.
- * Original format: bit 16 = 0 (standby/retention), StateID = 1.
+ * Extended format: bit 30 = 0 (standby/retention), StateID = 1 (or 0 standby).
+ * Original format: bit 16 = 0 (standby/retention), StateID = 1 (or 0 standby).
  * Reference Ace 5 runtime.dts /idle-states rail-pc PowerDown param (bit 30 = 1,
  * local-timer-stop) is documented below and NEVER entered without a resume entry
  * point PA and broadcast wake timer. */
 #define GIP_PSCI_RETENTION_EXT       0x00000001u
 #define GIP_PSCI_RETENTION_ORIG      0x00000001u
+#define GIP_PSCI_STANDBY_PARAM       0x00000000u
 #define GIP_SM8650_DTS_RAIL_PC_PARAM 0x40000004u
+
+/* PSCI return codes (ARM DEN0022D) & bounded retention probe wakeup window. */
+#define GIP_PSCI_RET_SUCCESS         0
+#define GIP_PSCI_RET_NOT_SUPPORTED   (-1)
+#define GIP_PSCI_RET_INVALID_PARAMS  (-2)
+#define GIP_RET_PROBE_WAKE_MS        2u
+#define GIP_RET_PROBE_MIN_MS         1u
+#define GIP_RET_PROBE_MAX_MS         10u
+
+enum gip_ret_probe_reason {
+    GIP_PROBE_OK              = 0,
+    GIP_PROBE_ERR_GATE        = 1,
+    GIP_PROBE_ERR_UNSUPPORTED = 2,
+    GIP_PROBE_ERR_INVALID_OPS = 3,
+    GIP_PROBE_ERR_SMC         = 4
+};
 
 /* Opt-in giulia_core_idle boot-arg policy modes. */
 enum gip_idle_mode {
@@ -73,10 +90,31 @@ struct gip_psci_info {
     unsigned retention_allowed;  /* 1 only when mode == 2 && retention_capable == 1 */
 };
 
+struct gip_ret_probe_ops {
+    void *context;
+    /* Execute ONE local-timer-bounded PSCI CPU_SUSPEND(StateType=0) and measure us. */
+    int64_t (*timed_suspend)(void *context, uint32_t func_id, uint32_t power_state,
+                             uint32_t wake_ms, uint64_t *elapsed_us);
+};
+
+struct gip_ret_probe_result {
+    unsigned probed;
+    unsigned allowed;
+    unsigned verified;
+    unsigned reason;
+    unsigned cpu;
+    unsigned attempts;
+    uint32_t wake_ms;
+    uint32_t tested_param;
+    int32_t ret_rc;
+    uint64_t ret_us;
+};
+
 struct gip_state {
     unsigned requested_mode;     /* 0, 1, or 2 from giulia_core_idle */
     unsigned effective_mode;     /* may downgrade 2->1 if PSCI unsupported */
     struct gip_psci_info psci;
+    struct gip_ret_probe_result ret_probe;
     unsigned display_off;
     unsigned prime_gated;
     unsigned boost_paused;
@@ -117,6 +155,17 @@ static inline void gip_init(struct gip_state *s, unsigned requested_mode)
     s->psci.retention_param = 0u;
     s->psci.retention_capable = 0u;
     s->psci.retention_allowed = 0u;
+
+    s->ret_probe.probed = 0u;
+    s->ret_probe.allowed = 0u;
+    s->ret_probe.verified = 0u;
+    s->ret_probe.reason = (unsigned)GIP_PROBE_OK;
+    s->ret_probe.cpu = 0u;
+    s->ret_probe.attempts = 0u;
+    s->ret_probe.wake_ms = GIP_RET_PROBE_WAKE_MS;
+    s->ret_probe.tested_param = 0u;
+    s->ret_probe.ret_rc = GIP_PSCI_RET_NOT_SUPPORTED;
+    s->ret_probe.ret_us = 0ULL;
 
     s->display_off = 0u;
     s->prime_gated = 0u;
@@ -282,6 +331,102 @@ static inline int gip_should_pause_boost(const struct gip_state *s)
     return (s && s->boost_paused != 0u) ? 1 : 0;
 }
 
+static inline const char *gip_probe_reason_name(unsigned reason)
+{
+    switch (reason) {
+    case GIP_PROBE_OK:              return "ok";
+    case GIP_PROBE_ERR_GATE:        return "requires-giulia_debug=1+giulia_core_idle>=1";
+    case GIP_PROBE_ERR_UNSUPPORTED: return "psci-suspend-unsupported";
+    case GIP_PROBE_ERR_INVALID_OPS: return "probe-ops-unavailable";
+    case GIP_PROBE_ERR_SMC:         return "psci-smc-rejected";
+    default:                        return "unknown";
+    }
+}
+
+/* Execute one safe, bounded shallow retention PSCI CPU_SUSPEND probe.
+ * Strictly gated on giulia_debug=1 AND giulia_core_idle>=1, with bit 30 forced 0
+ * (StateType=Standby/Retention; NEVER PowerDown 0x40000004) and wake_ms clamped
+ * to [1..10] ms (default 2 ms). Returns 1 if PSCI returned SUCCESS (0), else 0. */
+static inline int gip_run_retention_probe(struct gip_state *s,
+                                          unsigned cpu,
+                                          int debug_enabled,
+                                          uint32_t wake_ms,
+                                          const struct gip_ret_probe_ops *ops,
+                                          struct gip_ret_probe_result *out)
+{
+    struct gip_ret_probe_result r;
+    r.probed = 1u;
+    r.allowed = 0u;
+    r.verified = 0u;
+    r.reason = (unsigned)GIP_PROBE_OK;
+    r.cpu = cpu < GIP_MAX_CPUS ? cpu : 0u;
+    r.attempts = 0u;
+    r.wake_ms = (wake_ms == 0u) ? GIP_RET_PROBE_WAKE_MS : wake_ms;
+    if (r.wake_ms < GIP_RET_PROBE_MIN_MS) r.wake_ms = GIP_RET_PROBE_MIN_MS;
+    if (r.wake_ms > GIP_RET_PROBE_MAX_MS) r.wake_ms = GIP_RET_PROBE_MAX_MS;
+    r.tested_param = 0u;
+    r.ret_rc = GIP_PSCI_RET_NOT_SUPPORTED;
+    r.ret_us = 0ULL;
+
+    if (!s || cpu >= GIP_MAX_CPUS) {
+        r.reason = (unsigned)GIP_PROBE_ERR_INVALID_OPS;
+        if (out) *out = r;
+        return 0;
+    }
+    if (!debug_enabled || s->requested_mode < (unsigned)GIP_IDLE_STANDBY_FLOOR) {
+        r.reason = (unsigned)GIP_PROBE_ERR_GATE;
+        s->ret_probe = r;
+        if (out) *out = r;
+        return 0;
+    }
+    if (!s->psci.retention_capable || s->psci.suspend_func_id == 0u) {
+        r.reason = (unsigned)GIP_PROBE_ERR_UNSUPPORTED;
+        s->ret_probe = r;
+        if (out) *out = r;
+        return 0;
+    }
+    if (!ops || !ops->timed_suspend) {
+        r.reason = (unsigned)GIP_PROBE_ERR_INVALID_OPS;
+        s->ret_probe = r;
+        if (out) *out = r;
+        return 0;
+    }
+
+    r.allowed = 1u;
+    /* Force bit 30 = 0 (StateType = Standby/Retention, never PowerDown 0x40000004). */
+    uint32_t param = s->psci.retention_param & ~(1u << 30);
+    uint64_t elapsed = 0ULL;
+    r.attempts = 1u;
+    r.tested_param = param;
+    int64_t rc = ops->timed_suspend(ops->context, s->psci.suspend_func_id,
+                                    param, r.wake_ms, &elapsed);
+    /* If StateID 0x1 is rejected as INVALID_PARAMETERS, probe standard standby 0x0 once. */
+    if (rc == (int64_t)GIP_PSCI_RET_INVALID_PARAMS && param != GIP_PSCI_STANDBY_PARAM) {
+        param = GIP_PSCI_STANDBY_PARAM;
+        elapsed = 0ULL;
+        r.attempts = 2u;
+        r.tested_param = param;
+        rc = ops->timed_suspend(ops->context, s->psci.suspend_func_id,
+                                param, r.wake_ms, &elapsed);
+    }
+
+    r.ret_rc = (int32_t)rc;
+    r.ret_us = elapsed;
+    if (rc == (int64_t)GIP_PSCI_RET_SUCCESS) {
+        r.verified = 1u;
+        r.reason = (unsigned)GIP_PROBE_OK;
+        s->psci.retention_param = param;
+        s->retention_entries[cpu]++;
+    } else {
+        r.verified = 0u;
+        r.reason = (unsigned)GIP_PROBE_ERR_SMC;
+        s->retention_errors[cpu]++;
+    }
+    s->ret_probe = r;
+    if (out) *out = r;
+    return r.verified != 0u;
+}
+
 /* Execute one CPU idle entry under the active policy.
  * Always falls back safely to WFI unless mode == 2 AND PSCI retention verified. */
 static inline int gip_enter_cpu_idle(struct gip_state *s,
@@ -405,6 +550,48 @@ static inline void gip_buf_put_hex(char *buf, size_t size, size_t *pos, uint32_t
     }
 }
 
+static inline void gip_buf_put_i32(char *buf, size_t size, size_t *pos, int32_t val)
+{
+    uint64_t mag;
+    if (val < 0) {
+        gip_buf_putc(buf, size, pos, '-');
+        mag = (uint64_t)(-(int64_t)val);
+    } else {
+        mag = (uint64_t)val;
+    }
+    gip_buf_put_u64(buf, size, pos, mag);
+}
+
+/* Format bounded single-line idle.ret.probe result. */
+static inline int gip_format_probe_result(const struct gip_ret_probe_result *r,
+                                          char *buf, size_t size)
+{
+    if (!r || !buf || size == 0u) return -1;
+    size_t pos = 0u;
+    gip_buf_puts(buf, size, &pos, "GIULIA IDLE: ret_probe ok=");
+    gip_buf_put_u64(buf, size, &pos, r->allowed);
+    gip_buf_puts(buf, size, &pos, " verified=");
+    gip_buf_put_u64(buf, size, &pos, r->verified);
+    gip_buf_puts(buf, size, &pos, " reason=");
+    gip_buf_puts(buf, size, &pos, gip_probe_reason_name(r->reason));
+    gip_buf_puts(buf, size, &pos, " cpu=");
+    gip_buf_put_u64(buf, size, &pos, r->cpu);
+    gip_buf_puts(buf, size, &pos, " param=");
+    gip_buf_put_hex(buf, size, &pos, r->tested_param);
+    gip_buf_puts(buf, size, &pos, " ret_rc=");
+    gip_buf_put_i32(buf, size, &pos, r->ret_rc);
+    gip_buf_puts(buf, size, &pos, " ret_us=");
+    gip_buf_put_u64(buf, size, &pos, r->ret_us);
+    gip_buf_puts(buf, size, &pos, " wake_ms=");
+    gip_buf_put_u64(buf, size, &pos, r->wake_ms);
+    gip_buf_puts(buf, size, &pos, " attempts=");
+    gip_buf_put_u64(buf, size, &pos, r->attempts);
+
+    size_t written = pos < size ? pos : (size - 1u);
+    buf[written] = '\0';
+    return (int)written;
+}
+
 /* Format concise single-line idle/standby telemetry status.
  * Returns number of characters written (excluding NUL), or -1 on invalid args. */
 static inline int gip_format_status(const struct gip_state *s, uint64_t now_ms,
@@ -448,6 +635,14 @@ static inline int gip_format_status(const struct gip_state *s, uint64_t now_ms,
     gip_buf_put_u64(buf, size, &pos, gip_total_wfi(s));
     gip_buf_puts(buf, size, &pos, " ret=");
     gip_buf_put_u64(buf, size, &pos, gip_total_retention(s));
+    if (s->ret_probe.probed) {
+        gip_buf_puts(buf, size, &pos, " probe_ok=");
+        gip_buf_put_u64(buf, size, &pos, s->ret_probe.verified);
+        gip_buf_puts(buf, size, &pos, " probe_rc=");
+        gip_buf_put_i32(buf, size, &pos, s->ret_probe.ret_rc);
+        gip_buf_puts(buf, size, &pos, " probe_us=");
+        gip_buf_put_u64(buf, size, &pos, s->ret_probe.ret_us);
+    }
 
     size_t written = pos < size ? pos : (size - 1u);
     buf[written] = '\0';

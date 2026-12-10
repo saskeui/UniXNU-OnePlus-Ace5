@@ -44,8 +44,12 @@ void giulia_power_on_display_state(int display_on);
 void giulia_power_status(void);
 int giulia_idle_format_status(char *buf, size_t size);
 void giulia_idle_status(void);
+int giulia_idle_ret_probe(void);
+int giulia_idle_format_probe(char *buf, size_t size);
+int giulia_idle_terminal(const char *cmd);
 int giulia_cpu_enter_idle(unsigned cpu);
 int32_t giulia_thermal_get_cached_peak_dc(void);
+int32_t giulia_thermal_get_cached_aoss_dc(void);
 
 struct gcf_domain_rt {
     vm_offset_t base;
@@ -75,7 +79,9 @@ static struct {
     uint32_t display_seq;
     uint64_t last_activity_ms;
     uint64_t wake_req_ns;
+    unsigned tsens_cache_valid;
     int32_t cached_peak_dc;
+    int32_t cached_aoss_dc;
     unsigned idle_lock;
     unsigned idle_ready;
     struct gip_state idle;
@@ -132,6 +138,111 @@ static const struct gip_psci_ops gcf_psci_ops = {
     gcf_psci_smc,
     gcf_cpu_wfi,
 };
+
+static unsigned gcf_current_cpu_index(void)
+{
+#if defined(__aarch64__)
+    uint64_t mpidr = 0ULL;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return (unsigned)((mpidr >> 8) & 0x7u);
+#else
+    return 0u;
+#endif
+}
+
+/* Bounded shallow PSCI CPU_SUSPEND(StateType=0) probe with local virtual timer
+ * wakeup (2 ms default). Saves & restores CNTV_CVAL_EL0 / CNTV_CTL_EL0 with
+ * IRQs masked so XNU's rtclock never loses or duplicates a timer tick. */
+static int64_t gcf_timed_psci_suspend(void *ctx, uint32_t func_id, uint32_t power_state,
+                                      uint32_t wake_ms, uint64_t *elapsed_us)
+{
+    (void)ctx;
+    if (elapsed_us) *elapsed_us = 0ULL;
+    if ((power_state & (1u << 30)) != 0u || wake_ms < GIP_RET_PROBE_MIN_MS ||
+        wake_ms > GIP_RET_PROBE_MAX_MS) {
+        return (int64_t)GIP_PSCI_RET_INVALID_PARAMS;
+    }
+#if defined(__aarch64__)
+    uint64_t freq = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq == 0ULL) {
+        return (int64_t)GIP_PSCI_RET_NOT_SUPPORTED;
+    }
+
+    boolean_t prev_irq = ml_set_interrupts_enabled(FALSE);
+    uint64_t orig_ctl = 0ULL, orig_cval = 0ULL, t0 = 0ULL, t1 = 0ULL;
+    __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(orig_ctl));
+    __asm__ volatile("mrs %0, cntv_cval_el0" : "=r"(orig_cval));
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t0));
+
+    uint64_t delta = (freq * (uint64_t)wake_ms) / 1000ULL;
+    if (delta == 0ULL) delta = 1ULL;
+    uint64_t target_cval = t0 + delta;
+    int rearmed = 0;
+    if ((orig_ctl & 1ULL) == 0ULL || (orig_ctl & 2ULL) != 0ULL || target_cval < orig_cval) {
+        __asm__ volatile("msr cntv_cval_el0, %0" : : "r"(target_cval) : "memory");
+        __asm__ volatile("msr cntv_ctl_el0, %0" : : "r"(1ULL) : "memory");
+        __asm__ volatile("isb" ::: "memory");
+        rearmed = 1;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    int64_t rc = gcf_psci_smc(NULL, (uint64_t)func_id, (uint64_t)power_state, 0ULL, 0ULL);
+
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(t1));
+    if (rearmed) {
+        __asm__ volatile("msr cntv_cval_el0, %0" : : "r"(orig_cval) : "memory");
+        __asm__ volatile("msr cntv_ctl_el0, %0" : : "r"(orig_ctl) : "memory");
+        __asm__ volatile("isb" ::: "memory");
+    }
+    (void)ml_set_interrupts_enabled(prev_irq);
+
+    if (elapsed_us) {
+        *elapsed_us = (t1 > t0) ? (((t1 - t0) * 1000000ULL) / freq) : 0ULL;
+    }
+    return rc;
+#else
+    (void)func_id;
+    return (int64_t)GIP_PSCI_RET_NOT_SUPPORTED;
+#endif
+}
+
+static const struct gip_ret_probe_ops gcf_ret_probe_ops = {
+    NULL,
+    gcf_timed_psci_suspend,
+};
+
+static int gcf_streq(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a++ != *b++) return 0;
+    }
+    return *a == *b;
+}
+
+static void gcf_update_tsens_cache(const struct gts_snapshot *snap, unsigned valid)
+{
+    if (!snap || valid == 0u) {
+        __atomic_store_n(&gcf.cached_peak_dc, GTS_TEMP_INVALID, __ATOMIC_RELEASE);
+        __atomic_store_n(&gcf.cached_aoss_dc, GTS_TEMP_INVALID, __ATOMIC_RELEASE);
+        __atomic_store_n(&gcf.tsens_cache_valid, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    /* Compute minimum valid AOSS sensor (tsens0[0], tsens1[0], tsens2[0]). */
+    int32_t aoss_min = GTS_TEMP_INVALID;
+    for (unsigned c = 0u; c < GTS_CTRL_COUNT; c++) {
+        if (snap->valid[c][0]) {
+            int32_t dc = snap->temp_dc[c][0];
+            if (aoss_min == GTS_TEMP_INVALID || dc < aoss_min) {
+                aoss_min = dc;
+            }
+        }
+    }
+    __atomic_store_n(&gcf.cached_peak_dc, snap->peak_dc, __ATOMIC_RELEASE);
+    __atomic_store_n(&gcf.cached_aoss_dc, aoss_min, __ATOMIC_RELEASE);
+    __atomic_store_n(&gcf.tsens_cache_valid, 1u, __ATOMIC_RELEASE);
+}
 
 /* Strict non-writeback LDR/STR so Qualcomm Gunyah EL2 always sees ESR.ISV=1. */
 static uint32_t gcf_rd(vm_offset_t base, unsigned off)
@@ -209,6 +320,7 @@ static void gcf_map_tsens(void)
     }
     struct gts_snapshot snap;
     unsigned valid = gts_sample_all(&gcf_tsens_io, &snap);
+    gcf_update_tsens_cache(&snap, valid);
     if (valid > 0u) {
         printf("GIULIA CPUFREQ: TSENS v2 ready mapped=%u/%u valid=%u/%u peak=%s%d.%dC(%s.%u:%s)\n",
             mapped, GTS_CTRL_COUNT, valid, GTS_TOTAL_SENSORS,
@@ -353,7 +465,7 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
             unsigned valid = gts_sample_all(&gcf_tsens_io, &snap);
             cached_tsens_valid = (valid > 0u);
             cached_peak_dc = cached_tsens_valid ? snap.peak_dc : GTS_TEMP_INVALID;
-            __atomic_store_n(&gcf.cached_peak_dc, cached_peak_dc, __ATOMIC_RELEASE);
+            gcf_update_tsens_cache(&snap, valid);
             next_tsens_ms = now_ms + (dark ? GCF_THERMAL_POLL_DARK_MS : GCF_THERMAL_POLL_ON_MS);
             have_tsens_poll = 1;
         }
@@ -422,7 +534,9 @@ void giulia_cpufreq_init(void)
     gcf.idle = idle_init;
     gcf.idle_ready = 1u;
     gcf_idle_unlock();
+    __atomic_store_n(&gcf.tsens_cache_valid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gcf.cached_peak_dc, GTS_TEMP_INVALID, __ATOMIC_RELEASE);
+    __atomic_store_n(&gcf.cached_aoss_dc, GTS_TEMP_INVALID, __ATOMIC_RELEASE);
 
     if (mode != 1 && mode != 2 && mode != 3) {
         if (req_idle != 0u) {
@@ -648,7 +762,18 @@ void giulia_power_status(void)
 
 int32_t giulia_thermal_get_cached_peak_dc(void)
 {
+    if (__atomic_load_n(&gcf.tsens_cache_valid, __ATOMIC_ACQUIRE) == 0u) {
+        return GTS_TEMP_INVALID;
+    }
     return __atomic_load_n(&gcf.cached_peak_dc, __ATOMIC_ACQUIRE);
+}
+
+int32_t giulia_thermal_get_cached_aoss_dc(void)
+{
+    if (__atomic_load_n(&gcf.tsens_cache_valid, __ATOMIC_ACQUIRE) == 0u) {
+        return GTS_TEMP_INVALID;
+    }
+    return __atomic_load_n(&gcf.cached_aoss_dc, __ATOMIC_ACQUIRE);
 }
 
 int giulia_cpu_enter_idle(unsigned cpu)
@@ -714,9 +839,90 @@ int giulia_idle_format_status(char *buf, size_t size)
 
 void giulia_idle_status(void)
 {
-    char line[320];
+    char line[360];
     if (giulia_idle_format_status(line, sizeof(line)) > 0) {
         printf("%s\n", line);
     }
+}
+
+int giulia_idle_format_probe(char *buf, size_t size)
+{
+    if (!buf || size == 0u) return -1;
+    struct gip_ret_probe_result res;
+    gcf_idle_lock();
+    if (!gcf.idle_ready) {
+        gip_init(&gcf.idle, (unsigned)GIP_IDLE_DISABLED);
+        gcf.idle_ready = 1u;
+    }
+    res = gcf.idle.ret_probe;
+    gcf_idle_unlock();
+    return gip_format_probe_result(&res, buf, size);
+}
+
+int giulia_idle_ret_probe(void)
+{
+    int debug_en = 0;
+    PE_parse_boot_argn("giulia_debug", &debug_en, sizeof(debug_en));
+
+    struct gip_state local;
+    unsigned need_psci_probe = 0u;
+    gcf_idle_lock();
+    if (!gcf.idle_ready) {
+        int core_idle = 0;
+        PE_parse_boot_argn("giulia_core_idle", &core_idle, sizeof(core_idle));
+        unsigned req = (core_idle == 1 || core_idle == 2) ? (unsigned)core_idle : 0u;
+        gip_init(&gcf.idle, req);
+        gcf.idle_ready = 1u;
+    }
+    local = gcf.idle;
+    need_psci_probe = (local.psci.probed == 0u) ? 1u : 0u;
+    gcf_idle_unlock();
+
+    if (need_psci_probe) {
+        (void)gip_probe_psci(&local, &gcf_psci_ops);
+    }
+
+    unsigned cpu = gcf_current_cpu_index();
+    struct gip_ret_probe_result res;
+    int verified = gip_run_retention_probe(&local, cpu, debug_en == 1,
+        GIP_RET_PROBE_WAKE_MS, &gcf_ret_probe_ops, &res);
+
+    gcf_idle_lock();
+    if (!gcf.idle.psci.probed && local.psci.probed) {
+        gcf.idle.psci = local.psci;
+        gcf.idle.effective_mode = local.effective_mode;
+    }
+    if (verified) {
+        gcf.idle.psci.retention_param = local.psci.retention_param;
+    }
+    gcf.idle.ret_probe = res;
+    gcf_idle_unlock();
+
+    if (res.allowed) {
+        if (verified) {
+            __atomic_fetch_add(&gcf.idle.retention_entries[cpu], 1ULL, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&gcf.idle.retention_errors[cpu], 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+
+    char line[256];
+    if (gip_format_probe_result(&res, line, sizeof(line)) > 0) {
+        printf("%s\n", line);
+    }
+    return verified;
+}
+
+int giulia_idle_terminal(const char *cmd)
+{
+    if (gcf_streq(cmd, "idle.status")) {
+        giulia_idle_status();
+        return 1;
+    }
+    if (gcf_streq(cmd, "idle.ret.probe")) {
+        (void)giulia_idle_ret_probe();
+        return 1;
+    }
+    return 0;
 }
 #endif
