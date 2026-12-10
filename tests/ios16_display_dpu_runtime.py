@@ -29,7 +29,9 @@ using thread_t = void *;
 using wait_result_t = int;
 using kern_return_t = int;
 #define APPLE_KEXT_OVERRIDE override
+#ifndef __unused
 #define __unused __attribute__((unused))
+#endif
 #define KERN_SUCCESS 0
 #define THREAD_UNINT 0
 #define NSEC_PER_MSEC 1000000ULL
