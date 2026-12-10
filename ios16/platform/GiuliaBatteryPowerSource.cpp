@@ -320,7 +320,7 @@ GiuliaBatteryPowerSource::pollAndPublish(void)
 
 	int cur_src = (int)snap.source;
 	if (cur_src != fLastSource) {
-		char line[256];
+		char line[384];
 		if (gbat_format_status(&snap, line, sizeof(line)) > 0) {
 			IOLog("%s\n", line);
 		}
@@ -438,7 +438,7 @@ giulia_battery_format_status(char *buf, size_t size)
 extern "C" void
 giulia_battery_status(void)
 {
-	char line[256];
+	char line[384];
 	if (giulia_battery_format_status(line, sizeof(line)) > 0) {
 		IOLog("%s\n", line);
 	}

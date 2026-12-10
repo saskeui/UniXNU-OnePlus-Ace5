@@ -714,7 +714,7 @@ int giulia_idle_format_status(char *buf, size_t size)
 
 void giulia_idle_status(void)
 {
-    char line[256];
+    char line[320];
     if (giulia_idle_format_status(line, sizeof(line)) > 0) {
         printf("%s\n", line);
     }

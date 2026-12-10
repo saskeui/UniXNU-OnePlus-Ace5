@@ -7,7 +7,6 @@
  *          SSPP_SRC0_ADDR + CTL_FLUSH zero-copy flip engine & display.dpu.flip.
  * All ARM64 MMIO uses non-writeback ldr/str inline asm for Gunyah EL2 ESR.ISV=1.
  */
-extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
 static AppleCLCD *giulia_display_ctrl_fb;
 
 static void giulia_display_ctrl_register(AppleCLCD *fb)
@@ -589,9 +588,19 @@ void AppleCLCD::startZeroCopy()
         } else {
             for (unsigned s = 1u; s < GDPU_ZC_SLOT_COUNT; s++) {
                 uint32_t pa = fDpuZc.slot_pa[s];
-                vm_offset_t mapped = gdpu_zc_pa_in_pool(pa, GDPU_SPLASH_SLOT_BYTES) ?
-                    ml_io_map_wcomb((vm_offset_t)pa, (vm_size_t)GDPU_SPLASH_SLOT_BYTES) : 0;
-                if (mapped == 0) {
+                IOMemoryDescriptor *desc = gdpu_zc_pa_in_pool(pa, GDPU_SPLASH_SLOT_BYTES) ?
+                    IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa,
+                        (IOByteCount)GDPU_SPLASH_SLOT_BYTES, kIODirectionInOut) : NULL;
+                IOMemoryMap *map = desc ? desc->map(kIOMapWriteCombineCache) : NULL;
+                uintptr_t mapped = map ? (uintptr_t)map->getVirtualAddress() : 0;
+                if (!desc || !map || mapped == 0) {
+                    OSSafeReleaseNULL(map);
+                    OSSafeReleaseNULL(desc);
+                    for (unsigned k = 1u; k < s; k++) {
+                        OSSafeReleaseNULL(fDpuSlotMap[k]);
+                        OSSafeReleaseNULL(fDpuSlotMem[k]);
+                        fDpuSlotVa[k] = 0;
+                    }
                     fDpuZc.ready = 0u;
                     fDpuZc.fallback_active = 1u;
                     fDpuZc.fallback_reason = GDPU_FLIP_IO_ERROR;
@@ -599,7 +608,9 @@ void AppleCLCD::startZeroCopy()
                     rc = GDPU_FLIP_IO_ERROR;
                     break;
                 }
-                fDpuSlotVa[s] = (uintptr_t)mapped;
+                fDpuSlotMem[s] = desc;
+                fDpuSlotMap[s] = map;
+                fDpuSlotVa[s] = mapped;
                 fDpuSlotCached[s] = false;
             }
         }

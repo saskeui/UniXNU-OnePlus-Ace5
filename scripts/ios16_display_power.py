@@ -44,6 +44,8 @@ def display_power_patch(profile, repository):
                 '\tuint32_t      fBacklightDbv, fBacklightPendingDbv, fBacklightAppliedDbv, fBacklightRequests;\n'
                 '\tuint64_t      fBacklightLastApply;\n'
                 '\tstruct gdpu_zc_state fDpuZc;\n'
+                '\tIOMemoryDescriptor *fDpuSlotMem[GDPU_ZC_SLOT_COUNT];\n'
+                '\tIOMemoryMap  *fDpuSlotMap[GDPU_ZC_SLOT_COUNT];\n'
                 '\tuintptr_t     fDpuSlotVa[GDPU_ZC_SLOT_COUNT];\n'
                 '\tbool          fDpuSlotCached[GDPU_ZC_SLOT_COUNT];\n'
                 '\tIOReturn      setDisplayPower(uint64_t requested);\n'
@@ -80,6 +82,8 @@ def display_power_patch(profile, repository):
                 '\t\tfDisplaySleepMode=1;\n'
                 '\tbzero(&fDisplayPower,sizeof(fDisplayPower));\n'
                 '\tbzero(&fDpuZc,sizeof(fDpuZc));\n'
+                '\tbzero(fDpuSlotMem,sizeof(fDpuSlotMem));\n'
+                '\tbzero(fDpuSlotMap,sizeof(fDpuSlotMap));\n'
                 '\tbzero(fDpuSlotVa,sizeof(fDpuSlotVa));\n'
                 '\tbzero(fDpuSlotCached,sizeof(fDpuSlotCached));\n'
                 '\tfVsync->setTimeoutUS(fVsyncUS);\n')

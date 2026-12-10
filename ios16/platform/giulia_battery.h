@@ -1,20 +1,36 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * SM8650 (OnePlus Ace 5 / giulia) Battery Telemetry & IOPMPowerSource Model.
  *
- * Hardware provenance (verified against Ace 5 runtime.dtb & live Wave 2 logs):
+ * Hardware provenance (Ace 5 runtime.dts, live Wave 3 silicon logs, and
+ * OnePlusOSS/android_kernel_oneplus_sm8650 commit d763ed47deec55451366c1187f813f2f309d88a7):
  *   - Primary SPMI v7 Arbiter (/soc/qcom,spmi@c42d000):
  *       CORE     = 0x0c400000 (size 0x4000, version 0x70010000, 896 channels)
  *       OWNER    = 0x0c42d000 (size 0x1000, EE owner bits [2:0] == 0 -> APPS EE0)
  *       OBSERVER = 0x0c440000 (size 0x8000, stride 0x20/APID, read-only EXT_READL)
  *   - PM8550B (SID 7) BCL v5 (/soc/qcom,spmi@c42d000/qcom,pm8550b@7/bcl@4700):
- *       PPID 0x747, compatible = "qcom,bcl-v5", qcom,pmic7-threshold
+ *       PPID 0x747, live-confirmed EE0 owned (bcl_own=1) on Ace 5 silicon.
+ *       drivers/thermal/qcom/qti_bcl_pmic5.c:
+ *         BCL_REVISION2 (0x01) = dig_major (>= 5 -> BCL Gen4 16-bit LE VBAT/IBAT)
+ *         ANA_MAJOR     (0x03) = ana_major (>= 3 -> 61037 nA/LSB IBAT)
+ *         BCL_PARAM_1   (0x0e) = bit0 HAS_ADC, bit2 HAS_IBAT_ADC
+ *         BCL_MONITOR_EN(0x46) = bit7 monitor enable
+ *         BCL_VBAT_READ (0x76..0x77): 16-bit LE * 194637 nV/LSB (rev>=5),
+ *                                     or 8-bit * 49827 uV/LSB (rev<5)
+ *         BCL_IBAT_READ (0x86..0x87): 16-bit signed LE (+ = discharge)
+ *         BPM_SYNC_VBAT (0xa4..0xa5) / BPM_MIN_VBAT (0xa6..0xa7): 16-bit LE backup
+ *   - PM8550 (SID 1) BCL v5 (/soc/qcom,spmi@c42d000/qcom,pm8550@1/bcl@4700):
+ *       PPID 0x147, secondary VPH/BCL v5 peripheral (same register layout).
  *   - PMK8550 (SID 0) ADC5-Gen3 (/soc/qcom,spmi@c42d000/qcom,pmk8550@0/vadc@9000):
- *       PPID 0x090 / 0x091 (SDAM0/SDAM1), channels pm8550b_vbat_sns_qbg (0x78f, 1:3)
- *       and pm8550b_vph_pwr (0x78e, 1:3)
+ *       PPID 0x090 / 0x091 (SDAM0/SDAM1), live-confirmed EE0 owned (adc_own=1).
+ *       drivers/iio/adc/qcom-spmi-adc5-gen3.c + qcom-vadc-common.c:
+ *         STATUS1 (0x46), EOC_STS (0x4a), SID (0x4f & 0xf), PERPH_CH (0x50 & 7 = slot),
+ *         ADC_CH_SEL_CTL (0x54: 0x8f=vbat_sns_qbg, 0x8e=vph_pwr),
+ *         CH_DATA(slot) = 0x5c + 2*slot (16-bit LE),
+ *         full_scale_code_volt = 0x70e4 (28900), Vref = 1875 mV, pre-scaling 1:3.
  *   - PM8550B (SID 7) QBG / SCHG USBIN (PPID 0x74f / 0x726):
- *       Expected ADSP / PMIC-Glink owned on Ace 5 (owned=0 on APPS EE0).
- *   - Battery pack (OnePlus Ace 5 PKG110, oplus,batt_num = 1):
- *       Single-cell 6415 mAh typical Si-C cell (3.20 V .. 4.65 V operating guard).
+ *       Live-confirmed ADSP / PMIC-Glink owned (qbg_own=0 on APPS EE0).
+ *   - Battery pack (OnePlus Ace 5 PKG110, runtime.dts oplus,batt_num = <0x01>):
+ *       Single-cell (1S) 6415 mAh Si-C cell (3.20 V .. 4.65 V operating guard).
  *
  * Safety invariants:
  *   1. ZERO PMIC writes: no writer channel (0x0c500000) is ever mapped or written.
@@ -32,64 +48,89 @@
 #include <stddef.h>
 
 /* Primary SM8650 SPMI v7 physical bases (verified from Ace 5 runtime.dtb). */
-#define GBAT_SPMI_CORE_PA           0x0c400000ULL
-#define GBAT_SPMI_CORE_SIZE         0x4000u
-#define GBAT_SPMI_OWNER_PA          0x0c42d000ULL
-#define GBAT_SPMI_OWNER_SIZE        0x1000u
-#define GBAT_SPMI_OBSERVER_PA       0x0c440000ULL
-#define GBAT_SPMI_OBSERVER_SIZE     0x8000u
-#define GBAT_SPMI_MAX_APIDS         1024u
-#define GBAT_SPMI_ARB_V7            7u
-#define GBAT_SPMI_EE_APPS           0u
+#define GBAT_SPMI_CORE_PA             0x0c400000ULL
+#define GBAT_SPMI_CORE_SIZE           0x4000u
+#define GBAT_SPMI_OWNER_PA            0x0c42d000ULL
+#define GBAT_SPMI_OWNER_SIZE          0x1000u
+#define GBAT_SPMI_OBSERVER_PA         0x0c440000ULL
+#define GBAT_SPMI_OBSERVER_SIZE       0x8000u
+#define GBAT_SPMI_MAX_APIDS           1024u
+#define GBAT_SPMI_ARB_V7              7u
+#define GBAT_SPMI_EE_APPS             0u
 
 /* Verified Ace 5 PMIC PPIDs = (SID << 8) | PID. */
-#define GBAT_PPID_PM8550B_BCL       0x747u  /* PM8550B bcl@4700 (qcom,bcl-v5) */
-#define GBAT_PPID_PMK8550_ADC0      0x090u  /* PMK8550 vadc@9000 SDAM0 */
-#define GBAT_PPID_PM8550B_QBG       0x74fu  /* PM8550B QBG (typically ADSP owned) */
-#define GBAT_PPID_PM8550B_USBIN     0x726u  /* PM8550B SCHG USBIN (typically ADSP owned) */
+#define GBAT_PPID_PM8550B_BCL         0x747u  /* PM8550B bcl@4700 (qcom,bcl-v5) */
+#define GBAT_PPID_PM8550_BCL          0x147u  /* PM8550  bcl@4700 (qcom,bcl-v5) */
+#define GBAT_PPID_PMK8550_ADC0        0x090u  /* PMK8550 vadc@9000 SDAM0 */
+#define GBAT_PPID_PMK8550_ADC1        0x091u  /* PMK8550 vadc@9000 SDAM1 */
+#define GBAT_PPID_PM8550B_QBG         0x74fu  /* PM8550B QBG (ADSP owned) */
+#define GBAT_PPID_PM8550B_USBIN       0x726u  /* PM8550B SCHG USBIN (ADSP owned) */
 
 /* Standard Qualcomm SPMI peripheral identification offsets (read-only). */
-#define GBAT_REG_PERPH_TYPE         0x04u
-#define GBAT_REG_PERPH_SUBTYPE      0x05u
-#define GBAT_REG_INT_RT_STS         0x10u
+#define GBAT_REG_REV1                 0x00u
+#define GBAT_REG_REV2                 0x01u
+#define GBAT_REG_ANA_MAJOR            0x03u
+#define GBAT_REG_PERPH_TYPE           0x04u
+#define GBAT_REG_PERPH_SUBTYPE        0x05u
+#define GBAT_REG_INT_RT_STS           0x10u
 
-/* PM8550B BCL v5 read-only monitor offsets (drivers/thermal/qcom/bcl_pmic5.c). */
-#define GBAT_BCL_PERPH_TYPE         0x1bu
-#define GBAT_BCL_MONITOR_EN         0x46u
-#define GBAT_BCL_MONITOR_EN_BIT     0x80u
-#define GBAT_BCL_VBAT_ADC_LOW       0x72u
-#define GBAT_BCL_VBAT_STEP_UV       39000u  /* 39 mV/LSB */
+/* PM8550B / PM8550 BCL v5 read-only registers (qti_bcl_pmic5.c). */
+#define GBAT_BCL_PARAM_1              0x0eu
+#define GBAT_BCL_PARAM_2              0x0fu
+#define GBAT_BCL_MONITOR_EN           0x46u
+#define GBAT_BCL_MONITOR_EN_BIT       0x80u
+#define GBAT_BCL_VBAT_CONV_REQ        0x72u   /* legacy Gen2 flag, not VBAT data */
+#define GBAT_BCL_VBAT_READ            0x76u   /* 0x76..0x77 (16-bit LE if rev>=5) */
+#define GBAT_BCL_IBAT_READ            0x86u   /* 0x86..0x87 (16-bit signed LE) */
+#define GBAT_BCL_BPM_SYNC_VBAT        0xa4u   /* 0xa4..0xa5 (16-bit LE BPM sync) */
+#define GBAT_BCL_BPM_MIN_VBAT         0xa6u   /* 0xa6..0xa7 (16-bit LE BPM min) */
 
-/* PMK8550 ADC5-Gen3 SDAM0 read-only offsets (qcom-adc5-gen3-common.h). */
-#define GBAT_ADC_SDAM_PERPH_TYPE    0x2eu
-#define GBAT_ADC5_GEN3_STATUS1      0x46u
-#define GBAT_ADC5_GEN3_STATUS_EOC   0x01u
-#define GBAT_ADC5_GEN3_STATUS_FAULT 0x80u
-#define GBAT_ADC5_GEN3_SID          0x4fu
-#define GBAT_ADC5_GEN3_PERPH_CH     0x50u
-#define GBAT_ADC5_GEN3_DATA0        0x5cu
-#define GBAT_ADC5_GEN3_DATA1        0x5du
-#define GBAT_ADC5_CH_VBAT_QBG       0x8fu   /* pm8550b_vbat_sns_qbg (SID 7, pre 1:3) */
-#define GBAT_ADC5_CH_VPH_PWR        0x8eu   /* pm8550b_vph_pwr (SID 7, pre 1:3) */
-#define GBAT_ADC5_VREF_MV           1875u
-#define GBAT_ADC5_PRESCALE_DEN      3u      /* 1:3 divider -> full-scale 5625 mV */
-#define GBAT_ADC5_DATA_INVALID      0x8000u
+#define GBAT_BCL_GEN3_MAJOR_REV       4u
+#define GBAT_BCL_GEN4_MAJOR_REV       5u
+#define GBAT_BCL_GEN4_ANA_MAJOR       3u
+#define GBAT_BCL_PARAM_HAS_ADC        0x01u
+#define GBAT_BCL_PARAM_HAS_IBAT       0x04u
+#define GBAT_BCL_VBAT_NO_READING_8    127u
+#define GBAT_BCL_VBAT_NO_READING_16   0x7fffu
+#define GBAT_BCL_VBAT_SCALE_UV_8      49827u  /* 194.636 uV * 256 (rev < 5) */
+#define GBAT_BCL_VBAT_SCALE_NV_16     194637u /* 64.879 uV * 3 VD (rev >= 5) */
+#define GBAT_BCL_IBAT_SCALE_NA_R5     61037u  /* rev >= 5 && ana >= 3 */
+#define GBAT_BCL_IBAT_SCALE_NA_COT    366220u /* rev >= 5 && ana < 3 */
+#define GBAT_BCL_IBAT_MAX_ABS_MA      15000
+
+/* PMK8550 ADC5-Gen3 SDAM read-only offsets (qcom-adc5-gen3-common.h & qcom-spmi-adc5-gen3.c). */
+#define GBAT_ADC5_GEN3_STATUS1        0x46u
+#define GBAT_ADC5_GEN3_STATUS_EOC     0x01u
+#define GBAT_ADC5_GEN3_STATUS_FAULT   0x80u
+#define GBAT_ADC5_GEN3_EOC_STS        0x4au
+#define GBAT_ADC5_GEN3_SID            0x4fu
+#define GBAT_ADC5_GEN3_SID_MASK       0x0fu
+#define GBAT_ADC5_GEN3_PERPH_CH       0x50u   /* virtual SDAM channel slot [2:0] */
+#define GBAT_ADC5_GEN3_SLOT_MASK      0x07u
+#define GBAT_ADC5_GEN3_CH_SEL_CTL     0x54u   /* hardware ADC channel ID */
+#define GBAT_ADC5_GEN3_DATA0_BASE     0x5cu   /* CH_DATA0(slot) = 0x5c + 2*slot */
+#define GBAT_ADC5_CH_VBAT_QBG         0x8fu   /* pm8550b_vbat_sns_qbg (SID 7, 1:3) */
+#define GBAT_ADC5_CH_VPH_PWR          0x8eu   /* pm8550b/pm8550 vph_pwr (SID 7/1, 1:3) */
+#define GBAT_ADC5_VREF_MV             1875u
+#define GBAT_ADC5_PRESCALE_DEN        3u      /* 1:3 voltage divider */
+#define GBAT_ADC5_FULL_SCALE_VOLT     0x70e4u /* 28900 (adc5_gen3_data_pmic) */
+#define GBAT_ADC5_MAX_CODE            0x7fffu /* VADC5_MAX_CODE; 0x8000 = invalid */
 
 /* PM8550B SCHG USBIN RT_STS bit (USBIN_PLUGIN_RT_STS). */
-#define GBAT_USBIN_PLUGIN_BIT       0x10u
+#define GBAT_USBIN_PLUGIN_BIT         0x10u
 
-/* OnePlus Ace 5 (PKG110) nominal single-cell Si-C battery parameters & guards. */
-#define GBAT_DESIGN_CAPACITY_MAH    6415u
-#define GBAT_VOLTAGE_MIN_MV         3200u
-#define GBAT_VOLTAGE_MAX_MV         4650u
-#define GBAT_TEMP_MIN_DC            (-200)  /* -20.0 C */
-#define GBAT_TEMP_MAX_DC            850     /* +85.0 C */
-#define GBAT_TEMP_DEFAULT_DC        250     /* +25.0 C conservative fallback */
-#define GBAT_CAL_SOC_PCT            85u     /* Healthy calibrated fallback SOC */
-#define GBAT_CAL_MV_VBUS_ON         4150u
-#define GBAT_CAL_MV_VBUS_OFF        3980u
-#define GBAT_CAL_MA_VBUS_ON         500
-#define GBAT_CAL_MA_VBUS_OFF        (-350)
+/* OnePlus Ace 5 (PKG110) nominal single-cell (1S) Si-C battery parameters & guards. */
+#define GBAT_DESIGN_CAPACITY_MAH      6415u
+#define GBAT_VOLTAGE_MIN_MV           3200u
+#define GBAT_VOLTAGE_MAX_MV           4650u
+#define GBAT_TEMP_MIN_DC              (-200)  /* -20.0 C */
+#define GBAT_TEMP_MAX_DC              850     /* +85.0 C */
+#define GBAT_TEMP_DEFAULT_DC          250     /* +25.0 C conservative fallback */
+#define GBAT_CAL_SOC_PCT              85u     /* Healthy calibrated fallback SOC */
+#define GBAT_CAL_MV_VBUS_ON           4150u
+#define GBAT_CAL_MV_VBUS_OFF          3980u
+#define GBAT_CAL_MA_VBUS_ON           500
+#define GBAT_CAL_MA_VBUS_OFF          (-350)
 
 /* Read-only SPMI address spaces (intentionally NO writer space). */
 enum gbat_spmi_space {
@@ -133,15 +174,47 @@ struct gbat_spmi_channel {
     unsigned perph_subtype;
 };
 
+struct gbat_bcl_diag {
+    unsigned ppid;
+    unsigned type;
+    unsigned subtype;
+    unsigned rev_major;
+    unsigned rev_minor;
+    unsigned ana_major;
+    unsigned param1;
+    unsigned mon_en;
+    unsigned vbat_raw;
+    unsigned vbat_raw_mv;
+    unsigned ibat_raw;
+    unsigned ibat_valid;
+    int32_t ibat_ma;          /* IOPMPowerSource sign: +charging, -discharging */
+};
+
+struct gbat_adc_diag {
+    unsigned ppid;
+    unsigned type;
+    unsigned status1;
+    unsigned eoc_sts;
+    unsigned sid;
+    unsigned slot;
+    unsigned ch_sel;
+    unsigned raw;
+    unsigned mv;
+};
+
 struct gbat_snapshot {
     uint32_t spmi_version;
     uint32_t spmi_channels;
     uint32_t spmi_status;
     int spmi_err;
-    struct gbat_spmi_channel bcl;
-    struct gbat_spmi_channel adc0;
-    struct gbat_spmi_channel qbg;
-    struct gbat_spmi_channel usbin;
+    struct gbat_spmi_channel bcl;   /* PM8550B BCL v5 (0x747) */
+    struct gbat_spmi_channel bcl1;  /* PM8550  BCL v5 (0x147) */
+    struct gbat_spmi_channel adc0;  /* PMK8550 ADC5-Gen3 SDAM0 (0x090) */
+    struct gbat_spmi_channel adc1;  /* PMK8550 ADC5-Gen3 SDAM1 (0x091) */
+    struct gbat_spmi_channel qbg;   /* PM8550B QBG (0x74f) */
+    struct gbat_spmi_channel usbin; /* PM8550B SCHG USBIN (0x726) */
+    struct gbat_bcl_diag bcl_diag;
+    struct gbat_adc_diag adc_diag;
     unsigned source;          /* enum gbat_source_kind */
     unsigned spmi_owned;      /* 1 if any battery telemetry PPID is EE0-owned */
     unsigned hw_sample_valid; /* 1 only when live EE0-owned SPMI reading validated */
@@ -187,7 +260,7 @@ static inline const char *gbat_source_name(unsigned source)
     return source == GBAT_SRC_SPMI_LIVE ? "spmi-live" : "usb-vbus-calibrated";
 }
 
-/* Piecewise-linear single-cell Li-Ion / Si-C OCV-to-SOC estimator (integer only).
+/* Piecewise-linear single-cell (1S) Li-Ion / Si-C OCV-to-SOC estimator (integer only).
  * Returns monotonic percentage in [1, 100]; never returns 0 on valid voltage. */
 static inline unsigned gbat_soc_from_mv(unsigned mv)
 {
@@ -209,6 +282,31 @@ static inline unsigned gbat_soc_from_mv(unsigned mv)
     return 100u;
 }
 
+static inline unsigned gbat_bcl_decode_vbat_mv(unsigned dig_major, unsigned raw)
+{
+    if (dig_major >= GBAT_BCL_GEN4_MAJOR_REV) {
+        if (raw == 0u || raw == GBAT_BCL_VBAT_NO_READING_16 || raw >= 0xffffu) {
+            return 0u;
+        }
+        return (unsigned)(((uint64_t)raw * (uint64_t)GBAT_BCL_VBAT_SCALE_NV_16) / 1000000ULL);
+    }
+    raw &= 0xffu;
+    if (raw == 0u || raw == GBAT_BCL_VBAT_NO_READING_8 || raw == 0xffu) {
+        return 0u;
+    }
+    return (unsigned)(((uint64_t)raw * (uint64_t)GBAT_BCL_VBAT_SCALE_UV_8) / 1000ULL);
+}
+
+static inline unsigned gbat_adc5_decode_vbat_mv(unsigned raw)
+{
+    if (raw == 0u || raw > GBAT_ADC5_MAX_CODE) {
+        return 0u;
+    }
+    return (unsigned)(((uint64_t)raw * (uint64_t)GBAT_ADC5_VREF_MV *
+                       (uint64_t)GBAT_ADC5_PRESCALE_DEN) /
+                      (uint64_t)GBAT_ADC5_FULL_SCALE_VOLT);
+}
+
 static inline void gbat_channel_reset(struct gbat_spmi_channel *ch, unsigned ppid)
 {
     if (!ch) return;
@@ -222,6 +320,38 @@ static inline void gbat_channel_reset(struct gbat_spmi_channel *ch, unsigned ppi
     ch->perph_subtype = 0u;
 }
 
+static inline void gbat_bcl_diag_reset(struct gbat_bcl_diag *d)
+{
+    if (!d) return;
+    d->ppid = 0u;
+    d->type = 0u;
+    d->subtype = 0u;
+    d->rev_major = 0u;
+    d->rev_minor = 0u;
+    d->ana_major = 0u;
+    d->param1 = 0u;
+    d->mon_en = 0u;
+    d->vbat_raw = 0u;
+    d->vbat_raw_mv = 0u;
+    d->ibat_raw = 0u;
+    d->ibat_valid = 0u;
+    d->ibat_ma = 0;
+}
+
+static inline void gbat_adc_diag_reset(struct gbat_adc_diag *d)
+{
+    if (!d) return;
+    d->ppid = 0u;
+    d->type = 0u;
+    d->status1 = 0u;
+    d->eoc_sts = 0u;
+    d->sid = 0u;
+    d->slot = 0u;
+    d->ch_sel = 0u;
+    d->raw = 0u;
+    d->mv = 0u;
+}
+
 static inline void gbat_snapshot_reset(struct gbat_snapshot *s)
 {
     if (!s) return;
@@ -230,9 +360,13 @@ static inline void gbat_snapshot_reset(struct gbat_snapshot *s)
     s->spmi_status = 0u;
     s->spmi_err = GBAT_OK;
     gbat_channel_reset(&s->bcl, GBAT_PPID_PM8550B_BCL);
+    gbat_channel_reset(&s->bcl1, GBAT_PPID_PM8550_BCL);
     gbat_channel_reset(&s->adc0, GBAT_PPID_PMK8550_ADC0);
+    gbat_channel_reset(&s->adc1, GBAT_PPID_PMK8550_ADC1);
     gbat_channel_reset(&s->qbg, GBAT_PPID_PM8550B_QBG);
     gbat_channel_reset(&s->usbin, GBAT_PPID_PM8550B_USBIN);
+    gbat_bcl_diag_reset(&s->bcl_diag);
+    gbat_adc_diag_reset(&s->adc_diag);
     s->source = GBAT_SRC_USB_VBUS_CALIBRATED;
     s->spmi_owned = 0u;
     s->hw_sample_valid = 0u;
@@ -324,29 +458,133 @@ static inline int gbat_spmi_read_byte_owned(const struct gbat_spmi_io *io,
     return GBAT_ERR_TIMEOUT;
 }
 
-static inline int gbat_try_read_bcl_mv(const struct gbat_spmi_io *io,
+/* Tear-safe little-endian 16-bit observer read (hi1 -> lo -> hi2). */
+static inline int gbat_spmi_read_u16_owned(const struct gbat_spmi_io *io,
+                                           struct gbat_snapshot *s,
+                                           const struct gbat_spmi_channel *ch,
+                                           unsigned offset_lo, unsigned *value)
+{
+    if (!value || offset_lo >= 255u) return GBAT_ERR_ARG;
+    for (unsigned attempt = 0u; attempt < 4u; attempt++) {
+        unsigned hi1 = 0u, lo = 0u, hi2 = 0u;
+        int e = gbat_spmi_read_byte_owned(io, s, ch, offset_lo + 1u, &hi1);
+        if (e) return e;
+        e = gbat_spmi_read_byte_owned(io, s, ch, offset_lo, &lo);
+        if (e) return e;
+        e = gbat_spmi_read_byte_owned(io, s, ch, offset_lo + 1u, &hi2);
+        if (e) return e;
+        if (hi1 == hi2) {
+            *value = (lo & 0xffu) | ((hi1 & 0xffu) << 8);
+            return GBAT_OK;
+        }
+    }
+    return GBAT_ERR_CHANGED;
+}
+
+/* Probe one EE0-owned PM8550B/PM8550 BCL v5 peripheral (qti_bcl_pmic5.c).
+ * Always populates diag with raw hardware bytes when readable, even on fallback. */
+static inline int gbat_try_read_bcl_ch(const struct gbat_spmi_io *io,
                                        struct gbat_snapshot *s,
+                                       struct gbat_spmi_channel *ch,
+                                       struct gbat_bcl_diag *diag,
                                        unsigned *out_mv)
 {
-    if (!s->bcl.present || !s->bcl.owned) return GBAT_ERR_UNOWNED;
-    unsigned type = 0u, sub = 0u, mon_en = 0u, vbat_raw = 0u;
-    int e = gbat_spmi_read_byte_owned(io, s, &s->bcl, GBAT_REG_PERPH_TYPE, &type);
-    if (e) return e;
-    e = gbat_spmi_read_byte_owned(io, s, &s->bcl, GBAT_REG_PERPH_SUBTYPE, &sub);
-    if (e) return e;
-    s->bcl.perph_type = type;
-    s->bcl.perph_subtype = sub;
-    if (type != GBAT_BCL_PERPH_TYPE) return GBAT_ERR_INVALID_DATA;
+    if (!ch || !diag || !out_mv) return GBAT_ERR_ARG;
+    gbat_bcl_diag_reset(diag);
+    if (!ch->present || !ch->owned) return GBAT_ERR_UNOWNED;
+    diag->ppid = ch->ppid;
 
-    e = gbat_spmi_read_byte_owned(io, s, &s->bcl, GBAT_BCL_MONITOR_EN, &mon_en);
+    unsigned rev1 = 0u, rev2 = 0u, ana = 0u, type = 0u, sub = 0u, p1 = 0u, mon = 0u;
+    int e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_REV1, &rev1);
     if (e) return e;
-    if ((mon_en & GBAT_BCL_MONITOR_EN_BIT) == 0u) return GBAT_ERR_INVALID_DATA;
-
-    e = gbat_spmi_read_byte_owned(io, s, &s->bcl, GBAT_BCL_VBAT_ADC_LOW, &vbat_raw);
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_REV2, &rev2);
     if (e) return e;
-    if (vbat_raw == 0u || vbat_raw == 0xffu) return GBAT_ERR_INVALID_DATA;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_ANA_MAJOR, &ana);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_PERPH_TYPE, &type);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_PERPH_SUBTYPE, &sub);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_BCL_PARAM_1, &p1);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_BCL_MONITOR_EN, &mon);
+    if (e) return e;
 
-    unsigned mv = (unsigned)(((uint64_t)vbat_raw * (uint64_t)GBAT_BCL_VBAT_STEP_UV) / 1000ULL);
+    ch->perph_type = type;
+    ch->perph_subtype = sub;
+    diag->type = type;
+    diag->subtype = sub;
+    diag->rev_major = rev2;
+    diag->rev_minor = rev1;
+    diag->ana_major = ana;
+    diag->param1 = p1;
+    diag->mon_en = mon;
+
+    /* Reject dead bus / unimplemented peripheral headers. */
+    if (type == 0x00u || type == 0xffu || rev2 == 0x00u || rev2 == 0xffu) {
+        return GBAT_ERR_INVALID_DATA;
+    }
+
+    /* Read live BCL_VBAT_READ (0x76..0x77 if Gen4 rev>=5, else 8-bit 0x76). */
+    unsigned vbat_raw = 0u;
+    if (rev2 >= GBAT_BCL_GEN4_MAJOR_REV) {
+        e = gbat_spmi_read_u16_owned(io, s, ch, GBAT_BCL_VBAT_READ, &vbat_raw);
+    } else {
+        e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_BCL_VBAT_READ, &vbat_raw);
+    }
+    if (e) return e;
+
+    unsigned mv = gbat_bcl_decode_vbat_mv(rev2, vbat_raw);
+
+    /* Read-only BPM backup (0xa4 sync / 0xa6 min) if 0x76..0x77 had no reading. */
+    if ((mv < GBAT_VOLTAGE_MIN_MV || mv > GBAT_VOLTAGE_MAX_MV) &&
+        rev2 >= GBAT_BCL_GEN4_MAJOR_REV) {
+        unsigned bpm_raw = 0u;
+        if (gbat_spmi_read_u16_owned(io, s, ch, GBAT_BCL_BPM_SYNC_VBAT, &bpm_raw) == GBAT_OK) {
+            unsigned bpm_mv = gbat_bcl_decode_vbat_mv(rev2, bpm_raw);
+            if (bpm_mv >= GBAT_VOLTAGE_MIN_MV && bpm_mv <= GBAT_VOLTAGE_MAX_MV) {
+                vbat_raw = bpm_raw;
+                mv = bpm_mv;
+            }
+        }
+        if (mv < GBAT_VOLTAGE_MIN_MV || mv > GBAT_VOLTAGE_MAX_MV) {
+            if (gbat_spmi_read_u16_owned(io, s, ch, GBAT_BCL_BPM_MIN_VBAT, &bpm_raw) == GBAT_OK) {
+                unsigned bpm_mv = gbat_bcl_decode_vbat_mv(rev2, bpm_raw);
+                if (bpm_mv >= GBAT_VOLTAGE_MIN_MV && bpm_mv <= GBAT_VOLTAGE_MAX_MV) {
+                    vbat_raw = bpm_raw;
+                    mv = bpm_mv;
+                }
+            }
+        }
+    }
+
+    diag->vbat_raw = vbat_raw;
+    diag->vbat_raw_mv = mv;
+
+    /* Optional read-only Gen4 IBAT current decode (BCL + = discharge -> invert). */
+    if (rev2 >= GBAT_BCL_GEN4_MAJOR_REV && (p1 & GBAT_BCL_PARAM_HAS_IBAT) != 0u) {
+        unsigned ibat_raw = 0u;
+        if (gbat_spmi_read_u16_owned(io, s, ch, GBAT_BCL_IBAT_READ, &ibat_raw) == GBAT_OK) {
+            diag->ibat_raw = ibat_raw;
+            if (ibat_raw != 0u && ibat_raw != 0x7fffu && ibat_raw != 0xffffu) {
+                int32_t sraw = (ibat_raw & 0x8000u) ? ((int32_t)ibat_raw - 65536) : (int32_t)ibat_raw;
+                int64_t scale = (ana >= GBAT_BCL_GEN4_ANA_MAJOR)
+                    ? (int64_t)GBAT_BCL_IBAT_SCALE_NA_R5
+                    : (int64_t)GBAT_BCL_IBAT_SCALE_NA_COT;
+                int32_t bcl_ma = (int32_t)(((int64_t)sraw * scale) / 1000000LL);
+                int32_t iopm_ma = -bcl_ma;
+                if (iopm_ma >= -GBAT_BCL_IBAT_MAX_ABS_MA && iopm_ma <= GBAT_BCL_IBAT_MAX_ABS_MA) {
+                    diag->ibat_valid = 1u;
+                    diag->ibat_ma = iopm_ma;
+                }
+            }
+        }
+    }
+
+    /* Require HAS_ADC on Gen3+ and validated 1S cell voltage bounds. */
+    if (rev2 >= GBAT_BCL_GEN3_MAJOR_REV && (p1 & GBAT_BCL_PARAM_HAS_ADC) == 0u) {
+        return GBAT_ERR_INVALID_DATA;
+    }
     if (mv < GBAT_VOLTAGE_MIN_MV || mv > GBAT_VOLTAGE_MAX_MV) {
         return GBAT_ERR_INVALID_DATA;
     }
@@ -354,44 +592,69 @@ static inline int gbat_try_read_bcl_mv(const struct gbat_spmi_io *io,
     return GBAT_OK;
 }
 
-static inline int gbat_try_read_adc0_mv(const struct gbat_spmi_io *io,
-                                        struct gbat_snapshot *s,
-                                        unsigned *out_mv)
+/* Probe one EE0-owned PMK8550 ADC5-Gen3 SDAM (0x090 / 0x091), strictly read-only. */
+static inline int gbat_try_read_adc_ch(const struct gbat_spmi_io *io,
+                                       struct gbat_snapshot *s,
+                                       struct gbat_spmi_channel *ch,
+                                       struct gbat_adc_diag *diag,
+                                       unsigned *out_mv)
 {
-    if (!s->adc0.present || !s->adc0.owned) return GBAT_ERR_UNOWNED;
-    unsigned type = 0u, sub = 0u, st1 = 0u, sid = 0u, ch = 0u, lo = 0u, hi = 0u;
-    int e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_REG_PERPH_TYPE, &type);
-    if (e) return e;
-    e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_REG_PERPH_SUBTYPE, &sub);
-    if (e) return e;
-    s->adc0.perph_type = type;
-    s->adc0.perph_subtype = sub;
-    if (type != GBAT_ADC_SDAM_PERPH_TYPE) return GBAT_ERR_INVALID_DATA;
+    if (!ch || !diag || !out_mv) return GBAT_ERR_ARG;
+    gbat_adc_diag_reset(diag);
+    if (!ch->present || !ch->owned) return GBAT_ERR_UNOWNED;
+    diag->ppid = ch->ppid;
 
-    e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_ADC5_GEN3_STATUS1, &st1);
+    unsigned type = 0u, sub = 0u, st1 = 0u, eoc = 0u, sid_reg = 0u, pch = 0u, ch_sel = 0u;
+    int e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_PERPH_TYPE, &type);
     if (e) return e;
-    if ((st1 & GBAT_ADC5_GEN3_STATUS_FAULT) != 0u ||
-        (st1 & GBAT_ADC5_GEN3_STATUS_EOC) == 0u) {
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_REG_PERPH_SUBTYPE, &sub);
+    if (e) return e;
+    ch->perph_type = type;
+    ch->perph_subtype = sub;
+    diag->type = type;
+    if (type == 0x00u || type == 0xffu) return GBAT_ERR_INVALID_DATA;
+
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_ADC5_GEN3_STATUS1, &st1);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_ADC5_GEN3_EOC_STS, &eoc);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_ADC5_GEN3_SID, &sid_reg);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_ADC5_GEN3_PERPH_CH, &pch);
+    if (e) return e;
+    e = gbat_spmi_read_byte_owned(io, s, ch, GBAT_ADC5_GEN3_CH_SEL_CTL, &ch_sel);
+    if (e) return e;
+
+    unsigned sid = sid_reg & GBAT_ADC5_GEN3_SID_MASK;
+    unsigned slot = pch & GBAT_ADC5_GEN3_SLOT_MASK;
+    unsigned raw = 0u;
+    e = gbat_spmi_read_u16_owned(io, s, ch, GBAT_ADC5_GEN3_DATA0_BASE + 2u * slot, &raw);
+    if (e) return e;
+
+    unsigned mv = gbat_adc5_decode_vbat_mv(raw);
+    diag->status1 = st1;
+    diag->eoc_sts = eoc;
+    diag->sid = sid;
+    diag->slot = slot;
+    diag->ch_sel = ch_sel;
+    diag->raw = raw;
+    diag->mv = mv;
+
+    if ((st1 & GBAT_ADC5_GEN3_STATUS_FAULT) != 0u) {
         return GBAT_ERR_INVALID_DATA;
     }
-    e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_ADC5_GEN3_SID, &sid);
-    if (e) return e;
-    e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_ADC5_GEN3_PERPH_CH, &ch);
-    if (e) return e;
-    /* Only decode if SDAM0 channel 0 currently holds PM8550B VBAT or VPH_PWR. */
-    if (sid != 7u || (ch != GBAT_ADC5_CH_VBAT_QBG && ch != GBAT_ADC5_CH_VPH_PWR)) {
+    if ((st1 & GBAT_ADC5_GEN3_STATUS_EOC) == 0u && (eoc & (1u << slot)) == 0u) {
         return GBAT_ERR_INVALID_DATA;
     }
-    e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_ADC5_GEN3_DATA0, &lo);
-    if (e) return e;
-    e = gbat_spmi_read_byte_owned(io, s, &s->adc0, GBAT_ADC5_GEN3_DATA1, &hi);
-    if (e) return e;
-    unsigned raw = (lo & 0xffu) | ((hi & 0xffu) << 8);
-    if (raw == 0u || raw == 0xffffu || raw == GBAT_ADC5_DATA_INVALID) {
+    /* Accept only verified 1:3 battery/VPH channels from Ace 5 runtime.dts:
+     *   SID 7 + 0x8f (pm8550b_vbat_sns_qbg), SID 7 + 0x8e (pm8550b_vph_pwr),
+     *   SID 1 + 0x8e (pm8550_vph_pwr). */
+    int is_batt_chan =
+        (sid == 7u && (ch_sel == GBAT_ADC5_CH_VBAT_QBG || ch_sel == GBAT_ADC5_CH_VPH_PWR)) ||
+        (sid == 1u && ch_sel == GBAT_ADC5_CH_VPH_PWR);
+    if (!is_batt_chan) {
         return GBAT_ERR_INVALID_DATA;
     }
-    unsigned mv = (unsigned)(((uint64_t)raw * (uint64_t)GBAT_ADC5_VREF_MV *
-                              (uint64_t)GBAT_ADC5_PRESCALE_DEN) / 65536ULL);
     if (mv < GBAT_VOLTAGE_MIN_MV || mv > GBAT_VOLTAGE_MAX_MV) {
         return GBAT_ERR_INVALID_DATA;
     }
@@ -415,6 +678,8 @@ static inline void gbat_probe(const struct gbat_spmi_io *io,
 
     unsigned live_mv = 0u;
     int have_live_mv = 0;
+    int have_live_ma = 0;
+    int32_t live_ma = 0;
     int have_hw_vbus = 0;
     unsigned hw_vbus = 0u;
 
@@ -430,11 +695,14 @@ static inline void gbat_probe(const struct gbat_spmi_io *io,
             out->spmi_err = GBAT_ERR_VERSION;
         } else {
             (void)gbat_spmi_find_ppid(io, count, GBAT_PPID_PM8550B_BCL, &out->bcl);
+            (void)gbat_spmi_find_ppid(io, count, GBAT_PPID_PM8550_BCL, &out->bcl1);
             (void)gbat_spmi_find_ppid(io, count, GBAT_PPID_PMK8550_ADC0, &out->adc0);
+            (void)gbat_spmi_find_ppid(io, count, GBAT_PPID_PMK8550_ADC1, &out->adc1);
             (void)gbat_spmi_find_ppid(io, count, GBAT_PPID_PM8550B_QBG, &out->qbg);
             (void)gbat_spmi_find_ppid(io, count, GBAT_PPID_PM8550B_USBIN, &out->usbin);
 
-            out->spmi_owned = (out->bcl.owned || out->adc0.owned ||
+            out->spmi_owned = (out->bcl.owned || out->bcl1.owned ||
+                               out->adc0.owned || out->adc1.owned ||
                                out->qbg.owned || out->usbin.owned) ? 1u : 0u;
 
             /* Only inspect observer registers on EE0-owned channels! */
@@ -446,13 +714,59 @@ static inline void gbat_probe(const struct gbat_spmi_io *io,
                     hw_vbus = (rt & GBAT_USBIN_PLUGIN_BIT) != 0u ? 1u : 0u;
                 }
             }
-            if (out->bcl.present && out->bcl.owned &&
-                gbat_try_read_bcl_mv(io, out, &live_mv) == GBAT_OK) {
-                have_live_mv = 1;
-            } else if (out->adc0.present && out->adc0.owned &&
-                       gbat_try_read_adc0_mv(io, out, &live_mv) == GBAT_OK) {
-                have_live_mv = 1;
+
+            /* 1. Try PM8550B BCL v5 (0x747), capturing raw diagnostics regardless. */
+            if (out->bcl.present && out->bcl.owned) {
+                struct gbat_bcl_diag d0;
+                if (gbat_try_read_bcl_ch(io, out, &out->bcl, &d0, &live_mv) == GBAT_OK) {
+                    have_live_mv = 1;
+                    if (d0.ibat_valid) {
+                        have_live_ma = 1;
+                        live_ma = d0.ibat_ma;
+                    }
+                }
+                out->bcl_diag = d0;
             }
+
+            /* 2. If PM8550B BCL did not yield live VBAT, try PM8550 BCL v5 (0x147). */
+            if (!have_live_mv && out->bcl1.present && out->bcl1.owned) {
+                struct gbat_bcl_diag d1;
+                if (gbat_try_read_bcl_ch(io, out, &out->bcl1, &d1, &live_mv) == GBAT_OK) {
+                    have_live_mv = 1;
+                    out->bcl_diag = d1;
+                    if (d1.ibat_valid) {
+                        have_live_ma = 1;
+                        live_ma = d1.ibat_ma;
+                    }
+                } else if (out->bcl_diag.ppid == 0u) {
+                    out->bcl_diag = d1;
+                }
+            }
+
+            /* 3. Inspect PMK8550 ADC5-Gen3 SDAM0/SDAM1 for diagnostics & backup VBAT. */
+            if (out->adc0.present && out->adc0.owned) {
+                struct gbat_adc_diag a0;
+                unsigned adc_mv = 0u;
+                int ae = gbat_try_read_adc_ch(io, out, &out->adc0, &a0, &adc_mv);
+                out->adc_diag = a0;
+                if (!have_live_mv && ae == GBAT_OK) {
+                    have_live_mv = 1;
+                    live_mv = adc_mv;
+                }
+            }
+            if (!have_live_mv && out->adc1.present && out->adc1.owned) {
+                struct gbat_adc_diag a1;
+                unsigned adc_mv = 0u;
+                int ae = gbat_try_read_adc_ch(io, out, &out->adc1, &a1, &adc_mv);
+                if (ae == GBAT_OK) {
+                    have_live_mv = 1;
+                    live_mv = adc_mv;
+                    out->adc_diag = a1;
+                } else if (out->adc_diag.ppid == 0u) {
+                    out->adc_diag = a1;
+                }
+            }
+
             if (!out->spmi_owned) {
                 out->spmi_err = GBAT_ERR_UNOWNED;
             }
@@ -484,10 +798,14 @@ static inline void gbat_probe(const struct gbat_spmi_io *io,
         out->soc_pct = gbat_soc_from_mv(live_mv);
         out->fully_charged = (out->vbus_online && out->soc_pct >= 100u) ? 1u : 0u;
         out->is_charging = (out->vbus_online && !out->fully_charged) ? 1u : 0u;
-        out->ma = out->is_charging ? GBAT_CAL_MA_VBUS_ON :
-                  (out->fully_charged ? 0 : GBAT_CAL_MA_VBUS_OFF);
+        if (have_live_ma) {
+            out->ma = live_ma;
+        } else {
+            out->ma = out->is_charging ? GBAT_CAL_MA_VBUS_ON :
+                      (out->fully_charged ? 0 : GBAT_CAL_MA_VBUS_OFF);
+        }
     } else {
-        /* Honest calibrated fallback when PM8550B QBG/BCL are ADSP-owned. */
+        /* Honest calibrated fallback when PMIC live VBAT is unavailable. */
         out->source = GBAT_SRC_USB_VBUS_CALIBRATED;
         out->hw_sample_valid = 0u;
         out->soc_pct = GBAT_CAL_SOC_PCT;
@@ -586,6 +904,28 @@ static inline void gbat_buf_put_u64(char *buf, size_t size, size_t *pos, uint64_
     }
 }
 
+static inline void gbat_buf_put_hex(char *buf, size_t size, size_t *pos, uint32_t val)
+{
+    static const char k_hex[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    char tmp[8];
+    unsigned n = 0u;
+    gbat_buf_puts(buf, size, pos, "0x");
+    if (val == 0u) {
+        gbat_buf_putc(buf, size, pos, '0');
+        return;
+    }
+    while (val > 0u && n < sizeof(tmp)) {
+        tmp[n++] = k_hex[val & 0xfu];
+        val >>= 4;
+    }
+    while (n > 0u) {
+        gbat_buf_putc(buf, size, pos, tmp[--n]);
+    }
+}
+
 static inline void gbat_buf_put_i32(char *buf, size_t size, size_t *pos, int32_t val)
 {
     uint64_t mag;
@@ -598,7 +938,7 @@ static inline void gbat_buf_put_i32(char *buf, size_t size, size_t *pos, int32_t
     gbat_buf_put_u64(buf, size, pos, mag);
 }
 
-/* Format concise single-line battery telemetry status.
+/* Format concise single-line battery telemetry + raw BCL/ADC diagnostic status.
  * Returns number of characters written (excluding NUL), or -1 on invalid args. */
 static inline int gbat_format_status(const struct gbat_snapshot *s, char *buf, size_t size)
 {
@@ -622,10 +962,30 @@ static inline int gbat_format_status(const struct gbat_snapshot *s, char *buf, s
     gbat_buf_put_u64(buf, size, &pos, s->is_charging);
     gbat_buf_puts(buf, size, &pos, " bcl_own=");
     gbat_buf_put_u64(buf, size, &pos, s->bcl.owned);
+    gbat_buf_puts(buf, size, &pos, " bcl1_own=");
+    gbat_buf_put_u64(buf, size, &pos, s->bcl1.owned);
     gbat_buf_puts(buf, size, &pos, " adc_own=");
     gbat_buf_put_u64(buf, size, &pos, s->adc0.owned);
     gbat_buf_puts(buf, size, &pos, " qbg_own=");
     gbat_buf_put_u64(buf, size, &pos, s->qbg.owned);
+    gbat_buf_puts(buf, size, &pos, " bcl_type=");
+    gbat_buf_put_hex(buf, size, &pos, s->bcl_diag.type);
+    gbat_buf_puts(buf, size, &pos, " bcl_rev=");
+    gbat_buf_put_u64(buf, size, &pos, s->bcl_diag.rev_major);
+    gbat_buf_putc(buf, size, &pos, '.');
+    gbat_buf_put_u64(buf, size, &pos, s->bcl_diag.ana_major);
+    gbat_buf_puts(buf, size, &pos, " bcl_p1=");
+    gbat_buf_put_hex(buf, size, &pos, s->bcl_diag.param1);
+    gbat_buf_puts(buf, size, &pos, " bcl_mon=");
+    gbat_buf_put_hex(buf, size, &pos, s->bcl_diag.mon_en);
+    gbat_buf_puts(buf, size, &pos, " bcl_raw=");
+    gbat_buf_put_hex(buf, size, &pos, s->bcl_diag.vbat_raw);
+    gbat_buf_puts(buf, size, &pos, " vbat_raw_mv=");
+    gbat_buf_put_u64(buf, size, &pos, s->bcl_diag.vbat_raw_mv);
+    gbat_buf_puts(buf, size, &pos, " adc_ch=");
+    gbat_buf_put_hex(buf, size, &pos, s->adc_diag.ch_sel);
+    gbat_buf_puts(buf, size, &pos, " adc_raw=");
+    gbat_buf_put_hex(buf, size, &pos, s->adc_diag.raw);
     gbat_buf_puts(buf, size, &pos, " writes=");
     gbat_buf_put_u64(buf, size, &pos, s->pmic_writes);
 

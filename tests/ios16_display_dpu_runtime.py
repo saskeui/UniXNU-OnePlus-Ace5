@@ -26,10 +26,13 @@ stubs = r'''
 
 using vm_offset_t = uintptr_t;
 using vm_size_t = size_t;
+using IOPhysicalAddress = uint64_t;
+using IOByteCount = size_t;
 using IOReturn = int;
 using thread_t = void *;
 using wait_result_t = int;
 using kern_return_t = int;
+enum { kIODirectionInOut = 3, kIOMapWriteCombineCache = 0x400 };
 #define APPLE_KEXT_OVERRIDE override
 #ifndef __unused
 #define __unused __attribute__((unused))
@@ -227,15 +230,30 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t) {
     if (phys == (vm_offset_t)GDPU_MDSS_PHYS) return (vm_offset_t)mock_mdss;
     return phys;
 }
-extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t bytes) {
-    mock_wcomb_calls++;
-    assert(bytes == GDPU_SPLASH_SLOT_BYTES);
-    assert(phys >= GDPU_ZC_POOL_BASE && phys + bytes <= GDPU_ZC_POOL_END);
-    unsigned slot = (unsigned)((phys - GDPU_ZC_POOL_BASE) / GDPU_SPLASH_SLOT_BYTES);
-    assert(slot >= 1u && slot < GDPU_ZC_SLOT_COUNT);
-    if (slot == mock_wcomb_fail_slot) return 0;
-    return (vm_offset_t)mock_slot_mem[slot].data();
-}
+struct IOMemoryMap : OSObject {
+    uintptr_t va;
+    explicit IOMemoryMap(uintptr_t v) : va(v) {}
+    uintptr_t getVirtualAddress() const { return va; }
+};
+struct IOMemoryDescriptor : OSObject {
+    uint64_t pa;
+    size_t len;
+    IOMemoryDescriptor(uint64_t p, size_t n) : pa(p), len(n) {}
+    static IOMemoryDescriptor *withPhysicalAddress(IOPhysicalAddress phys, IOByteCount bytes, unsigned dir) {
+        assert(dir == kIODirectionInOut);
+        assert(bytes == GDPU_SPLASH_SLOT_BYTES);
+        assert(phys >= GDPU_ZC_POOL_BASE && phys + bytes <= GDPU_ZC_POOL_END);
+        return new IOMemoryDescriptor(phys, bytes);
+    }
+    IOMemoryMap *map(unsigned options) {
+        assert(options == kIOMapWriteCombineCache);
+        mock_wcomb_calls++;
+        unsigned slot = (unsigned)((pa - GDPU_ZC_POOL_BASE) / GDPU_SPLASH_SLOT_BYTES);
+        assert(slot >= 1u && slot < GDPU_ZC_SLOT_COUNT);
+        if (slot == mock_wcomb_fail_slot) return nullptr;
+        return new IOMemoryMap((uintptr_t)mock_slot_mem[slot].data());
+    }
+};
 
 #define gdp_power_mode mock_gdp_power_mode
 #define gdpu_read_telemetry mock_gdpu_read_telemetry
@@ -253,7 +271,15 @@ public:
     vm_offset_t fDpuGcc = 0, fDpuDispcc = 0, fDpuMdss = 0;
     struct gdp_state fDisplayPower = {};
     struct gdpu_zc_state fDpuZc = {};
+    IOMemoryDescriptor *fDpuSlotMem[GDPU_ZC_SLOT_COUNT] = {};
+    IOMemoryMap *fDpuSlotMap[GDPU_ZC_SLOT_COUNT] = {};
     uintptr_t fDpuSlotVa[GDPU_ZC_SLOT_COUNT] = {};
+    ~AppleCLCD() override {
+        for (unsigned s = 0u; s < GDPU_ZC_SLOT_COUNT; s++) {
+            OSSafeReleaseNULL(fDpuSlotMap[s]);
+            OSSafeReleaseNULL(fDpuSlotMem[s]);
+        }
+    }
     bool fDpuSlotCached[GDPU_ZC_SLOT_COUNT] = {};
     unsigned fDisplaySleepMode = 0;
     bool fDisplayPowerOff = false, fDarkStandby = false, fDirty = false, fDisplayHzAllowed = false;

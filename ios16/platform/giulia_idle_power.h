@@ -35,9 +35,13 @@
 
 /* Safe CPU retention power_state (StateType=0 -> CPU state & local timer kept).
  * Extended format: bit 30 = 0 (standby/retention), StateID = 1.
- * Original format: bit 16 = 0 (standby/retention), StateID = 1. */
-#define GIP_PSCI_RETENTION_EXT      0x00000001u
-#define GIP_PSCI_RETENTION_ORIG     0x00000001u
+ * Original format: bit 16 = 0 (standby/retention), StateID = 1.
+ * Reference Ace 5 runtime.dts /idle-states rail-pc PowerDown param (bit 30 = 1,
+ * local-timer-stop) is documented below and NEVER entered without a resume entry
+ * point PA and broadcast wake timer. */
+#define GIP_PSCI_RETENTION_EXT       0x00000001u
+#define GIP_PSCI_RETENTION_ORIG      0x00000001u
+#define GIP_SM8650_DTS_RAIL_PC_PARAM 0x40000004u
 
 /* Opt-in giulia_core_idle boot-arg policy modes. */
 enum gip_idle_mode {
@@ -65,7 +69,8 @@ struct gip_psci_info {
     unsigned ext_state_id;
     unsigned os_initiated;
     uint32_t retention_param;
-    unsigned retention_allowed;
+    unsigned retention_capable;  /* 1 when HW PSCI >= 1.0 & CPU_SUSPEND supported */
+    unsigned retention_allowed;  /* 1 only when mode == 2 && retention_capable == 1 */
 };
 
 struct gip_state {
@@ -110,6 +115,7 @@ static inline void gip_init(struct gip_state *s, unsigned requested_mode)
     s->psci.ext_state_id = 0u;
     s->psci.os_initiated = 0u;
     s->psci.retention_param = 0u;
+    s->psci.retention_capable = 0u;
     s->psci.retention_allowed = 0u;
 
     s->display_off = 0u;
@@ -145,6 +151,7 @@ static inline void gip_decode_psci_features(struct gip_state *s,
     s->psci.ext_state_id = 0u;
     s->psci.os_initiated = 0u;
     s->psci.retention_param = 0u;
+    s->psci.retention_capable = 0u;
     s->psci.retention_allowed = 0u;
 
     if (version_raw < 0) {
@@ -165,6 +172,7 @@ static inline void gip_decode_psci_features(struct gip_state *s,
         s->psci.retention_param = s->psci.ext_state_id
             ? GIP_PSCI_RETENTION_EXT
             : GIP_PSCI_RETENTION_ORIG;
+        s->psci.retention_capable = 1u;
         if (s->requested_mode == (unsigned)GIP_IDLE_PSCI_RETENTION) {
             s->psci.retention_allowed = 1u;
             s->effective_mode = (unsigned)GIP_IDLE_PSCI_RETENTION;
@@ -375,6 +383,28 @@ static inline void gip_buf_put_u64(char *buf, size_t size, size_t *pos, uint64_t
     }
 }
 
+static inline void gip_buf_put_hex(char *buf, size_t size, size_t *pos, uint32_t val)
+{
+    static const char k_hex[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    char tmp[8];
+    unsigned n = 0u;
+    gip_buf_puts(buf, size, pos, "0x");
+    if (val == 0u) {
+        gip_buf_putc(buf, size, pos, '0');
+        return;
+    }
+    while (val > 0u && n < sizeof(tmp)) {
+        tmp[n++] = k_hex[val & 0xfu];
+        val >>= 4;
+    }
+    while (n > 0u) {
+        gip_buf_putc(buf, size, pos, tmp[--n]);
+    }
+}
+
 /* Format concise single-line idle/standby telemetry status.
  * Returns number of characters written (excluding NUL), or -1 on invalid args. */
 static inline int gip_format_status(const struct gip_state *s, uint64_t now_ms,
@@ -396,8 +426,12 @@ static inline int gip_format_status(const struct gip_state *s, uint64_t now_ms,
     gip_buf_put_u64(buf, size, &pos, s->psci.ext_state_id);
     gip_buf_puts(buf, size, &pos, " os_init=");
     gip_buf_put_u64(buf, size, &pos, s->psci.os_initiated);
+    gip_buf_puts(buf, size, &pos, " ret_cap=");
+    gip_buf_put_u64(buf, size, &pos, s->psci.retention_capable);
     gip_buf_puts(buf, size, &pos, " ret_ok=");
     gip_buf_put_u64(buf, size, &pos, s->psci.retention_allowed);
+    gip_buf_puts(buf, size, &pos, " ret_param=");
+    gip_buf_put_hex(buf, size, &pos, s->psci.retention_param);
     gip_buf_puts(buf, size, &pos, " display_off=");
     gip_buf_put_u64(buf, size, &pos, s->display_off);
     gip_buf_puts(buf, size, &pos, " prime_gated=");
