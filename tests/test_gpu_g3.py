@@ -55,13 +55,15 @@ static uint32_t g_a750_smmu[0x40000 / 4];
 static uint32_t g_a750_gmu[0x37000 / 4];
 static uint32_t g_a750_rscc[0x4000 / 4];
 static uint32_t g_a750_pdc[0x4000 / 4];
-static uint32_t g_a750_gpu[0x10000 / 4];
+static uint32_t g_a750_gpu[0x40000 / 4];
+static uint8_t g_a750_zap_carveout[0x2000];
+static std::vector<uint32_t *> g_live_4k_bufs;
+static uint64_t g_next_host_pa = 0x8cb800000ULL;
 static uint32_t g_a750_hfi_ram[0x12000 / 4];
 static uint32_t g_a750_log_ram[0x10000 / 4];
 static uint32_t g_a750_vrb_ram[0x4000 / 4];
 static uint64_t g_a750_table_ram[0x80000 / 8];
 static uint64_t g_a750_gputable_ram[0x80000 / 8];
-static uint8_t g_prr_ram[0x4000];
 static uint64_t g_aon_ticks = 0x00000001fffffe00ULL;
 static uint64_t g_aon_step = 19200ULL;
 static uint32_t g_gcc_cfg = 0x80000003u;
@@ -114,6 +116,26 @@ static void IODelay(unsigned us)
         g_a750_gpucc[0x1000 / 4] |= 0x80000000u;
     if (g_a750_gpucc[0x9318 / 4] & 1u)
         g_a750_gpucc[0x9318 / 4] &= ~1u;
+    if (g_a750_gpu[0x11fu] == 1u) {
+        g_a750_gpu[0x122u] = 1u;
+        if (g_a750_smmu[(0x20000u + 0x58u) / 4u] == 0xffffffffu)
+            g_a750_smmu[(0x20000u + 0x58u) / 4u] = 0u;
+    }
+    if (g_a750_gpu[0x808u] == 1u && g_a750_gpu[0x806u] != g_a750_gpu[0x807u]) {
+        uint32_t wptr = g_a750_gpu[0x807u];
+        g_a750_gpu[0x806u] = wptr;
+        if (wptr == 12u)
+            g_a750_gpu[0xf400u] = 0u; /* CP_SET_SECURE_MODE(0) clears RBBM_SECVID_TRUST_CNTL */
+        for (uint32_t *fb : g_live_4k_bufs) {
+            if (fb[0x100u / 4u] == 0xdead0000u || fb[0x100u / 4u] == 0xa750beefu) {
+                fb[0] = wptr;
+                if (wptr >= 25u) {
+                    fb[0x100u / 4u] = 0xa750beefu;
+                    fb[0x140u / 4u] = 0xa7500001u;
+                }
+            }
+        }
+    }
 }
 
 static void *IOMalloc(size_t bytes)
@@ -152,6 +174,7 @@ struct IOMemoryMap {
 
 struct IOBufferMemoryDescriptor {
     void *cpu = nullptr;
+    void *raw_alloc = nullptr;
     uint64_t pa = 0;
     IOByteCount len = 0;
     bool owned = false;
@@ -161,14 +184,30 @@ struct IOBufferMemoryDescriptor {
         return pa;
     }
     IOByteCount getLength() { return len; }
-    void release() { if (owned) { --g_live_bufs; delete this; } }
+    void release() {
+        if (owned) {
+            for (auto it = g_live_4k_bufs.begin(); it != g_live_4k_bufs.end(); ++it) {
+                if ((void *)(*it) == cpu) { g_live_4k_bufs.erase(it); break; }
+            }
+            free(raw_alloc);
+            --g_live_bufs;
+            delete this;
+        }
+    }
 };
 
 static IOBufferMemoryDescriptor *gpuAllocateHostMemory(size_t bytes, bool)
 {
-    assert(bytes == 0x4000);
+    assert(bytes && (bytes & 0x3fffu) == 0u);
+    void *raw = calloc(1u, bytes + 0x4000u);
+    assert(raw != nullptr);
+    uintptr_t aligned = ((uintptr_t)raw + 0x3fffu) & ~(uintptr_t)0x3fffu;
+    uint64_t pa = g_next_host_pa;
+    g_next_host_pa += ((bytes + 0xfffffu) & ~(size_t)0xfffffu);
     ++g_live_bufs;
-    return new IOBufferMemoryDescriptor{g_prr_ram, 0x8cb800000ULL, bytes, true};
+    if (bytes == 0x4000u)
+        g_live_4k_bufs.push_back((uint32_t *)aligned);
+    return new IOBufferMemoryDescriptor{(void *)aligned, raw, pa, bytes, true};
 }
 
 static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_t bytes)
@@ -210,8 +249,10 @@ struct IOMemoryDescriptor {
             va = (uint64_t)(uintptr_t)g_a750_rscc;
         } else if (pa == 0x0b284000ULL && bytes == 0x4000ULL) {
             va = (uint64_t)(uintptr_t)g_a750_pdc;
-        } else if (pa == 0x03d00000ULL && bytes == 0x10000ULL) {
+        } else if (pa == 0x03d00000ULL && (bytes == 0x10000ULL || bytes == 0x40000ULL)) {
             va = (uint64_t)(uintptr_t)g_a750_gpu;
+        } else if (pa == 0x9b09a000ULL && bytes == 0x2000ULL) {
+            va = (uint64_t)(uintptr_t)g_a750_zap_carveout;
         } else {
             assert(false && "unexpected physical map");
         }
@@ -230,6 +271,7 @@ struct IOMemoryDescriptor {
 #include "giulia_gpu_a750_legacy_hfi.h"
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
+#include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
@@ -245,6 +287,7 @@ struct GiuliaGPU {
     unsigned mode = 3, reservationCount = 0, firmwarePowerState = GGPH_PREPARED, hfiIndex = 0;
     bool hostPrepared = true, firmwareVerified = true, smmuActive = false, gmuFaulted = false;
     bool gmuWindowMapped = false, gmuActive = false, manualMemoryPinned = false, platformPoisoned = false;
+    bool zapAuthenticated = false;
     unsigned retains = 0;
     uint64_t gmuRoot = 0x8cb7b8000ULL, gpuRoot = 0x8cb738000ULL;
     struct ggs_state scmState{};
@@ -265,7 +308,13 @@ struct GiuliaGPU {
     int cmdDbCommand();
     int gmuProbeCommand();
     int a750StartCommand();
-    static int platformScmCall(void *, struct ggs_regs *r) { r->x[0] = 0; r->x[1] = 1; return 0; }
+    int a750RingCommand();
+    static int platformScmCall(void *, struct ggs_regs *r) {
+        uint64_t fn = r->x[0];
+        r->x[0] = 0;
+        r->x[1] = (fn == 0x42000601u || fn == 0xc2000601u) ? 1u : 0u;
+        return 0;
+    }
     static int platformScmDelay(void *, unsigned) { return 0; }
     static int readRegister(void *, unsigned window, uint32_t offset, uint32_t *v);
     static int gmuProbeRead(void *, unsigned, uint32_t, uint32_t *);
@@ -274,6 +323,11 @@ struct GiuliaGPU {
     static int a750Write32(void *, unsigned, uint32_t, uint32_t);
     static int a750Read64(void *, unsigned, uint32_t, uint64_t *);
     static int a750Write64(void *, unsigned, uint32_t, uint64_t);
+    static int a750RingRead32(void *, unsigned, uint32_t, uint32_t *);
+    static int a750RingWrite32(void *, unsigned, uint32_t, uint32_t);
+    static int a750RingRead64(void *, unsigned, uint32_t, uint64_t *);
+    static int a750RingWrite64(void *, unsigned, uint32_t, uint64_t);
+    static int a750RingZapLoad(void *, int *);
     static int a750Barrier(void *);
     static int a750DelayUs(void *, unsigned);
     static int a750ScmCall(void *, struct ggs_regs *);
@@ -473,11 +527,11 @@ int main()
     /* 7. gpu.a750.start clock phase (PLL1 0x100 -> LOCK_DET|OUTCTRL, RCG 0 -> 0x303) +
      *    clean transient window unmap + 0 IOMalloc leaks + PRR cleanup on pre-SMMU fail */
     gpu.firmwarePowerState = GGPH_PREPARED;
-    IOBufferMemoryDescriptor hfiDesc{g_a750_hfi_ram, 0x8c770c000ULL, 0x12000, false};
-    IOBufferMemoryDescriptor logDesc{g_a750_log_ram, 0x8c7720000ULL, 0x10000, false};
-    IOBufferMemoryDescriptor vrbDesc{g_a750_vrb_ram, 0x8c6b3c000ULL, 0x4000, false};
-    IOBufferMemoryDescriptor tblDesc{g_a750_table_ram, 0x8cb7b8000ULL, 0x80000, false};
-    IOBufferMemoryDescriptor gpuTblDesc{g_a750_gputable_ram, 0x8cb738000ULL, 0x80000, false};
+    IOBufferMemoryDescriptor hfiDesc{g_a750_hfi_ram, nullptr, 0x8c770c000ULL, 0x12000, false};
+    IOBufferMemoryDescriptor logDesc{g_a750_log_ram, nullptr, 0x8c7720000ULL, 0x10000, false};
+    IOBufferMemoryDescriptor vrbDesc{g_a750_vrb_ram, nullptr, 0x8c6b3c000ULL, 0x4000, false};
+    IOBufferMemoryDescriptor tblDesc{g_a750_table_ram, nullptr, 0x8cb7b8000ULL, 0x80000, false};
+    IOBufferMemoryDescriptor gpuTblDesc{g_a750_gputable_ram, nullptr, 0x8cb738000ULL, 0x80000, false};
     IOMemoryMap fwMap{(uint64_t)(uintptr_t)g_synth_pack};
     gpu.firmwareMap = &fwMap;
     gpu.tableMemory = &tblDesc;
@@ -509,6 +563,80 @@ int main()
     assert(g_a750_gpucc[GG_A750_GPUCC_GMU_RCG_CFG / 4] == 0x303u);
     assert(has_log("GIULIA GPU A750: clock switched=1 pll1=0x100->0x80000105 rcg_cfg=0->0x303"));
     assert(has_log("GIULIA GPU A750: result=fail phase=smmu err=7"));
+    assert(g_live_bufs == 0);
+
+    /* 8. gpu.a750.ring strict gates: giulia_debug=0 & gmuActive/smmuActive=0 -> 0 allocations */
+    g_debug_bootarg = 0;
+    g_logs.clear();
+    before_descs = g_desc_creates;
+    assert(gpu.a750RingCommand() == 1);
+    assert(g_desc_creates == before_descs && g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0);
+    assert(has_log("GIULIA GPU A750 RING: rejected reason=debug-bootarg-required"));
+
+    g_debug_bootarg = 1;
+    g_logs.clear();
+    assert(gpu.a750RingCommand() == 1);
+    assert(g_desc_creates == before_descs && g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0);
+    assert(has_log("GIULIA GPU A750 RING: rejected reason=gmu-or-smmu-not-ready"));
+
+    /* 9. gpu.a750.ring pre-commit preflight fail (GX OFF) cleans up all 5 buffers with 0 leaks */
+    gpu.gmuActive = true;
+    gpu.smmuActive = true;
+    gpu.gmuFaulted = false;
+    memset(g_a750_smmu, 0, sizeof(g_a750_smmu));
+    memset(g_a750_gmu, 0, sizeof(g_a750_gmu));
+    memset(g_a750_gpu, 0, sizeof(g_a750_gpu));
+    g_a750_smmu[GG_A750_SMMU_ID0 / 4u] = GG_A750_SMMU_ID0_SM8650;
+    g_a750_gmu[(GG_A750_W_GFX_PWR_CLK * 4u - GG_A750_GMU_FIRST) / 4u] = 3u; /* GX OFF */
+    g_logs.clear();
+    assert(gpu.a750RingCommand() == 1);
+    assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+    assert(!gpu.gmuFaulted);
+    assert(has_log("GIULIA GPU A750 RING: result=fail phase=preflight err=2"));
+
+    /* 10. gpu.a750.ring full success (ArmSmmu4K CB0 map -> GX config -> CP_ME_INIT ->
+     *     CP_MEM_WRITE 0xA750BEEF -> CB0 restore) with ZERO LSan/ASan leaks */
+    {
+        uint32_t cb0 = GG_A750_SMMU_CB_BASE + GG_A750_SMMU_GPU_BANK * GG_A750_SMMU_CB_STRIDE;
+        uint32_t cb2 = GG_A750_SMMU_CB_BASE + GG_A750_SMMU_GMU_BANK * GG_A750_SMMU_CB_STRIDE;
+        g_a750_smmu[GG_A750_SMMU_ID0 / 4u] = GG_A750_SMMU_ID0_SM8650;
+        g_a750_smmu[GG_A750_SMMU_GFSR / 4u] = 0u;
+        g_a750_smmu[(GG_A750_SMMU_SMR_BASE + 4u * GG_A750_SMMU_GPU_SLOT) / 4u] =
+            0x80000000u | GG_A750_SMMU_GPU_SID;
+        g_a750_smmu[(GG_A750_SMMU_S2CR_BASE + 4u * GG_A750_SMMU_GPU_SLOT) / 4u] = GG_A750_SMMU_GPU_BANK;
+        g_a750_smmu[cb0 / 4u] = 0x27u;
+        g_a750_smmu[cb2 / 4u] = 0x27u;
+        g_a750_gmu[(GG_A750_W_CM3_SYSRESET * 4u - GG_A750_GMU_FIRST) / 4u] = 0u;
+        g_a750_gmu[(GG_A750_W_CM3_FW_INIT * 4u - GG_A750_GMU_FIRST) / 4u] = GG_A750_FW_INIT_OK;
+        g_a750_gmu[(GG_A750_W_GFX_PWR_CLK * 4u - GG_A750_GMU_FIRST) / 4u] = 0u;
+        g_a750_gmu[(GG_A750_W_AHB_FENCE_CTRL * 4u - GG_A750_GMU_FIRST) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_STATUS] = 0x10u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 0u;
+        g_logs.clear();
+        assert(gpu.a750RingCommand() == 0);
+        assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+        assert(!gpu.gmuFaulted);
+        assert(has_log("GIULIA GPU A750 RING: map cb0=1 restored=1 tbl=3"));
+        assert(has_log("GIULIA GPU A750 RING: rb0 wptr=25 rptr=25 sh=25 fence=0xa750beef(ok=1) ts=0xa7500001(ok=1)"));
+        assert(has_log("GIULIA GPU A750 RING: result=ok phase=done err=0 sub=0 halt=1 rb=0 fence_ok=1 acceleration=0"));
+
+        /* 11. gpu.a750.ring ZAP PAS 13 path (RBBM_SECVID_TRUST_CNTL=1 -> PAS 13 ->
+         *     CP_SET_SECURE_MODE(0) -> CP_MEM_WRITE 0xA750BEEF) with ZERO LSan leaks */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u; /* model W1C clear from Test 10 CB0 restore */
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 1u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_logs.clear();
+        assert(gpu.a750RingCommand() == 0);
+        assert(gpu.zapAuthenticated);
+        assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+        assert(has_log("GIULIA GPU A750 RING: cp gx=107 cgc=1 unhalt=1 init=1 zap=1/1/1 secvid=0x1->0"));
+        assert(has_log("GIULIA GPU A750 RING: rb0 wptr=27 rptr=27 sh=27 fence=0xa750beef(ok=1) ts=0xa7500001(ok=1)"));
+        assert(has_log("GIULIA GPU A750 RING: result=ok phase=done err=0 sub=0 halt=1 rb=0 fence_ok=1 acceleration=0"));
+    }
     return 0;
 }
 '''
@@ -530,6 +658,7 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_a750_legacy_hfi.h"
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
+#include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
 #include "giulia_gpu_gunyah_boot.h"
@@ -615,8 +744,22 @@ int main() { printf("sizeof(GiuliaGPUMirror)=%zu\n", sizeof(GiuliaGPUMirror)); r
 
 class GpuG3Hooks(unittest.TestCase):
     def test_runtime_cmddb_and_gmu_probe_adapter(self):
+        zap = bytearray(0x600)
+        struct.pack_into('<I', zap, 0, 0x464c457f)
+        zap[4], zap[5] = 1, 1
+        struct.pack_into('<I', zap, 28, 52)
+        zap[40], zap[42], zap[44], zap[45] = 52, 32, 3, 0
+        struct.pack_into('<I', zap, 52 + 16, 148)
+        struct.pack_into('<I', zap, 84 + 0, 1)
+        struct.pack_into('<I', zap, 84 + 4, 0x400)
+        struct.pack_into('<I', zap, 84 + 16, 0x200)
+        struct.pack_into('<I', zap, 84 + 20, 0x1000)
+        struct.pack_into('<I', zap, 84 + 24, 1 << 27)
+        struct.pack_into('<I', zap, 116 + 4, 0x100)
+        struct.pack_into('<I', zap, 116 + 16, 0x180)
+        struct.pack_into('<I', zap, 116 + 24, 0x02000000)
         assets = [struct.pack('<9I', 0x60000000, 0, 7, 4096, 0x0, 4, 0xefbeadde, 0, 0x12345678),
-                  b'SQE\0' * 16, b'AQE\0' * 16, b'ZAP\0' * 16]
+                  b'\0\0\0\0' + b'SQE\0' * 16, b'\0\0\0\0' + b'AQE\0' * 16, bytes(zap)]
         pack = bytearray(4096)
         pack[:8] = b'GGFWPK1\0'
         struct.pack_into('<4I', pack, 8, 0x43051401, 4, 0, 1)
@@ -634,20 +777,26 @@ class GpuG3Hooks(unittest.TestCase):
             f'static const unsigned char gg_firmware_pack_sha256[32]={{{pin}}};\n'
             f'static const unsigned char g_synth_pack[{len(pack)}]={{{pack_bytes}}};\n'
         )
+        cc = os.environ.get('CC', 'cc')
         cxx = os.environ.get('CXX', 'c++')
+        cflags = ['-std=c11', '-Wall', '-Wextra', '-Werror']
         flags = ['-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated']
         if sys.platform != 'win32':
+            cflags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
         else:
             flags += ['-static']
         with tempfile.TemporaryDirectory(prefix='giulia-gpu-g3-') as folder:
             d = Path(folder)
             src = d / 'g3_runtime.cpp'
+            smmu_obj = d / 'ArmSmmu4K.o'
             exe = d / ('g3_runtime.exe' if sys.platform == 'win32' else 'g3_runtime')
             src.write_text(prefix + HARNESS, encoding='utf-8')
+            subprocess.run([cc, *cflags, '-c', str(ROOT / 'ios16/vendor/ArmSmmu4K/ArmSmmu4K.c'),
+                            '-o', str(smmu_obj)], check=True)
             subprocess.run([cxx, *flags, *include_flags(ROOT),
                             '-I', str(ROOT / 'ios16/vendor/ArmSmmu4K'),
-                            str(src), '-o', str(exe)], check=True)
+                            str(src), str(smmu_obj), '-o', str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
     def test_sizeof_giulia_gpu_under_16384(self):
@@ -673,7 +822,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -692,6 +841,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('cmdDbCommand', start_body)
         self.assertNotIn('gmuProbeCommand', start_body)
         self.assertNotIn('a750StartCommand', start_body)
+        self.assertNotIn('a750RingCommand', start_body)
 
 
 if __name__ == '__main__':

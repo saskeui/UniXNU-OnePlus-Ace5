@@ -34,6 +34,7 @@ MARKERS = (
     b'GIULIA GPU CMDDB: result=',
     b'GIULIA GPU GMU PROBE: result=',
     b'GIULIA GPU A750: result=',
+    b'GIULIA GPU A750 RING: result=',
 )
 SYMBOLS = tuple('_giulia_gpu_' + name for name in (
     'power_acquire', 'power_release', 'smmu_start', 'smmu_stop',

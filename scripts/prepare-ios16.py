@@ -234,6 +234,355 @@ def emit_battery_patch(profile: Path, repo: Path):
                                               fromfile='/dev/null', tofile='b/iokit/Kernel/arm/' + name))
     (profile / '0093-giulia-battery.patch').write_text(patch, encoding='utf-8', newline='\n')
 
+
+def emit_sandbox_ext_patch(profile: Path, repo: Path):
+    """Emit 0094-giulia-sandbox-ext.patch when 0050-sweet-sandbox-policy.patch is present."""
+    if not (profile / '0050-sweet-sandbox-policy.patch').is_file():
+        return
+    from ios16_sources import kernel_source
+    target = 'bsd/kern/sweet_amfi.c'
+    with tempfile.TemporaryDirectory(prefix='giulia-sandbox-') as temp:
+        work = Path(temp)
+        subprocess.run(['git', '-C', temp, 'init', '-q'], check=True)
+        for patch in sorted(profile.glob('*.patch')):
+            if int(patch.name[:4]) >= 94:
+                continue
+            subprocess.run(['git', '-C', temp, 'apply', '--whitespace=nowarn',
+                            '--include=' + target, str(patch.resolve())],
+                           check=True, capture_output=True)
+        old = (work / target).read_text(errors='surrogateescape')
+    new = old
+
+    def rep_sb(s, before, after):
+        if s.count(before) != 1:
+            raise RuntimeError(f'sweet_amfi.c sandbox drift: {before!r}')
+        return s.replace(before, after)
+
+    new = rep_sb(
+        new,
+        '#include <security/mac_policy.h>\n',
+        '#include <security/mac_policy.h>\n'
+        '#include <kern/locks.h>\n'
+        '#include <sys/random.h>\n'
+        '#include "giulia_sandbox_ext.h"\n',
+    )
+
+    old_syscall = (
+        'static int\n'
+        'sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)\n'
+        '{\n'
+        '\tif (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {\n'
+        '\t\tsweet_sandbox_seen |= 1ULL << call;\n'
+        '\t\tchar name[32];\n'
+        '\t\tproc_name(proc_pid(p), name, sizeof(name));\n'
+        '\t\tprintf("SWEET Sandbox: %s op %d\\n", name, call);\n'
+        '\t}\n'
+        '\tswitch (call) {\n'
+        '\tcase 4:         /* container path (audit token / pid) */\n'
+        '\tcase 5:         /* extension issue */\n'
+        '\tcase 6:         /* extension consume */\n'
+        '\tcase 0x43:      /* container expected */\n'
+        '\t\treturn ENOENT;\n'
+        '\tdefault:\n'
+        '\t\treturn 0;\n'
+        '\t}\n'
+        '}\n'
+    )
+
+    new_syscall = (
+        'static LCK_GRP_DECLARE(sweet_sandbox_lck_grp, "sweet-sandbox");\n'
+        'static LCK_MTX_DECLARE(sweet_sandbox_lock, &sweet_sandbox_lck_grp);\n'
+        'static struct gsb_state sweet_sandbox_state;\n'
+        '\n'
+        'static int\n'
+        'sweet_sandbox_errno(int rc)\n'
+        '{\n'
+        '\tswitch (rc) {\n'
+        '\tcase GSB_OK:            return 0;\n'
+        '\tcase GSB_E_NOENT:       return ENOENT;\n'
+        '\tcase GSB_E_PERM:        return EPERM;\n'
+        '\tcase GSB_E_NOMEM:       return ENOMEM;\n'
+        '\tcase GSB_E_NOSPC:       return ENOSPC;\n'
+        '\tcase GSB_E_NAMETOOLONG: return ENAMETOOLONG;\n'
+        '\tdefault:                return EINVAL;\n'
+        '\t}\n'
+        '}\n'
+        '\n'
+        'static __attribute__((noinline)) int\n'
+        'sweet_sandbox_op_container_get(user_addr_t arg)\n'
+        '{\n'
+        '\tstruct gsb_container_get_args uargs;\n'
+        '\tint err = copyin(arg, &uargs, sizeof(uargs));\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tif (uargs.pid <= 0 || uargs.pid > 0x7fffffffLL ||\n'
+        '\t    uargs.buf == 0 || uargs.bufsize == 0) {\n'
+        '\t\treturn EINVAL;\n'
+        '\t}\n'
+        '\tchar path_buf[GSB_PATH_MAX];\n'
+        '\tsize_t path_len = 0;\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tint rc = gsb_container_get(&sweet_sandbox_state, (int32_t)uargs.pid,\n'
+        '\t    (uint32_t)uargs.pidversion, uargs.has_pidver != 0 ? 1 : 0,\n'
+        '\t    path_buf, sizeof(path_buf), &path_len);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\tif (rc != GSB_OK) {\n'
+        '\t\treturn sweet_sandbox_errno(rc);\n'
+        '\t}\n'
+        '\tif (uargs.bufsize < (uint64_t)(path_len + 1u)) {\n'
+        '\t\treturn ENOSPC;\n'
+        '\t}\n'
+        '\treturn copyout(path_buf, (user_addr_t)uargs.buf, path_len + 1u);\n'
+        '}\n'
+        '\n'
+        'static __attribute__((noinline)) int\n'
+        'sweet_sandbox_op_container_set(user_addr_t arg)\n'
+        '{\n'
+        '\tstruct gsb_container_set_args uargs;\n'
+        '\tint err = copyin(arg, &uargs, sizeof(uargs));\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tif (uargs.pid == 0 || uargs.pid > 0x7fffffffULL || uargs.pidversion > 0xffffffffULL) {\n'
+        '\t\treturn EINVAL;\n'
+        '\t}\n'
+        '\tchar path_buf[GSB_PATH_MAX];\n'
+        '\tconst char *path_ptr = NULL;\n'
+        '\tif (uargs.path != 0) {\n'
+        '\t\tsize_t copied = 0;\n'
+        '\t\terr = copyinstr((user_addr_t)uargs.path, path_buf, sizeof(path_buf), &copied);\n'
+        '\t\tif (err != 0) {\n'
+        '\t\t\treturn err;\n'
+        '\t\t}\n'
+        '\t\tpath_ptr = path_buf;\n'
+        '\t}\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tint rc = gsb_container_set(&sweet_sandbox_state, (int32_t)uargs.pid,\n'
+        '\t    (uint32_t)uargs.pidversion, path_ptr);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\treturn sweet_sandbox_errno(rc);\n'
+        '}\n'
+        '\n'
+        'static __attribute__((noinline)) int\n'
+        'sweet_sandbox_op_issue(user_addr_t arg)\n'
+        '{\n'
+        '\tstruct gsb_issue_args uargs;\n'
+        '\tint err = copyin(arg, &uargs, sizeof(uargs));\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tif (uargs.ext_class == 0 || uargs.token_out == 0 ||\n'
+        '\t    uargs.ext_type > GSB_TYPE_MAX || uargs.flags > 0xffffffffULL) {\n'
+        '\t\treturn EINVAL;\n'
+        '\t}\n'
+        '\tif ((uargs.flags & GSB_FLAG_PID) != 0ULL &&\n'
+        '\t    (uargs.target_pid <= 0 || uargs.target_pid > 0x7fffffffLL)) {\n'
+        '\t\treturn EINVAL;\n'
+        '\t}\n'
+        '\tif ((uargs.flags & GSB_FLAG_PIDVER) != 0ULL &&\n'
+        '\t    uargs.target_pidversion > 0xffffffffULL) {\n'
+        '\t\treturn EINVAL;\n'
+        '\t}\n'
+        '\tchar ext_class[GSB_CLASS_MAX];\n'
+        '\tsize_t copied = 0;\n'
+        '\terr = copyinstr((user_addr_t)uargs.ext_class, ext_class, sizeof(ext_class), &copied);\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tchar data_buf[GSB_PATH_MAX];\n'
+        '\tdata_buf[0] = \'\\0\';\n'
+        '\tconst char *data_ptr = NULL;\n'
+        '\tif (uargs.data != 0) {\n'
+        '\t\terr = copyinstr((user_addr_t)uargs.data, data_buf, sizeof(data_buf), &copied);\n'
+        '\t\tif (err != 0) {\n'
+        '\t\t\treturn err;\n'
+        '\t\t}\n'
+        '\t\tdata_ptr = data_buf;\n'
+        '\t}\n'
+        '\tstruct gsb_issue_req req;\n'
+        '\treq.ext_class = ext_class;\n'
+        '\treq.data = data_ptr;\n'
+        '\treq.ext_type = (uint32_t)uargs.ext_type;\n'
+        '\treq.flags = (uint32_t)uargs.flags;\n'
+        '\treq.target_pid = (int32_t)uargs.target_pid;\n'
+        '\treq.target_pidversion = (uint32_t)uargs.target_pidversion;\n'
+        '\n'
+        '\tchar tok_buf[GSB_TOKEN_BUF_MAX];\n'
+        '\tsize_t tok_len = 0;\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tint rc = gsb_issue(&sweet_sandbox_state, &req, tok_buf, sizeof(tok_buf), &tok_len);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\tif (rc != GSB_OK) {\n'
+        '\t\treturn sweet_sandbox_errno(rc);\n'
+        '\t}\n'
+        '\treturn copyout(tok_buf, (user_addr_t)uargs.token_out, tok_len + 1u);\n'
+        '}\n'
+        '\n'
+        'static __attribute__((noinline)) int\n'
+        'sweet_sandbox_op_consume(struct proc *p, user_addr_t arg)\n'
+        '{\n'
+        '\tstruct gsb_consume_args uargs;\n'
+        '\tint err = copyin(arg, &uargs, sizeof(uargs));\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tif (uargs.token == 0 || uargs.handle_out == 0 ||\n'
+        '\t    uargs.token_len < 2 || uargs.token_len > GSB_TOKEN_BUF_MAX) {\n'
+        '\t\treturn EINVAL;\n'
+        '\t}\n'
+        '\tchar tok_buf[GSB_TOKEN_BUF_MAX];\n'
+        '\tsize_t copied = 0;\n'
+        '\terr = copyinstr((user_addr_t)uargs.token, tok_buf, (size_t)uargs.token_len, &copied);\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tint32_t pid = proc_pid(p);\n'
+        '\tuint32_t pidver = (uint32_t)proc_pidversion(p);\n'
+        '\tint64_t handle = -1;\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tint rc = gsb_consume(&sweet_sandbox_state, pid, pidver, tok_buf, &handle);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\tif (rc != GSB_OK) {\n'
+        '\t\treturn sweet_sandbox_errno(rc);\n'
+        '\t}\n'
+        '\terr = copyout(&handle, (user_addr_t)uargs.handle_out, sizeof(handle));\n'
+        '\tif (err != 0) {\n'
+        '\t\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\t\t(void)gsb_release_handle(&sweet_sandbox_state, pid, pidver, handle);\n'
+        '\t\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\treturn 0;\n'
+        '}\n'
+        '\n'
+        'static __attribute__((noinline)) int\n'
+        'sweet_sandbox_op_release(struct proc *p, user_addr_t arg)\n'
+        '{\n'
+        '\tstruct gsb_release_args uargs;\n'
+        '\tint err = copyin(arg, &uargs, sizeof(uargs));\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tint32_t pid = proc_pid(p);\n'
+        '\tuint32_t pidver = (uint32_t)proc_pidversion(p);\n'
+        '\tif (uargs.release_path != 0 || uargs.legacy_path != 0) {\n'
+        '\t\tuser_addr_t upath = uargs.release_path != 0\n'
+        '\t\t    ? (user_addr_t)uargs.release_path\n'
+        '\t\t    : (user_addr_t)uargs.legacy_path;\n'
+        '\t\tchar path_buf[GSB_PATH_MAX];\n'
+        '\t\tsize_t copied = 0;\n'
+        '\t\terr = copyinstr(upath, path_buf, sizeof(path_buf), &copied);\n'
+        '\t\tif (err != 0) {\n'
+        '\t\t\treturn err;\n'
+        '\t\t}\n'
+        '\t\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\t\tint rc = gsb_release_file(&sweet_sandbox_state, pid, pidver, path_buf);\n'
+        '\t\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\t\treturn sweet_sandbox_errno(rc);\n'
+        '\t}\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tint rc = gsb_release_handle(&sweet_sandbox_state, pid, pidver, uargs.handle);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\treturn sweet_sandbox_errno(rc);\n'
+        '}\n'
+        '\n'
+        'static __attribute__((noinline)) int\n'
+        'sweet_sandbox_op_update(struct proc *p, user_addr_t arg)\n'
+        '{\n'
+        '\tstruct gsb_update_args uargs;\n'
+        '\tint err = copyin(arg, &uargs, sizeof(uargs));\n'
+        '\tif (err != 0) {\n'
+        '\t\treturn err;\n'
+        '\t}\n'
+        '\tint32_t pid = proc_pid(p);\n'
+        '\tuint32_t pidver = (uint32_t)proc_pidversion(p);\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tint rc = gsb_update_handle(&sweet_sandbox_state, pid, pidver, uargs.handle);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\treturn sweet_sandbox_errno(rc);\n'
+        '}\n'
+        '\n'
+        'static void\n'
+        'sweet_sandbox_proc_notify_exit(struct proc *p)\n'
+        '{\n'
+        '\tif (p == NULL) {\n'
+        '\t\treturn;\n'
+        '\t}\n'
+        '\tint32_t pid = proc_pid(p);\n'
+        '\tuint32_t pidver = (uint32_t)proc_pidversion(p);\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\t(void)gsb_revoke_pid(&sweet_sandbox_state, pid, pidver);\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '}\n'
+        '\n'
+        'static int\n'
+        'sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)\n'
+        '{\n'
+        '\tif (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {\n'
+        '\t\tsweet_sandbox_seen |= 1ULL << call;\n'
+        '\t\tchar name[32];\n'
+        '\t\tproc_name(proc_pid(p), name, sizeof(name));\n'
+        '\t\tprintf("SWEET Sandbox: %s op %d\\n", name, call);\n'
+        '\t}\n'
+        '\tswitch (call) {\n'
+        '\tcase GSB_OP_CONTAINER_GET:\n'
+        '\t\treturn arg != 0 ? sweet_sandbox_op_container_get(arg) : EINVAL;\n'
+        '\tcase GSB_OP_EXTENSION_ISSUE:\n'
+        '\t\treturn arg != 0 ? sweet_sandbox_op_issue(arg) : EINVAL;\n'
+        '\tcase GSB_OP_EXTENSION_CONSUME:\n'
+        '\t\treturn arg != 0 ? sweet_sandbox_op_consume(p, arg) : EINVAL;\n'
+        '\tcase GSB_OP_EXTENSION_RELEASE:\n'
+        '\t\treturn arg != 0 ? sweet_sandbox_op_release(p, arg) : EINVAL;\n'
+        '\tcase GSB_OP_EXTENSION_UPDATE:\n'
+        '\t\treturn arg != 0 ? sweet_sandbox_op_update(p, arg) : EINVAL;\n'
+        '\tcase GSB_OP_CONTAINER_SET:\n'
+        '\t\treturn arg != 0 ? sweet_sandbox_op_container_set(arg) : EINVAL;\n'
+        '\tcase GSB_OP_CONTAINER_EXPECTED:\n'
+        '\t\treturn ENOENT;\n'
+        '\tdefault:\n'
+        '\t\treturn 0;\n'
+        '\t}\n'
+        '}\n'
+    )
+
+    new = rep_sb(new, old_syscall, new_syscall)
+    new = rep_sb(
+        new,
+        'static const struct mac_policy_ops sweet_sandbox_mac_ops = {\n'
+        '\t.mpo_policy_syscall = sweet_sandbox_syscall,\n'
+        '\t.mpo_priv_grant = sweet_sandbox_priv_grant,\n'
+        '};\n',
+        'static const struct mac_policy_ops sweet_sandbox_mac_ops = {\n'
+        '\t.mpo_policy_syscall = sweet_sandbox_syscall,\n'
+        '\t.mpo_priv_grant = sweet_sandbox_priv_grant,\n'
+        '\t.mpo_proc_notify_exit = sweet_sandbox_proc_notify_exit,\n'
+        '};\n',
+    )
+    new = rep_sb(
+        new,
+        '\terror = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);\n'
+        '\tprintf("SWEET Sandbox: permissive policy %s (%d)\\n",\n'
+        '\t    error ? "NOT registered" : "registered", error);\n',
+        '\tuint8_t sb_seed[GSB_SECRET_BYTES];\n'
+        '\tread_random(sb_seed, sizeof(sb_seed));\n'
+        '\tlck_mtx_lock(&sweet_sandbox_lock);\n'
+        '\tgsb_init(&sweet_sandbox_state, sb_seed, sizeof(sb_seed));\n'
+        '\tlck_mtx_unlock(&sweet_sandbox_lock);\n'
+        '\tgsb_memzero(sb_seed, sizeof(sb_seed));\n'
+        '\terror = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);\n'
+        '\tprintf("SWEET Sandbox: permissive policy + extension engine (max=%u) %s (%d)\\n",\n'
+        '\t    GSB_MAX_EXTENSIONS, error ? "NOT registered" : "registered", error);\n',
+    )
+
+    hdr = kernel_source((repo / 'ios16/platform/giulia_sandbox_ext.h').read_text())
+    patch_text = ''.join(difflib.unified_diff([], hdr.splitlines(True),
+                                              fromfile='/dev/null',
+                                              tofile='b/bsd/kern/giulia_sandbox_ext.h'))
+    patch_text += ''.join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                               fromfile='a/' + target, tofile='b/' + target))
+    (profile / '0094-giulia-sandbox-ext.patch').write_text(patch_text, encoding='utf-8', newline='\n')
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--reference', type=Path, required=True)
@@ -428,6 +777,13 @@ def main():
         edit(usb,'help/status/ping/replay','help/status/ping/replay/sample')
         edit(usb,'commands help status ping replay;','commands help status ping replay sample;')
     terminal_sources(usb, block, edit, wifi=a.wifi, gui=a.gui, gpu=a.gpu, audio=a.audio, modem=a.modem)
+    has_platform = bool(a.wifi or a.gpu or a.audio or a.modem)
+    if has_platform:
+        edit(usb,
+             '#ifndef GIULIA_PLATFORM_INCLUDED\n#define GIULIA_PLATFORM_INCLUDED 0\n#endif',
+             '#define GIULIA_PLATFORM_INCLUDED 1')
+    edit(usb, 'power.status battery.status idle.status',
+         'power.status battery.status idle.status platform.pas.probe platform.smem.status')
     # Wave 2: High-Speed USB 2.0 CDC ACM 32 KiB DMA (16 KiB Bulk IN TX, 4 KiB Bulk OUT RX)
     # and zero-backoff active burst pacing (0 us burst -> 200 us active -> 1 ms warm -> 8 ms idle).
     edit(usb,
@@ -528,6 +884,7 @@ def main():
     emit_smp_poc_patch(a.out, Path(__file__).resolve().parents[1], has_gpu=a.gpu)
     emit_cpufreq_patch(a.out, Path(__file__).resolve().parents[1], has_gui=a.gui)
     emit_battery_patch(a.out, Path(__file__).resolve().parents[1])
+    emit_sandbox_ext_patch(a.out, Path(__file__).resolve().parents[1])
     (a.out/'capture-debug.ps1').write_text(capture)
     for name in ('debug-terminal.cmd', 'debug_terminal.py', 'ios16_screen.py', 'ios16_screen_viewer.html', 'terminal-requirements.txt'):
         shutil.copyfile(Path(__file__).resolve().parents[1]/'scripts'/name, a.out/name)
@@ -576,6 +933,8 @@ def main():
         'modem_runtime_abi':1 if a.modem else None,
         'modem_platform_broker_included':a.modem,
         'platform_broker_included':bool(a.wifi or a.gpu or a.audio or a.modem),
+        'platform_terminal_included':bool(a.wifi or a.gpu or a.audio or a.modem),
+        'sandbox_extension_engine_included':a.gui,
         'modem_native_provider_included':False,
         'modem_scope':'unified lifecycle, subscription/bearer/media/storage state and platform arbitration; native provider capability is explicit' if a.modem else None,
         'audio_scope':'pinned ADSP pack, boot/IPC/SIPA coordinator; native power/ICC and PCM provider missing' if a.audio else None,

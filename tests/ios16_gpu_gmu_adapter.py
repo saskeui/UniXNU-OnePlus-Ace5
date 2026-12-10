@@ -53,6 +53,7 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_gpu_a750_legacy_hfi.h"
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
+#include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
@@ -61,7 +62,7 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 struct GiuliaGPU {
     unsigned mode, reservationCount, firmwarePowerState, hfiIndex;
     bool hostPrepared, firmwareVerified, smmuActive, gmuFaulted;
-    bool gmuWindowMapped, gmuActive, manualMemoryPinned, platformPoisoned;
+    bool gmuWindowMapped, gmuActive, manualMemoryPinned, platformPoisoned, zapAuthenticated;
     uint64_t gmuRoot, gpuRoot;
     struct ggs_state scmState;
     struct gpp_report firmwarePower;
@@ -84,6 +85,7 @@ struct GiuliaGPU {
     int cmdDbCommand();
     int gmuProbeCommand();
     int a750StartCommand();
+    int a750RingCommand();
     static int platformScmCall(void *, struct ggs_regs *);
     static int platformScmDelay(void *, unsigned);
     static int readRegister(void *, unsigned, uint32_t, uint32_t *);
@@ -93,6 +95,11 @@ struct GiuliaGPU {
     static int a750Write32(void *, unsigned, uint32_t, uint32_t);
     static int a750Read64(void *, unsigned, uint32_t, uint64_t *);
     static int a750Write64(void *, unsigned, uint32_t, uint64_t);
+    static int a750RingRead32(void *, unsigned, uint32_t, uint32_t *);
+    static int a750RingWrite32(void *, unsigned, uint32_t, uint32_t);
+    static int a750RingRead64(void *, unsigned, uint32_t, uint64_t *);
+    static int a750RingWrite64(void *, unsigned, uint32_t, uint64_t);
+    static int a750RingZapLoad(void *, int *);
     static int a750Barrier(void *);
     static int a750DelayUs(void *, unsigned);
     static int a750ScmCall(void *, struct ggs_regs *);

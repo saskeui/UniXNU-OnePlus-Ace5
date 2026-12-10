@@ -72,6 +72,7 @@
 
 /* Composite Dual-CDC ACM + CDC-NCM descriptor layout & DWC3 endpoints */
 #define GUSBNCM_DEV_DESC_LEN            18u
+#define GUSBNCM_QUALIFIER_DESC_LEN      10u
 #define GUSBNCM_COMPOSITE_CFG_LEN       160u
 #define GUSBNCM_MAC_STR_DESC_LEN        26u
 #define GUSBNCM_DEFAULT_VID             0x1209u
@@ -86,8 +87,28 @@
 #define GUSBNCM_EP_NCM_OUT              0x02u
 #define GUSBNCM_EP_NCM_IN               0x83u
 #define GUSBNCM_EP_NCM_INT              0x84u
+#define GUSBNCM_CAP_PKT_FILTER          0x01u
+#define GUSBNCM_CAP_NET_ADDRESS         0x02u
+#define GUSBNCM_CAP_MAX_DGRAM_SIZE      0x08u
 #define GUSBNCM_CAP_CRC_MODE            0x10u
 #define GUSBNCM_CAP_8B_INPUT_SIZE       0x20u
+#define GUSBNCM_CAP_ALL_SUPPORTED       (GUSBNCM_CAP_PKT_FILTER | \
+                                         GUSBNCM_CAP_NET_ADDRESS | \
+                                         GUSBNCM_CAP_MAX_DGRAM_SIZE | \
+                                         GUSBNCM_CAP_CRC_MODE | \
+                                         GUSBNCM_CAP_8B_INPUT_SIZE)
+
+/* Deterministic locally-administered unicast MAC pair ("GIUL" + 01/02):
+ *   Device en1 (Ace 5 XNU BSD ifnet): 02:47:49:55:4c:01
+ *   Host USB NCM adapter (iMACAddress / GET_NET_ADDRESS): 02:47:49:55:4c:02
+ */
+#define GUSBNCM_DEFAULT_DEV_MAC_INIT    { 0x02u, 0x47u, 0x49u, 0x55u, 0x4cu, 0x01u }
+#define GUSBNCM_DEFAULT_HOST_MAC_INIT   { 0x02u, 0x47u, 0x49u, 0x55u, 0x4cu, 0x02u }
+
+/* Lock-free SPSC Ethernet frame ring bounds (zero heap, cache-safe) */
+#define GUSBNCM_RING_SLOTS              64u
+#define GUSBNCM_RING_MASK               (GUSBNCM_RING_SLOTS - 1u)
+#define GUSBNCM_RING_FRAME_CAP          1520u
 
 enum gusbncm_error {
     GUSBNCM_OK        = 0,
@@ -118,6 +139,7 @@ struct gusbncm_config {
     uint16_t packet_filter;
     uint8_t crc_mode;         /* 0=NCM0 (no CRC), 1=NCM1 (IEEE 802.3 CRC32) */
     uint8_t pad_short_packet; /* 1=append 1 zero pad byte if total<max && total%mps==0 */
+    uint8_t net_address[6];   /* Host-side MAC reported via iMACAddress / GET_NET_ADDRESS */
 };
 
 struct gusbncm_stats {
@@ -267,6 +289,12 @@ static inline void gusbncm_config_default(struct gusbncm_config *cfg)
     cfg->packet_filter = 0x000cu; /* DIRECTED | BROADCAST */
     cfg->crc_mode = 0u;
     cfg->pad_short_packet = 0u;
+    cfg->net_address[0] = 0x02u;
+    cfg->net_address[1] = 0x47u;
+    cfg->net_address[2] = 0x49u;
+    cfg->net_address[3] = 0x55u;
+    cfg->net_address[4] = 0x4cu;
+    cfg->net_address[5] = 0x02u;
 }
 
 static inline int gusbncm_config_valid(const struct gusbncm_config *cfg)
@@ -352,6 +380,13 @@ static inline int gusbncm_handle_control(struct gusbncm_config *cfg,
             (void)gusbncm_build_ntb_parameters(cfg, data_out);
             *data_out_len = GUSBNCM_NTB_PARAMS_LEN;
             return GUSBNCM_OK;
+        case GUSBNCM_REQ_GET_NET_ADDRESS:
+            if (wValue != 0u || wLength < 6u || data_out_cap < 6u) {
+                return GUSBNCM_EINVAL;
+            }
+            gusbncm_copy(data_out, cfg->net_address, 6u);
+            *data_out_len = 6u;
+            return GUSBNCM_OK;
         case GUSBNCM_REQ_GET_NTB_FORMAT:
             if (wValue != 0u || wLength < 2u || data_out_cap < 2u) {
                 return GUSBNCM_EINVAL;
@@ -364,7 +399,13 @@ static inline int gusbncm_handle_control(struct gusbncm_config *cfg,
                 return GUSBNCM_EINVAL;
             }
             gusbncm_put_le32(data_out, cfg->ntb_in_max_size);
-            *data_out_len = 4u;
+            if (wLength >= 8u && data_out_cap >= 8u) {
+                gusbncm_put_le16(data_out + 4u, cfg->ntb_in_max_datagrams);
+                gusbncm_put_le16(data_out + 6u, 0u);
+                *data_out_len = 8u;
+            } else {
+                *data_out_len = 4u;
+            }
             return GUSBNCM_OK;
         case GUSBNCM_REQ_GET_MAX_DGRAM_SIZE:
             if (wValue != 0u || wLength < 2u || data_out_cap < 2u) {
@@ -386,13 +427,24 @@ static inline int gusbncm_handle_control(struct gusbncm_config *cfg,
     }
     if (bmRequestType == 0x21u) {
         switch (bRequest) {
+        case GUSBNCM_REQ_SET_NET_ADDRESS:
+            if (wValue != 0u || !data_in || wLength != 6u || data_in_len < 6u) {
+                return GUSBNCM_EINVAL;
+            }
+            if ((data_in[0] & 0x01u) != 0u ||
+                (data_in[0] == 0u && data_in[1] == 0u && data_in[2] == 0u &&
+                 data_in[3] == 0u && data_in[4] == 0u && data_in[5] == 0u)) {
+                return GUSBNCM_EINVAL;
+            }
+            gusbncm_copy(cfg->net_address, data_in, 6u);
+            return GUSBNCM_OK;
         case GUSBNCM_REQ_SET_NTB_FORMAT:
             if (wLength != 0u) {
                 return GUSBNCM_EINVAL;
             }
             return wValue == 0u ? GUSBNCM_OK : GUSBNCM_EUNSUP;
         case GUSBNCM_REQ_SET_NTB_INPUT_SIZE:
-            if (!data_in || (wLength != 4u && wLength != 8u) || data_in_len < wLength) {
+            if (wValue != 0u || !data_in || (wLength != 4u && wLength != 8u) || data_in_len < wLength) {
                 return GUSBNCM_EINVAL;
             }
             {
@@ -403,7 +455,7 @@ static inline int gusbncm_handle_control(struct gusbncm_config *cfg,
                 if (wLength == 8u) {
                     uint16_t req_dgrams = gusbncm_get_le16(data_in + 4);
                     if (req_dgrams > GUSBNCM_MAX_DATAGRAMS_PER_NTB) {
-                        return GUSBNCM_EINVAL;
+                        req_dgrams = GUSBNCM_MAX_DATAGRAMS_PER_NTB;
                     }
                     cfg->ntb_in_max_datagrams = req_dgrams;
                 }
@@ -439,6 +491,151 @@ static inline int gusbncm_handle_control(struct gusbncm_config *cfg,
         }
     }
     return GUSBNCM_EUNSUP;
+}
+
+/* Return 1 if an EP0 class-OUT setup expects an OUT data stage for CDC-NCM. */
+static inline int gusbncm_is_out_data_req(uint8_t bmRequestType, uint8_t bRequest,
+    uint16_t wValue, uint16_t wIndex, uint16_t wLength)
+{
+    if (bmRequestType != 0x21u || wIndex != GUSBNCM_IF_NCM_COMM || wValue != 0u) {
+        return 0;
+    }
+    if (bRequest == GUSBNCM_REQ_SET_NTB_INPUT_SIZE && (wLength == 4u || wLength == 8u)) {
+        return 1;
+    }
+    if (bRequest == GUSBNCM_REQ_SET_MAX_DGRAM_SIZE && wLength == 2u) {
+        return 1;
+    }
+    if (bRequest == GUSBNCM_REQ_SET_NET_ADDRESS && wLength == 6u) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Lock-free SPSC Ethernet frame ring decoupling DWC3 transfers from BSD ifnet. */
+struct gusbncm_ring_slot {
+    uint16_t length;
+    uint16_t flags;
+    uint32_t reserved;
+    uint8_t data[GUSBNCM_RING_FRAME_CAP];
+};
+
+struct gusbncm_frame_ring {
+    uint32_t head;
+    uint32_t tail;
+    uint64_t drops;
+    struct gusbncm_ring_slot slots[GUSBNCM_RING_SLOTS];
+};
+
+static inline void gusbncm_ring_reset(struct gusbncm_frame_ring *ring)
+{
+    if (!ring) {
+        return;
+    }
+    __atomic_store_n(&ring->head, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&ring->tail, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&ring->drops, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t gusbncm_ring_count(const struct gusbncm_frame_ring *ring)
+{
+    if (!ring) {
+        return 0u;
+    }
+    uint32_t h = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
+    return h - t;
+}
+
+static inline int gusbncm_ring_push(struct gusbncm_frame_ring *ring,
+    const uint8_t *frame, size_t len)
+{
+    if (!ring || !frame || len < GUSBNCM_ETH_MIN_LEN || len > GUSBNCM_RING_FRAME_CAP) {
+        return GUSBNCM_EINVAL;
+    }
+    uint32_t h = __atomic_load_n(&ring->head, __ATOMIC_RELAXED);
+    uint32_t t = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
+    if ((h - t) >= GUSBNCM_RING_SLOTS) {
+        __atomic_fetch_add(&ring->drops, 1ULL, __ATOMIC_RELAXED);
+        return GUSBNCM_EFULL;
+    }
+    struct gusbncm_ring_slot *slot = &ring->slots[h & GUSBNCM_RING_MASK];
+    gusbncm_copy(slot->data, frame, len);
+    slot->length = (uint16_t)len;
+    slot->flags = 0u;
+    slot->reserved = 0u;
+    __atomic_store_n(&ring->head, h + 1u, __ATOMIC_RELEASE);
+    return GUSBNCM_OK;
+}
+
+static inline int gusbncm_ring_peek(const struct gusbncm_frame_ring *ring,
+    const uint8_t **data_out, size_t *len_out)
+{
+    if (!ring || !data_out || !len_out) {
+        return GUSBNCM_EINVAL;
+    }
+    uint32_t t = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+    if (h == t) {
+        *data_out = NULL;
+        *len_out = 0u;
+        return GUSBNCM_EEMPTY;
+    }
+    const struct gusbncm_ring_slot *slot = &ring->slots[t & GUSBNCM_RING_MASK];
+    *data_out = slot->data;
+    *len_out = (size_t)slot->length;
+    return GUSBNCM_OK;
+}
+
+static inline void gusbncm_ring_consume(struct gusbncm_frame_ring *ring)
+{
+    if (!ring) {
+        return;
+    }
+    uint32_t t = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+    if (h != t) {
+        __atomic_store_n(&ring->tail, t + 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static inline int gusbncm_ring_pop(struct gusbncm_frame_ring *ring,
+    uint8_t *out, size_t cap, size_t *len_out)
+{
+    if (!ring || !out || !len_out) {
+        return GUSBNCM_EINVAL;
+    }
+    const uint8_t *src = NULL;
+    size_t flen = 0u;
+    int rc = gusbncm_ring_peek(ring, &src, &flen);
+    if (rc != GUSBNCM_OK) {
+        *len_out = 0u;
+        return rc;
+    }
+    if (flen > cap) {
+        gusbncm_ring_consume(ring);
+        *len_out = 0u;
+        return GUSBNCM_EBOUNDS;
+    }
+    gusbncm_copy(out, src, flen);
+    gusbncm_ring_consume(ring);
+    *len_out = flen;
+    return GUSBNCM_OK;
+}
+
+/* Consumer-side drain: discards queued frames safely without touching head. */
+static inline uint32_t gusbncm_ring_drain(struct gusbncm_frame_ring *ring)
+{
+    if (!ring) {
+        return 0u;
+    }
+    uint32_t t = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+    uint32_t dropped = h - t;
+    if (dropped != 0u) {
+        __atomic_store_n(&ring->tail, h, __ATOMIC_RELEASE);
+    }
+    return dropped;
 }
 
 /* Build 8-byte NETWORK_CONNECTION notification for Interrupt IN EP 0x84. */
@@ -905,6 +1102,24 @@ static inline int gusbncm_build_device_desc(uint16_t vid, uint16_t pid,
     out[15] = 2u;                  /* iProduct */
     out[16] = 3u;                  /* iSerialNumber */
     out[17] = 1u;                  /* bNumConfigurations */
+    return GUSBNCM_OK;
+}
+
+/* Build 10-byte USB 2.0 Device Qualifier Descriptor matching IAD Composite (EF/02/01). */
+static inline int gusbncm_build_qualifier_desc(uint8_t out[GUSBNCM_QUALIFIER_DESC_LEN])
+{
+    if (!out) {
+        return GUSBNCM_EINVAL;
+    }
+    out[0] = GUSBNCM_QUALIFIER_DESC_LEN;
+    out[1] = 0x06u; /* USB_DT_DEVICE_QUALIFIER */
+    gusbncm_put_le16(out + 2, 0x0200u);
+    out[4] = 0xefu;
+    out[5] = 0x02u;
+    out[6] = 0x01u;
+    out[7] = 64u;
+    out[8] = 1u;
+    out[9] = 0u;
     return GUSBNCM_OK;
 }
 

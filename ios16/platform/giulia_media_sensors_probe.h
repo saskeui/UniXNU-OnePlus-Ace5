@@ -1,0 +1,1249 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SM8650 (OnePlus Ace 5 / giulia / PKG110) strictly read-only, clock- and
+ * GDSC-gated hardware probe for:
+ *   1. Iris VPU v3.3 (/soc/qcom,vidc@aa00000, videocc@aaf0000, PAS 9,
+ *      video_region@9bb00000 / 8 MiB, vpu33_4v.mbn).
+ *   2. Spectra/Titan 880 Camera ISP (/soc/clock-controller@ade0000,
+ *      cam-cpas@ac13000, cci0..2@ac15000..ac17000, icp@ac01000 PAS 33
+ *      camera_region@9b300000 / 8 MiB, front-cam QUPv3_2 SE1 I2C @ 0x884000,
+ *      and 4-sensor MCLK/RESET TLMM GPIO snapshots).
+ *   3. NXP SN220T NFC (/soc/qcom,qupv3_1_geni_se@ac0000/i2c@a80000/nq@28,
+ *      7-bit addr 0x28, SPI 353 / INTID 385, TLMM GPIOs 32/33/34/35/75/177).
+ *
+ * Hardware provenance:
+ *   - OnePlus Ace 5 live runtime.dts (sha256 81e398e3...3681f9) & iomem.txt
+ *   - OnePlusOSS/android_kernel_oneplus_sm8650 @ d763ed47deec55451366c1187f813f2f309d88a7
+ *       drivers/clk/qcom/{gcc,videocc,camcc}-pineapple.c, pinctrl-pineapple.c
+ *   - OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650 @ 453d8875f815bf9dfad9035982861226a4823a6c
+ *       video-driver/driver/{platform/pineapple/src/msm_vidc_pineapple.c,
+ *                            variant/iris33/src/msm_vidc_iris33.c},
+ *       camera-kernel/drivers/{cam_cpas/cpas_top/cam_cpastop_hw.c,
+ *                              cam_sensor_module/cam_cci/cam_cci_hwreg.h,
+ *                              cam_icp/icp_hw/icp_proc/icp_v2_hw/cam_icp_v2_reg.h},
+ *       vendor/nxp/opensource/driver/nfc/{common.c,i2c_drv.c}
+ *
+ * Safety invariants:
+ *   1. ZERO hardware writes: gmsp_mmio_ro_io intentionally has NO write pointer.
+ *   2. Gunyah EL2 ESR.ISV=1 safe: non-writeback `ldr %w0, [%1]` + `dmb oshld`.
+ *   3. Gunyah hypervisor guard: explicitly rejects [0x80000000, 0x80e00000) and
+ *      cpusys_vm [0x80e00000, 0x81200000) before any mapping or access.
+ *   4. Strict clock/GDSC gating: NEVER touches VideoCC/CamCC without GCC AHB
+ *      clock active; NEVER touches Iris VPU, CPAS, CCI, ICP, or GENI SE blocks
+ *      unless every required parent GDSC (PWR_ON=1, SW_COLLAPSE=0) and branch
+ *      clock (CLK_OFF=0 or valid HWCG+vote) is confirmed active.
+ *   5. Pure freestanding C11/C++14, zero floating point (-mgeneral-regs-only),
+ *      zero heap allocation, zero <stdio.h>.
+ */
+#ifndef GIULIA_MEDIA_SENSORS_PROBE_H
+#define GIULIA_MEDIA_SENSORS_PROBE_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef UINT64_C
+#define UINT64_C(x) x##ULL
+#endif
+
+/* ---- 1. Verified Ace 5 (SM8650) Gunyah & reserved firmware memory spans ---- */
+#define GMSP_GUNYAH_HYP_PHYS           UINT64_C(0x80000000) /* runtime.dts L54 */
+#define GMSP_GUNYAH_HYP_BYTES          0x00e00000u          /* 14 MiB; no-map  */
+#define GMSP_CPUSYS_VM_PHYS            UINT64_C(0x80e00000) /* runtime.dts L60 */
+#define GMSP_CPUSYS_VM_BYTES           0x00400000u          /* 4 MiB; no-map   */
+
+#define GMSP_FW_CAMERA_PHYS            UINT64_C(0x9b300000) /* runtime.dts L237 */
+#define GMSP_FW_CAMERA_BYTES           0x00800000u          /* 8 MiB; PAS 33    */
+#define GMSP_FW_VIDEO_PHYS             UINT64_C(0x9bb00000) /* runtime.dts L243 */
+#define GMSP_FW_VIDEO_BYTES            0x00800000u          /* 8 MiB; PAS 9     */
+#define GMSP_FW_CVP_PHYS               UINT64_C(0x9c300000) /* runtime.dts L249 */
+#define GMSP_FW_CVP_BYTES              0x00700000u          /* 7 MiB; PAS 26    */
+#define GMSP_FW_ADSPSLPI_PHYS          UINT64_C(0x9df00000) /* runtime.dts L273 */
+#define GMSP_FW_ADSPSLPI_BYTES         0x05280000u          /* 82.5 MiB; PAS 1  */
+#define GMSP_FW_MPSS_PHYS              UINT64_C(0x8bc00000) /* runtime.dts L148 */
+#define GMSP_FW_MPSS_BYTES             0x0f400000u          /* 244 MiB; PAS 4   */
+
+#define GMSP_PAS_ADSP                  1u
+#define GMSP_PAS_MPSS                  4u
+#define GMSP_PAS_IRIS_VPU              9u
+#define GMSP_PAS_CVP_EVASS             26u
+#define GMSP_PAS_CAMERA_ICP            33u
+#define GMSP_FW_REGION_COUNT           5u
+
+/* ---- 2. Verified Ace 5 MMIO apertures (runtime.dts & iomem.txt) ---- */
+#define GMSP_GCC_PHYS                  UINT64_C(0x00100000)
+#define GMSP_GCC_BYTES                 0x001f4200u /* L8830 */
+#define GMSP_VIDEOCC_PHYS              UINT64_C(0x0aaf0000)
+#define GMSP_VIDEOCC_BYTES             0x00010000u /* L8867 */
+#define GMSP_IRIS_VPU_PHYS             UINT64_C(0x0aa00000)
+#define GMSP_IRIS_VPU_BYTES            0x000f0000u /* L24549 */
+#define GMSP_CAMCC_PHYS                UINT64_C(0x0ade0000)
+#define GMSP_CAMCC_BYTES               0x00020000u /* L8802 */
+#define GMSP_CAM_CPAS_PHYS             UINT64_C(0x0ac13000)
+#define GMSP_CAM_CPAS_BYTES            0x00001000u /* L33452 */
+#define GMSP_CAM_CCI0_PHYS             UINT64_C(0x0ac15000)
+#define GMSP_CAM_CCI1_PHYS             UINT64_C(0x0ac16000)
+#define GMSP_CAM_CCI2_PHYS             UINT64_C(0x0ac17000)
+#define GMSP_CAM_CCI_BYTES             0x00001000u /* L32717/L32987/L33141 */
+#define GMSP_CAM_ICP_PHYS              UINT64_C(0x0ac01000)
+#define GMSP_CAM_ICP_BYTES             0x00001000u /* L34682 */
+#define GMSP_QUP1_WRAP_PHYS            UINT64_C(0x00ac0000)
+#define GMSP_QUP1_WRAP_BYTES           0x00002000u /* L17124 */
+#define GMSP_NFC_I2C_PHYS              UINT64_C(0x00a80000)
+#define GMSP_NFC_I2C_BYTES             0x00004000u /* L17140 */
+#define GMSP_QUP2_WRAP_PHYS            UINT64_C(0x008c0000)
+#define GMSP_QUP2_WRAP_BYTES           0x00002000u /* L17743 */
+#define GMSP_CAM_I2C3_PHYS             UINT64_C(0x00884000)
+#define GMSP_CAM_I2C3_BYTES            0x00004000u /* L17838 */
+#define GMSP_TLMM_GPIO_PHYS            UINT64_C(0x0f100000)
+#define GMSP_TLMM_GPIO_BYTES           0x00100000u /* stride 0x1000 * 256 */
+#define GMSP_TLMM_STRIDE               0x00001000u
+
+/* ---- 3. Common Qualcomm CBCR / GDSCR / GENI / TLMM bitmasks ---- */
+#define GMSP_CBCR_CLK_ENABLE           (1u << 0)
+#define GMSP_CBCR_HW_CTL               (1u << 1)
+#define GMSP_CBCR_CLK_OFF              (1u << 31)
+#define GMSP_GDSCR_SW_COLLAPSE         (1u << 0)
+#define GMSP_GDSCR_PWR_ON              (1u << 31)
+
+#define GMSP_TLMM_CFG_OFF              0x00u
+#define GMSP_TLMM_IO_OFF               0x04u
+#define GMSP_TLMM_MUX_SHIFT            2u
+#define GMSP_TLMM_MUX_MASK             0x0fu
+#define GMSP_TLMM_OE_BIT               (1u << 9)
+#define GMSP_TLMM_EGPIO_PRESENT_BIT    (1u << 11)
+#define GMSP_TLMM_EGPIO_APPS_BIT       (1u << 12)
+
+/* ---- 4. Verified SM8650 GCC clock offsets (gcc-pineapple.c) ---- */
+#define GMSP_GCC_CAM_AHB_CBCR          0x26004u /* gcc_camera_ahb_clk (ID 0x05) */
+#define GMSP_GCC_CAM_HF_AXI_CBCR       0x26010u /* gcc_camera_hf_axi_clk (0x06) */
+#define GMSP_GCC_CAM_SF_AXI_CBCR       0x2601cu /* gcc_camera_sf_axi_clk (0x07) */
+#define GMSP_GCC_CAM_XO_CBCR           0x26028u /* gcc_camera_xo_clk            */
+
+#define GMSP_GCC_VIDEO_AHB_CBCR        0x32004u /* gcc_video_ahb_clk (ID 0xbb)  */
+#define GMSP_GCC_VIDEO_AXI0_CBCR       0x32018u /* gcc_video_axi0_clk (ID 0xbc) */
+#define GMSP_GCC_VIDEO_AXI1_CBCR       0x32024u /* gcc_video_axi1_clk (ID 0xbd) */
+#define GMSP_GCC_VIDEO_XO_CBCR         0x32030u /* gcc_video_xo_clk             */
+
+#define GMSP_GCC_QUP1_M_AHB_CBCR       0x2313cu /* gcc_qupv3_wrap_1_m_ahb_clk   */
+#define GMSP_GCC_QUP1_S_AHB_CBCR       0x23140u /* gcc_qupv3_wrap_1_s_ahb_clk   */
+#define GMSP_GCC_QUP1_S0_CBCR          0x18004u /* gcc_qupv3_wrap1_s0_clk (NFC) */
+#define GMSP_GCC_QUP1_S0_CMD_RCGR      0x18010u
+#define GMSP_GCC_QUP1_S0_CFG_RCGR      0x18014u
+#define GMSP_GCC_APCS_VOTE1            0x52008u
+#define GMSP_GCC_VOTE1_QUP1_M_AHB      (1u << 20)
+#define GMSP_GCC_VOTE1_QUP1_S_AHB      (1u << 21)
+#define GMSP_GCC_VOTE1_QUP1_S0         (1u << 22)
+
+#define GMSP_GCC_QUP2_M_AHB_CBCR       0x2328cu /* gcc_qupv3_wrap_2_m_ahb_clk   */
+#define GMSP_GCC_QUP2_S_AHB_CBCR       0x23290u /* gcc_qupv3_wrap_2_s_ahb_clk   */
+#define GMSP_GCC_QUP2_S1_CBCR          0x1e13cu /* gcc_qupv3_wrap2_s1_clk (CAM) */
+#define GMSP_GCC_QUP2_S1_CMD_RCGR      0x1e148u
+#define GMSP_GCC_QUP2_S1_CFG_RCGR      0x1e14cu
+#define GMSP_GCC_APCS_VOTE2            0x52010u
+#define GMSP_GCC_VOTE2_QUP2_S_AHB      (1u << 1)
+#define GMSP_GCC_VOTE2_QUP2_M_AHB      (1u << 2)
+#define GMSP_GCC_VOTE2_QUP2_S1         (1u << 5)
+
+/* ---- 5. Verified VideoCC v2 & Iris VPU v3.3 read-only offsets ---- */
+#define GMSP_VIDEOCC_MVS0_CMD_RCGR     0x8000u
+#define GMSP_VIDEOCC_MVS0C_GDSCR       0x804cu /* 0x0aaf804c video_cc_mvs0c_gdsc */
+#define GMSP_VIDEOCC_MVS0C_CBCR        0x8064u /* video_cc_mvs0c_clk             */
+#define GMSP_VIDEOCC_MVS1C_GDSCR       0x8078u /* 0x0aaf8078 video_cc_mvs1c_gdsc */
+#define GMSP_VIDEOCC_MVS0_GDSCR        0x80a4u /* 0x0aaf80a4 video_cc_mvs0_gdsc  */
+#define GMSP_VIDEOCC_MVS0_CBCR         0x80b8u /* video_cc_mvs0_clk              */
+#define GMSP_VIDEOCC_MVS1_GDSCR        0x80ccu /* 0x0aaf80cc video_cc_mvs1_gdsc  */
+
+#define GMSP_IRIS_VCODEC_IDLE_STATUS0  0x000070u /* core mvs0 domain */
+#define GMSP_IRIS_CPU_CS_CTRL_INIT     0x0a0048u /* ctl mvs0c domain */
+#define GMSP_IRIS_CPU_CS_CTRL_STATUS   0x0a004cu
+#define GMSP_IRIS_CPU_CS_QTBL_INFO     0x0a0050u
+#define GMSP_IRIS_WRAP_INTR_STATUS     0x0b000cu
+#define GMSP_IRIS_WRAP_INTR_MASK       0x0b0010u
+#define GMSP_IRIS_WRAP_CPU_NOC_LPI_ST  0x0b0060u
+#define GMSP_IRIS_WRAP_CORE_PWR_ST     0x0b0080u
+#define GMSP_IRIS_WRAP_CORE_CLK_CFG    0x0b0088u
+#define GMSP_IRIS_WRAP_TZ_CPU_STATUS   0x0c0010u
+#define GMSP_IRIS_AON_MVP_NOC_LPI_ST   0x0e0004u
+
+#define GMSP_IRIS_HFI_CTRL_READY       (1u << 0)
+#define GMSP_IRIS_HFI_CTRL_FATAL       (1u << 1)
+#define GMSP_IRIS_HFI_CTRL_PC_READY    (1u << 8)
+#define GMSP_IRIS_HFI_CTRL_VCODEC_IDLE (1u << 30)
+#define GMSP_IRIS_GIC_SPI              174u
+#define GMSP_IRIS_GIC_INTID            206u
+
+/* ---- 6. Verified CamCC v2 & Titan 880 Camera read-only offsets ---- */
+#define GMSP_CAMCC_BPS_GDSCR           0x10004u /* 0x0adf0004 */
+#define GMSP_CAMCC_IPE0_GDSCR          0x10080u /* 0x0adf0080 */
+#define GMSP_CAMCC_IFE0_GDSCR          0x11004u /* 0x0adf1004 */
+#define GMSP_CAMCC_IFE1_GDSCR          0x12004u /* 0x0adf2004 */
+#define GMSP_CAMCC_IFE2_GDSCR          0x12054u /* 0x0adf2054 */
+#define GMSP_CAMCC_ICP_CLK_CBCR        0x131bcu /* cam_cc_icp_clk           */
+#define GMSP_CAMCC_ICP_AHB_CBCR        0x131c8u /* cam_cc_icp_ahb_clk       */
+#define GMSP_CAMCC_CCI0_CBCR           0x131e4u /* cam_cc_cci_0_clk         */
+#define GMSP_CAMCC_CCI1_CBCR           0x13200u /* cam_cc_cci_1_clk         */
+#define GMSP_CAMCC_CCI2_CBCR           0x1321cu /* cam_cc_cci_2_clk         */
+#define GMSP_CAMCC_CPAS_AHB_CBCR       0x13220u /* cam_cc_cpas_ahb_clk      */
+#define GMSP_CAMCC_CPAS_FAST_AHB_CBCR  0x1322cu /* cam_cc_cpas_fast_ahb_clk */
+#define GMSP_CAMCC_CAMNOC_RT_CBCR      0x13274u /* cam_cc_camnoc_axi_rt_clk */
+#define GMSP_CAMCC_TITAN_TOP_GDSCR     0x132bcu /* 0x0adf32bc               */
+#define GMSP_CAMCC_CORE_AHB_CBCR       0x132d0u /* cam_cc_core_ahb_clk      */
+
+#define GMSP_CAM_CPAS_CAM_VERSION      0x000u /* cam_cpastop_hw.c:402 */
+#define GMSP_CAM_CPAS_CPAS_VERSION     0x004u /* cam_cpastop_hw.c:410 */
+#define GMSP_CAM_CCI_HW_VERSION        0x000u /* cam_cci_hwreg.h:10   */
+#define GMSP_CAM_CCI_M0_STATUS         0x114u /* cam_cci_hwreg.h:24   */
+#define GMSP_CAM_CCI_M1_STATUS         0x214u /* cam_cci_hwreg.h:34   */
+#define GMSP_CAM_ICP_SYS_STATUS        0x00cu /* cam_icp_v2_reg.h:29  */
+#define GMSP_CAM_ICP_DBG_STATUS        0x0c0u /* cam_icp_v2_reg.h:22  */
+#define GMSP_CAM_ICP_STANDBYWFI_BIT    (1u << 7)
+#define GMSP_CAM_ICP_EN_CPU_BIT        (1u << 9)
+
+/* Verified Ace 5 4-camera MCLK & RESET TLMM GPIOs (runtime.dts). */
+#define GMSP_CAM_SENSOR_COUNT          4u
+#define GMSP_CAM0_GPIO_MCLK1           101u /* Rear Main (IMX906 + OIS)  */
+#define GMSP_CAM0_GPIO_RST1            82u
+#define GMSP_CAM1_GPIO_MCLK2           102u /* Rear Ultrawide (IMX355)   */
+#define GMSP_CAM1_GPIO_RST2            14u
+#define GMSP_CAM2_GPIO_MCLK0           100u /* Rear Macro (OV02B)        */
+#define GMSP_CAM2_GPIO_RST5            110u
+#define GMSP_CAM3_GPIO_MCLK4           104u /* Front Selfie (IMX480 AON) */
+#define GMSP_CAM3_GPIO_RST4            7u
+#define GMSP_CAM3_GPIO_SDA             4u   /* qup2_se1_l0 (mux 1)       */
+#define GMSP_CAM3_GPIO_SCL             5u   /* qup2_se1_l1 (mux 1)       */
+#define GMSP_CAM3_I2C_ADDR             0x20u
+#define GMSP_CAM3_EEPROM_ADDR          0x54u
+#define GMSP_CAM3_I2C_MUX              1u
+
+/* ---- 7. Verified Ace 5 NXP SN220T NFC & GENI SE read-only offsets ---- */
+#define GMSP_NFC_I2C_ADDR              0x28u /* runtime.dts L17159 */
+#define GMSP_NFC_I2C_FREQ_HZ           400000u
+#define GMSP_NFC_GIC_SPI               353u
+#define GMSP_NFC_GIC_INTID             385u
+#define GMSP_NFC_GPIO_SDA              32u  /* qup1_se0_l0 (mux 1) */
+#define GMSP_NFC_GPIO_SCL              33u  /* qup1_se0_l1 (mux 1) */
+#define GMSP_NFC_GPIO_VEN              34u  /* qcom,sn-ven         */
+#define GMSP_NFC_GPIO_CLKREQ           35u  /* qcom,sn-clkreq      */
+#define GMSP_NFC_GPIO_IRQ              75u  /* qcom,sn-irq         */
+#define GMSP_NFC_GPIO_VBAT             177u /* nxp,sn-vbat (0xb1)  */
+#define GMSP_NFC_I2C_MUX               1u
+
+#define GMSP_QUPV3_HW_VER_REG          0x004u
+#define GMSP_GENI_STATUS               0x040u
+#define GMSP_GENI_SER_M_CLK_CFG        0x048u
+#define GMSP_GENI_IF_DISABLE_RO        0x064u
+#define GMSP_GENI_FW_REV_RO            0x068u
+#define GMSP_GENI_DMA_MODE_EN          0x258u
+#define GMSP_GENI_IOS                  0x908u
+#define GMSP_GENI_DMA_TX_LEN           0xc3cu
+#define GMSP_GENI_DMA_RX_LEN           0xd3cu
+#define GMSP_GENI_DMA_DEBUG0           0xe40u
+
+#define GMSP_GENI_STATUS_ACTIVE        0x00001001u
+#define GMSP_GENI_PROTO_SHFT           8u
+#define GMSP_GENI_PROTO_MASK           0xffu
+#define GMSP_GENI_PROTO_I2C            3u
+#define GMSP_GENI_IOS_IDLE_HIGH        0x3u
+#define GMSP_GENI_DMA_ACTIVE_MASK      0x3u
+
+/* NFC I2C probe readiness gate bitmask. */
+#define GMSP_NFC_GATE_OK               0u
+#define GMSP_NFC_GATE_NOT_PROBED       (1u << 0)
+#define GMSP_NFC_GATE_CLOCK_OFF        (1u << 1)
+#define GMSP_NFC_GATE_NOT_I2C          (1u << 2)
+#define GMSP_NFC_GATE_BUS_BUSY         (1u << 3)
+#define GMSP_NFC_GATE_LINES_LOW        (1u << 4)
+#define GMSP_NFC_GATE_PINMUX_BAD       (1u << 5)
+#define GMSP_NFC_GATE_VEN_LOW          (1u << 6)
+
+/* MMIO aperture IDs. */
+enum gmsp_mmio_space {
+    GMSP_SPACE_GCC       = 0u,
+    GMSP_SPACE_VIDEOCC   = 1u,
+    GMSP_SPACE_IRIS_VPU  = 2u,
+    GMSP_SPACE_CAMCC     = 3u,
+    GMSP_SPACE_CAM_CPAS  = 4u,
+    GMSP_SPACE_CAM_CCI0  = 5u,
+    GMSP_SPACE_CAM_CCI1  = 6u,
+    GMSP_SPACE_CAM_CCI2  = 7u,
+    GMSP_SPACE_CAM_ICP   = 8u,
+    GMSP_SPACE_QUP1_WRAP = 9u,
+    GMSP_SPACE_NFC_I2C   = 10u,
+    GMSP_SPACE_QUP2_WRAP = 11u,
+    GMSP_SPACE_CAM_I2C3  = 12u,
+    GMSP_SPACE_TLMM      = 13u,
+    GMSP_SPACE_COUNT     = 14u
+};
+
+/* Error codes (all negative; 0 = OK). */
+enum gmsp_error {
+    GMSP_OK            = 0,
+    GMSP_E_ARG         = -1,
+    GMSP_E_HYP_OVERLAP = -2,
+    GMSP_E_BOUNDS      = -3,
+    GMSP_E_IO          = -4,
+    GMSP_E_CLOCK_OFF   = -5,
+    GMSP_E_GDSC_OFF    = -6
+};
+
+/* Probe progress stages (used as uint32_t in structs for -Wcovered-switch-default). */
+#define GMSP_STAGE_INIT        0u
+#define GMSP_STAGE_GCC_OFF     1u
+#define GMSP_STAGE_GDSC_OFF    2u
+#define GMSP_STAGE_CLK_OFF     3u
+#define GMSP_STAGE_PARTIAL     4u
+#define GMSP_STAGE_PROBED      5u
+#define GMSP_STAGE_IO_ERROR    6u
+
+struct gmsp_aperture_info {
+    const char *name;
+    uint64_t phys;
+    uint32_t bytes;
+    uint32_t space;
+};
+
+struct gmsp_fw_region_info {
+    const char *name;
+    uint64_t phys;
+    uint32_t bytes;
+    uint32_t pas_id;
+};
+
+/* Strictly read-only MMIO callback table: intentionally has NO write pointer. */
+struct gmsp_mmio_ro_io {
+    void *cookie;
+    int (*read32)(void *cookie, unsigned space, uint32_t offset, uint32_t *value);
+};
+
+struct gmsp_gpio_snap {
+    uint32_t cfg;
+    uint32_t io;
+    uint8_t gpio;
+    uint8_t func_sel;
+    uint8_t oe;
+    uint8_t in_level;
+    uint8_t out_level;
+    uint8_t egpio_present;
+    uint8_t egpio_apps;
+    uint8_t valid;
+};
+
+struct gmsp_iris_report {
+    uint32_t stage;
+    int32_t result;
+    uint32_t gcc_video_ahb;
+    uint32_t gcc_video_xo;
+    uint32_t gcc_video_axi0;
+    uint32_t gcc_video_axi1;
+    uint32_t mvs0c_gdscr;
+    uint32_t mvs0c_cbcr;
+    uint32_t mvs0_gdscr;
+    uint32_t mvs0_cbcr;
+    uint32_t mvs0_cmd_rcgr;
+    uint32_t mvs1c_gdscr;
+    uint32_t mvs1_gdscr;
+    uint32_t ctrl_init;
+    uint32_t ctrl_status;
+    uint32_t qtbl_info;
+    uint32_t wrap_intr_status;
+    uint32_t wrap_intr_mask;
+    uint32_t wrap_cpu_noc_lpi;
+    uint32_t wrap_core_pwr_status;
+    uint32_t wrap_core_clk_cfg;
+    uint32_t wrap_tz_cpu_status;
+    uint32_t aon_mvp_noc_lpi;
+    uint32_t vcodec_idle_status0;
+    uint8_t gcc_ahb_on;
+    uint8_t gcc_axi0_on;
+    uint8_t videocc_probed;
+    uint8_t mvs0c_gdsc_on;
+    uint8_t mvs0c_clk_on;
+    uint8_t mvs0_gdsc_on;
+    uint8_t mvs0_clk_on;
+    uint8_t ctl_probed;
+    uint8_t core_probed;
+    uint8_t fw_ready;
+    uint8_t fw_fatal;
+    uint8_t cpu_wfi;
+};
+
+struct gmsp_cci_snap {
+    uint32_t cbcr;
+    uint32_t hw_version;
+    uint32_t m0_status;
+    uint32_t m1_status;
+    uint8_t clk_on;
+    uint8_t probed;
+    uint8_t _pad[2];
+};
+
+struct gmsp_geni_i2c_snap {
+    uint32_t stage;
+    int32_t result;
+    uint32_t gcc_m_ahb;
+    uint32_t gcc_s_ahb;
+    uint32_t gcc_se_clk;
+    uint32_t gcc_vote;
+    uint32_t qup_hw_ver;
+    uint32_t geni_status;
+    uint32_t geni_ser_m_clk;
+    uint32_t geni_if_disable;
+    uint32_t geni_fw_rev;
+    uint32_t geni_dma_mode;
+    uint32_t geni_ios;
+    uint32_t geni_dma_tx_len;
+    uint32_t geni_dma_rx_len;
+    uint32_t geni_dma_debug0;
+    uint8_t m_ahb_on;
+    uint8_t s_ahb_on;
+    uint8_t se_clk_on;
+    uint8_t clocks_ok;
+    uint8_t proto;
+    uint8_t proto_is_i2c;
+    uint8_t bus_idle;
+    uint8_t lines_idle_high;
+    uint8_t fifo_enabled;
+    uint8_t _pad[3];
+};
+
+struct gmsp_camera_report {
+    uint32_t stage;
+    int32_t result;
+    uint32_t gcc_cam_ahb;
+    uint32_t gcc_cam_xo;
+    uint32_t gcc_cam_hf_axi;
+    uint32_t gcc_cam_sf_axi;
+    uint32_t titan_top_gdscr;
+    uint32_t bps_gdscr;
+    uint32_t ipe0_gdscr;
+    uint32_t ife0_gdscr;
+    uint32_t ife1_gdscr;
+    uint32_t ife2_gdscr;
+    uint32_t cpas_ahb_cbcr;
+    uint32_t core_ahb_cbcr;
+    uint32_t cpas_fast_ahb_cbcr;
+    uint32_t camnoc_rt_cbcr;
+    uint32_t icp_ahb_cbcr;
+    uint32_t icp_clk_cbcr;
+    uint32_t cam_version;
+    uint32_t cpas_version;
+    uint32_t icp_sys_status;
+    uint32_t icp_dbg_status;
+    struct gmsp_cci_snap cci[3];
+    struct gmsp_geni_i2c_snap front_i2c3;
+    struct gmsp_gpio_snap sensor_mclk[GMSP_CAM_SENSOR_COUNT];
+    struct gmsp_gpio_snap sensor_rst[GMSP_CAM_SENSOR_COUNT];
+    struct gmsp_gpio_snap front_sda;
+    struct gmsp_gpio_snap front_scl;
+    uint16_t cpas_minor;
+    uint16_t cpas_incr;
+    uint8_t gcc_ahb_on;
+    uint8_t camcc_probed;
+    uint8_t titan_gdsc_on;
+    uint8_t cpas_clks_on;
+    uint8_t cpas_probed;
+    uint8_t icp_clks_on;
+    uint8_t icp_probed;
+    uint8_t icp_standby_wfi;
+    uint8_t icp_cpu_enabled;
+    uint8_t cam_major;
+    uint8_t cam_minor;
+    uint8_t cam_incr;
+    uint8_t cpas_major;
+    uint8_t _pad[3];
+};
+
+struct gmsp_nfc_report {
+    struct gmsp_geni_i2c_snap geni;
+    struct gmsp_gpio_snap pin_sda;
+    struct gmsp_gpio_snap pin_scl;
+    struct gmsp_gpio_snap pin_ven;
+    struct gmsp_gpio_snap pin_clkreq;
+    struct gmsp_gpio_snap pin_irq;
+    struct gmsp_gpio_snap pin_vbat;
+    uint32_t i2c_gate_mask;
+    uint8_t ven_high;
+    uint8_t irq_high;
+    uint8_t clkreq_high;
+    uint8_t vbat_high;
+};
+
+struct gmsp_report {
+    struct gmsp_iris_report iris;
+    struct gmsp_camera_report camera;
+    struct gmsp_nfc_report nfc;
+    uint32_t mmio_reads;
+    uint32_t mmio_writes; /* invariant: ALWAYS 0 */
+};
+
+#if defined(__aarch64__) && !defined(GMSP_HOST_TEST)
+/* Gunyah EL2-safe non-writeback 32-bit MMIO read (ESR.ISV=1). Strictly RO. */
+static inline uint32_t gmsp_aarch64_mmio_read32(uintptr_t base, uint32_t offset)
+{
+    uintptr_t addr = base + (uintptr_t)offset;
+    uint32_t v;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+    __asm__ volatile("dmb oshld" ::: "memory");
+    return v;
+}
+#endif
+
+static inline void gmsp_zero(void *ptr, size_t bytes)
+{
+    uint8_t *p = (uint8_t *)ptr;
+    for (size_t i = 0u; i < bytes; i++) {
+        p[i] = 0u;
+    }
+}
+
+static inline const struct gmsp_aperture_info *gmsp_aperture_desc(unsigned space)
+{
+    static const struct gmsp_aperture_info table[GMSP_SPACE_COUNT] = {
+        { "gcc",       GMSP_GCC_PHYS,       GMSP_GCC_BYTES,       GMSP_SPACE_GCC       },
+        { "videocc",   GMSP_VIDEOCC_PHYS,   GMSP_VIDEOCC_BYTES,   GMSP_SPACE_VIDEOCC   },
+        { "iris_vpu",  GMSP_IRIS_VPU_PHYS,  GMSP_IRIS_VPU_BYTES,  GMSP_SPACE_IRIS_VPU  },
+        { "camcc",     GMSP_CAMCC_PHYS,     GMSP_CAMCC_BYTES,     GMSP_SPACE_CAMCC     },
+        { "cam_cpas",  GMSP_CAM_CPAS_PHYS,  GMSP_CAM_CPAS_BYTES,  GMSP_SPACE_CAM_CPAS  },
+        { "cam_cci0",  GMSP_CAM_CCI0_PHYS,  GMSP_CAM_CCI_BYTES,   GMSP_SPACE_CAM_CCI0  },
+        { "cam_cci1",  GMSP_CAM_CCI1_PHYS,  GMSP_CAM_CCI_BYTES,   GMSP_SPACE_CAM_CCI1  },
+        { "cam_cci2",  GMSP_CAM_CCI2_PHYS,  GMSP_CAM_CCI_BYTES,   GMSP_SPACE_CAM_CCI2  },
+        { "cam_icp",   GMSP_CAM_ICP_PHYS,   GMSP_CAM_ICP_BYTES,   GMSP_SPACE_CAM_ICP   },
+        { "qup1_wrap", GMSP_QUP1_WRAP_PHYS, GMSP_QUP1_WRAP_BYTES, GMSP_SPACE_QUP1_WRAP },
+        { "nfc_i2c",   GMSP_NFC_I2C_PHYS,   GMSP_NFC_I2C_BYTES,   GMSP_SPACE_NFC_I2C   },
+        { "qup2_wrap", GMSP_QUP2_WRAP_PHYS, GMSP_QUP2_WRAP_BYTES, GMSP_SPACE_QUP2_WRAP },
+        { "cam_i2c3",  GMSP_CAM_I2C3_PHYS,  GMSP_CAM_I2C3_BYTES,  GMSP_SPACE_CAM_I2C3  },
+        { "tlmm",      GMSP_TLMM_GPIO_PHYS, GMSP_TLMM_GPIO_BYTES, GMSP_SPACE_TLMM      }
+    };
+    if (space >= GMSP_SPACE_COUNT) {
+        return NULL;
+    }
+    return &table[space];
+}
+
+static inline const struct gmsp_fw_region_info *gmsp_fw_region_desc(unsigned index)
+{
+    static const struct gmsp_fw_region_info table[GMSP_FW_REGION_COUNT] = {
+        { "video_mem",    GMSP_FW_VIDEO_PHYS,    GMSP_FW_VIDEO_BYTES,    GMSP_PAS_IRIS_VPU   },
+        { "camera_mem",   GMSP_FW_CAMERA_PHYS,   GMSP_FW_CAMERA_BYTES,   GMSP_PAS_CAMERA_ICP },
+        { "cvp_mem",      GMSP_FW_CVP_PHYS,      GMSP_FW_CVP_BYTES,      GMSP_PAS_CVP_EVASS  },
+        { "adspslpi_mem", GMSP_FW_ADSPSLPI_PHYS, GMSP_FW_ADSPSLPI_BYTES, GMSP_PAS_ADSP       },
+        { "mpss_mem",     GMSP_FW_MPSS_PHYS,     GMSP_FW_MPSS_BYTES,     GMSP_PAS_MPSS       }
+    };
+    if (index >= GMSP_FW_REGION_COUNT) {
+        return NULL;
+    }
+    return &table[index];
+}
+
+static inline int gmsp_spans_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
+{
+    if (!an || !bn) {
+        return 0;
+    }
+    return a < b + bn && b < a + an;
+}
+
+/* Validate any physical aperture or firmware span before mapping/touching it.
+ * Explicitly rejects overlap with SM8650 Gunyah hyp RAM [0x80000000, 0x80e00000)
+ * and cpusys_vm [0x80e00000, 0x81200000). */
+static inline int gmsp_validate_phys_span(uint64_t phys, uint32_t bytes)
+{
+    if (!phys || bytes == 0u || (phys & UINT64_C(0xfff)) != UINT64_C(0)) {
+        return GMSP_E_ARG;
+    }
+    if (phys > (~UINT64_C(0)) - (uint64_t)bytes) {
+        return GMSP_E_ARG;
+    }
+    if (gmsp_spans_overlap(phys, (uint64_t)bytes, GMSP_GUNYAH_HYP_PHYS,
+                           (uint64_t)GMSP_GUNYAH_HYP_BYTES) ||
+        gmsp_spans_overlap(phys, (uint64_t)bytes, GMSP_CPUSYS_VM_PHYS,
+                           (uint64_t)GMSP_CPUSYS_VM_BYTES)) {
+        return GMSP_E_HYP_OVERLAP;
+    }
+    return GMSP_OK;
+}
+
+/* Validate 32-bit aligned offset inside a known Ace 5 MMIO window. */
+static inline int gmsp_validate_mmio_access(unsigned space, uint32_t offset)
+{
+    const struct gmsp_aperture_info *info = gmsp_aperture_desc(space);
+    int span_rc;
+    if (!info) {
+        return GMSP_E_BOUNDS;
+    }
+    span_rc = gmsp_validate_phys_span(info->phys, info->bytes);
+    if (span_rc != GMSP_OK) {
+        return span_rc;
+    }
+    if ((offset & 3u) != 0u || info->bytes < 4u || offset > info->bytes - 4u) {
+        return GMSP_E_BOUNDS;
+    }
+    return GMSP_OK;
+}
+
+/* Internal bounds-checked strictly read-only MMIO read wrapper. */
+static inline int gmsp_read32_ro(const struct gmsp_mmio_ro_io *io,
+    unsigned space, uint32_t offset, uint32_t *val_out, uint32_t *read_counter)
+{
+    int rc;
+    uint32_t v = 0xffffffffu;
+    if (!io || !io->read32 || !val_out) {
+        return GMSP_E_ARG;
+    }
+    rc = gmsp_validate_mmio_access(space, offset);
+    if (rc != GMSP_OK) {
+        return rc;
+    }
+    if (io->read32(io->cookie, space, offset, &v) != 0) {
+        return GMSP_E_IO;
+    }
+    if (read_counter) {
+        (*read_counter)++;
+    }
+    *val_out = v;
+    return GMSP_OK;
+}
+
+static inline uint8_t gmsp_cbcr_is_on(uint32_t cbcr)
+{
+    if (cbcr == 0xffffffffu) {
+        return 0u;
+    }
+    return (uint8_t)((cbcr & GMSP_CBCR_CLK_OFF) == 0u);
+}
+
+static inline uint8_t gmsp_cbcr_hwcg_or_on(uint32_t cbcr, uint32_t vote, uint32_t vote_bit)
+{
+    if (cbcr == 0xffffffffu) {
+        return 0u;
+    }
+    if ((cbcr & GMSP_CBCR_CLK_OFF) == 0u) {
+        return 1u;
+    }
+    if (vote != 0xffffffffu && (cbcr & GMSP_CBCR_HW_CTL) != 0u && (vote & vote_bit) != 0u) {
+        return 1u;
+    }
+    return 0u;
+}
+
+static inline uint8_t gmsp_cbcr_axi_is_on(uint32_t cbcr)
+{
+    if (cbcr == 0xffffffffu) {
+        return 0u;
+    }
+    if ((cbcr & GMSP_CBCR_CLK_OFF) == 0u) {
+        return 1u;
+    }
+    /* HW-gated AXI branches (BRANCH_HALT_SKIP + HWCG bit1) report on when
+     * both CLK_ENABLE(bit0) and HW_CTL(bit1) are asserted. */
+    return (uint8_t)(((cbcr & GMSP_CBCR_CLK_ENABLE) != 0u) &&
+                     ((cbcr & GMSP_CBCR_HW_CTL) != 0u));
+}
+
+static inline uint8_t gmsp_gdscr_is_on(uint32_t gdscr)
+{
+    if (gdscr == 0xffffffffu) {
+        return 0u;
+    }
+    return (uint8_t)(((gdscr & GMSP_GDSCR_PWR_ON) != 0u) &&
+                     ((gdscr & GMSP_GDSCR_SW_COLLAPSE) == 0u));
+}
+
+static inline void gmsp_read_tlmm_pin_ro(const struct gmsp_mmio_ro_io *io,
+    uint8_t gpio, struct gmsp_gpio_snap *snap, uint32_t *read_counter)
+{
+    uint32_t base_off = (uint32_t)gpio * GMSP_TLMM_STRIDE;
+    uint32_t cfg = 0xffffffffu;
+    uint32_t io_v = 0xffffffffu;
+    gmsp_zero(snap, sizeof(*snap));
+    snap->gpio = gpio;
+    if (gmsp_read32_ro(io, GMSP_SPACE_TLMM, base_off + GMSP_TLMM_CFG_OFF, &cfg, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_TLMM, base_off + GMSP_TLMM_IO_OFF, &io_v, read_counter) != GMSP_OK) {
+        return;
+    }
+    if (cfg == 0xffffffffu || io_v == 0xffffffffu) {
+        return;
+    }
+    snap->cfg = cfg;
+    snap->io = io_v;
+    snap->func_sel = (uint8_t)((cfg >> GMSP_TLMM_MUX_SHIFT) & GMSP_TLMM_MUX_MASK);
+    snap->oe = (uint8_t)((cfg & GMSP_TLMM_OE_BIT) != 0u);
+    snap->in_level = (uint8_t)(io_v & 1u);
+    snap->out_level = (uint8_t)((io_v >> 1) & 1u);
+    snap->egpio_present = (uint8_t)((cfg & GMSP_TLMM_EGPIO_PRESENT_BIT) != 0u);
+    snap->egpio_apps = (uint8_t)((cfg & GMSP_TLMM_EGPIO_APPS_BIT) != 0u);
+    snap->valid = 1u;
+}
+
+/* ---- 8. Probe 1: Iris VPU v3.3 (0x0aa00000) & VideoCC v2 (0x0aaf0000) ---- */
+static inline int gmsp_probe_iris_vpu_ro(const struct gmsp_mmio_ro_io *io,
+    struct gmsp_iris_report *out, uint32_t *read_counter)
+{
+    if (!out) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(out, sizeof(*out));
+    out->stage = GMSP_STAGE_INIT;
+    if (!io || !io->read32) {
+        out->result = GMSP_E_ARG;
+        return GMSP_E_ARG;
+    }
+
+    /* Step 1: GCC video interface and AXI clocks (always safe on GCC 0x100000). */
+    if (gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR, &out->gcc_video_ahb, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR, &out->gcc_video_xo, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR, &out->gcc_video_axi0, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI1_CBCR, &out->gcc_video_axi1, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    out->gcc_ahb_on = gmsp_cbcr_is_on(out->gcc_video_ahb);
+    out->gcc_axi0_on = gmsp_cbcr_axi_is_on(out->gcc_video_axi0);
+    if (!out->gcc_ahb_on) {
+        out->stage = GMSP_STAGE_GCC_OFF;
+        out->result = GMSP_E_CLOCK_OFF;
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    /* Step 2: VideoCC v2 (0x0aaf0000) GDSCs & CBCRs (gated on gcc_video_ahb). */
+    if (gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &out->mvs0c_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &out->mvs0c_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &out->mvs0_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &out->mvs0_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CMD_RCGR, &out->mvs0_cmd_rcgr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS1C_GDSCR, &out->mvs1c_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS1_GDSCR, &out->mvs1_gdscr, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    if (out->mvs0c_gdscr == 0xffffffffu || out->mvs0_gdscr == 0xffffffffu) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    out->videocc_probed = 1u;
+    out->mvs0c_gdsc_on = gmsp_gdscr_is_on(out->mvs0c_gdscr);
+    out->mvs0c_clk_on = gmsp_cbcr_is_on(out->mvs0c_cbcr);
+    out->mvs0_gdsc_on = gmsp_gdscr_is_on(out->mvs0_gdscr);
+    out->mvs0_clk_on = gmsp_cbcr_axi_is_on(out->mvs0_cbcr);
+
+    /* Step 3: Gate Iris VPU controller aperture on mvs0c GDSC + mvs0c clk + AXI0. */
+    if (!out->mvs0c_gdsc_on) {
+        out->stage = GMSP_STAGE_GDSC_OFF;
+        out->result = GMSP_E_GDSC_OFF;
+        return GMSP_E_GDSC_OFF;
+    }
+    if (!out->mvs0c_clk_on || !out->gcc_axi0_on) {
+        out->stage = GMSP_STAGE_CLK_OFF;
+        out->result = GMSP_E_CLOCK_OFF;
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    if (gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_CPU_CS_CTRL_INIT, &out->ctrl_init, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_CPU_CS_CTRL_STATUS, &out->ctrl_status, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_CPU_CS_QTBL_INFO, &out->qtbl_info, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_INTR_STATUS, &out->wrap_intr_status, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_INTR_MASK, &out->wrap_intr_mask, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_CPU_NOC_LPI_ST, &out->wrap_cpu_noc_lpi, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_CORE_PWR_ST, &out->wrap_core_pwr_status, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_CORE_CLK_CFG, &out->wrap_core_clk_cfg, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_TZ_CPU_STATUS, &out->wrap_tz_cpu_status, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_AON_MVP_NOC_LPI_ST, &out->aon_mvp_noc_lpi, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    if (out->ctrl_status == 0xffffffffu || out->wrap_tz_cpu_status == 0xffffffffu) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    out->ctl_probed = 1u;
+    out->fw_ready = (uint8_t)((out->ctrl_status & GMSP_IRIS_HFI_CTRL_READY) != 0u);
+    out->fw_fatal = (uint8_t)((out->ctrl_status & GMSP_IRIS_HFI_CTRL_FATAL) != 0u);
+    out->cpu_wfi = (uint8_t)((out->wrap_tz_cpu_status & 1u) != 0u);
+
+    /* Step 4: Core codec block (VCODEC_SS_IDLE_STATUS0) ONLY if mvs0 GDSC + clk active. */
+    if (out->mvs0_gdsc_on && out->mvs0_clk_on) {
+        if (gmsp_read32_ro(io, GMSP_SPACE_IRIS_VPU, GMSP_IRIS_VCODEC_IDLE_STATUS0,
+                           &out->vcodec_idle_status0, read_counter) != GMSP_OK ||
+            out->vcodec_idle_status0 == 0xffffffffu) {
+            out->stage = GMSP_STAGE_IO_ERROR;
+            out->result = GMSP_E_IO;
+            return GMSP_E_IO;
+        }
+        out->core_probed = 1u;
+        out->stage = GMSP_STAGE_PROBED;
+    } else {
+        out->stage = GMSP_STAGE_PARTIAL;
+    }
+    out->result = GMSP_OK;
+    return GMSP_OK;
+}
+
+/* ---- 9. Shared clock-gated QUPv3 GENI I2C read-only inspector ---- */
+static inline int gmsp_probe_geni_i2c_ro(const struct gmsp_mmio_ro_io *io,
+    uint32_t m_ahb_off, uint32_t s_ahb_off, uint32_t se_cbcr_off,
+    uint32_t vote_off, uint32_t m_vote_bit, uint32_t s_vote_bit, uint32_t se_vote_bit,
+    unsigned wrap_space, unsigned se_space,
+    struct gmsp_geni_i2c_snap *out, uint32_t *read_counter)
+{
+    if (!out) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(out, sizeof(*out));
+    out->stage = GMSP_STAGE_INIT;
+    if (!io || !io->read32) {
+        out->result = GMSP_E_ARG;
+        return GMSP_E_ARG;
+    }
+
+    if (gmsp_read32_ro(io, GMSP_SPACE_GCC, m_ahb_off, &out->gcc_m_ahb, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, s_ahb_off, &out->gcc_s_ahb, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, se_cbcr_off, &out->gcc_se_clk, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, vote_off, &out->gcc_vote, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+
+    out->m_ahb_on = gmsp_cbcr_hwcg_or_on(out->gcc_m_ahb, out->gcc_vote, m_vote_bit);
+    out->s_ahb_on = gmsp_cbcr_hwcg_or_on(out->gcc_s_ahb, out->gcc_vote, s_vote_bit);
+    out->se_clk_on = gmsp_cbcr_hwcg_or_on(out->gcc_se_clk, out->gcc_vote, se_vote_bit);
+    out->clocks_ok = (uint8_t)(out->m_ahb_on && out->s_ahb_on && out->se_clk_on);
+    if (!out->clocks_ok) {
+        out->stage = GMSP_STAGE_CLK_OFF;
+        out->result = GMSP_E_CLOCK_OFF;
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    if (gmsp_read32_ro(io, wrap_space, GMSP_QUPV3_HW_VER_REG, &out->qup_hw_ver, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_STATUS, &out->geni_status, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_SER_M_CLK_CFG, &out->geni_ser_m_clk, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_IF_DISABLE_RO, &out->geni_if_disable, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_FW_REV_RO, &out->geni_fw_rev, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_DMA_MODE_EN, &out->geni_dma_mode, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_IOS, &out->geni_ios, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_DMA_TX_LEN, &out->geni_dma_tx_len, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_DMA_RX_LEN, &out->geni_dma_rx_len, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, se_space, GMSP_GENI_DMA_DEBUG0, &out->geni_dma_debug0, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    if (out->geni_status == 0xffffffffu || out->geni_fw_rev == 0xffffffffu ||
+        out->geni_dma_debug0 == 0xffffffffu) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+
+    out->proto = (uint8_t)((out->geni_fw_rev >> GMSP_GENI_PROTO_SHFT) & GMSP_GENI_PROTO_MASK);
+    out->proto_is_i2c = (uint8_t)(out->proto == GMSP_GENI_PROTO_I2C);
+    out->bus_idle = (uint8_t)(!(out->geni_status & GMSP_GENI_STATUS_ACTIVE) &&
+                              !(out->geni_dma_debug0 & GMSP_GENI_DMA_ACTIVE_MASK) &&
+                              out->geni_dma_tx_len == 0u &&
+                              out->geni_dma_rx_len == 0u);
+    out->lines_idle_high = (uint8_t)((out->geni_ios & GMSP_GENI_IOS_IDLE_HIGH) ==
+                                     GMSP_GENI_IOS_IDLE_HIGH);
+    out->fifo_enabled = (uint8_t)((out->geni_if_disable & 1u) == 0u);
+    out->stage = GMSP_STAGE_PROBED;
+    out->result = GMSP_OK;
+    return GMSP_OK;
+}
+
+/* ---- 10. Probe 2: CamCC v2 (0x0ade0000) & Spectra/Titan 880 Camera ISP ---- */
+static inline int gmsp_probe_camera_ro(const struct gmsp_mmio_ro_io *io,
+    struct gmsp_camera_report *out, uint32_t *read_counter)
+{
+    static const uint8_t mclk_gpios[GMSP_CAM_SENSOR_COUNT] = {
+        GMSP_CAM0_GPIO_MCLK1, GMSP_CAM1_GPIO_MCLK2,
+        GMSP_CAM2_GPIO_MCLK0, GMSP_CAM3_GPIO_MCLK4
+    };
+    static const uint8_t rst_gpios[GMSP_CAM_SENSOR_COUNT] = {
+        GMSP_CAM0_GPIO_RST1, GMSP_CAM1_GPIO_RST2,
+        GMSP_CAM2_GPIO_RST5, GMSP_CAM3_GPIO_RST4
+    };
+    static const uint32_t cci_cbcrs[3] = {
+        GMSP_CAMCC_CCI0_CBCR, GMSP_CAMCC_CCI1_CBCR, GMSP_CAMCC_CCI2_CBCR
+    };
+    static const unsigned cci_spaces[3] = {
+        GMSP_SPACE_CAM_CCI0, GMSP_SPACE_CAM_CCI1, GMSP_SPACE_CAM_CCI2
+    };
+
+    if (!out) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(out, sizeof(*out));
+    out->stage = GMSP_STAGE_INIT;
+    if (!io || !io->read32) {
+        out->result = GMSP_E_ARG;
+        return GMSP_E_ARG;
+    }
+
+    /* TLMM camera MCLK/RESET & front-cam I2C pins are independent of CamCC. */
+    for (unsigned i = 0u; i < GMSP_CAM_SENSOR_COUNT; i++) {
+        gmsp_read_tlmm_pin_ro(io, mclk_gpios[i], &out->sensor_mclk[i], read_counter);
+        gmsp_read_tlmm_pin_ro(io, rst_gpios[i], &out->sensor_rst[i], read_counter);
+    }
+    gmsp_read_tlmm_pin_ro(io, GMSP_CAM3_GPIO_SDA, &out->front_sda, read_counter);
+    gmsp_read_tlmm_pin_ro(io, GMSP_CAM3_GPIO_SCL, &out->front_scl, read_counter);
+
+    /* Front selfie camera QUPv3_2 SE1 I2C (0x00884000) clock-gated probe. */
+    (void)gmsp_probe_geni_i2c_ro(io,
+        GMSP_GCC_QUP2_M_AHB_CBCR, GMSP_GCC_QUP2_S_AHB_CBCR, GMSP_GCC_QUP2_S1_CBCR,
+        GMSP_GCC_APCS_VOTE2, GMSP_GCC_VOTE2_QUP2_M_AHB, GMSP_GCC_VOTE2_QUP2_S_AHB,
+        GMSP_GCC_VOTE2_QUP2_S1, GMSP_SPACE_QUP2_WRAP, GMSP_SPACE_CAM_I2C3,
+        &out->front_i2c3, read_counter);
+
+    /* Step 1: GCC camera AHB / AXI clocks. */
+    if (gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, &out->gcc_cam_ahb, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR, &out->gcc_cam_xo, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR, &out->gcc_cam_hf_axi, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR, &out->gcc_cam_sf_axi, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    out->gcc_ahb_on = gmsp_cbcr_is_on(out->gcc_cam_ahb);
+    if (!out->gcc_ahb_on) {
+        out->stage = GMSP_STAGE_GCC_OFF;
+        out->result = GMSP_E_CLOCK_OFF;
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    /* Step 2: CamCC v2 (0x0ade0000) GDSCs & key CBCRs (gated on gcc_camera_ahb). */
+    if (gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &out->titan_top_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_BPS_GDSCR, &out->bps_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_IPE0_GDSCR, &out->ipe0_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_IFE0_GDSCR, &out->ife0_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_IFE1_GDSCR, &out->ife1_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_IFE2_GDSCR, &out->ife2_gdscr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, &out->cpas_ahb_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR, &out->core_ahb_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_FAST_AHB_CBCR, &out->cpas_fast_ahb_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_RT_CBCR, &out->camnoc_rt_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, &out->icp_ahb_cbcr, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, &out->icp_clk_cbcr, read_counter) != GMSP_OK) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    for (unsigned i = 0u; i < 3u; i++) {
+        if (gmsp_read32_ro(io, GMSP_SPACE_CAMCC, cci_cbcrs[i], &out->cci[i].cbcr, read_counter) != GMSP_OK) {
+            out->stage = GMSP_STAGE_IO_ERROR;
+            out->result = GMSP_E_IO;
+            return GMSP_E_IO;
+        }
+        out->cci[i].clk_on = gmsp_cbcr_is_on(out->cci[i].cbcr);
+    }
+    if (out->titan_top_gdscr == 0xffffffffu) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    out->camcc_probed = 1u;
+    out->titan_gdsc_on = gmsp_gdscr_is_on(out->titan_top_gdscr);
+    out->cpas_clks_on = (uint8_t)(gmsp_cbcr_is_on(out->cpas_ahb_cbcr) &&
+                                  gmsp_cbcr_is_on(out->core_ahb_cbcr));
+    out->icp_clks_on = (uint8_t)(gmsp_cbcr_is_on(out->icp_ahb_cbcr) &&
+                                 gmsp_cbcr_is_on(out->icp_clk_cbcr));
+
+    /* Step 3: Gate Titan ISP MMIO strictly on titan_top_gdsc + CPAS clocks. */
+    if (!out->titan_gdsc_on) {
+        out->stage = GMSP_STAGE_GDSC_OFF;
+        out->result = GMSP_E_GDSC_OFF;
+        return GMSP_E_GDSC_OFF;
+    }
+    if (!out->cpas_clks_on) {
+        out->stage = GMSP_STAGE_CLK_OFF;
+        out->result = GMSP_E_CLOCK_OFF;
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    if (gmsp_read32_ro(io, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_CAM_VERSION, &out->cam_version, read_counter) != GMSP_OK ||
+        gmsp_read32_ro(io, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_CPAS_VERSION, &out->cpas_version, read_counter) != GMSP_OK ||
+        out->cam_version == 0xffffffffu || out->cpas_version == 0xffffffffu) {
+        out->stage = GMSP_STAGE_IO_ERROR;
+        out->result = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    out->cpas_probed = 1u;
+    /* Exact bitfields from cam_cpastop_hw.c:402-416. */
+    out->cam_major = (uint8_t)((out->cam_version >> 16) & 0xffu);
+    out->cam_minor = (uint8_t)((out->cam_version >> 8) & 0xffu);
+    out->cam_incr = (uint8_t)(out->cam_version & 0xffu);
+    out->cpas_major = (uint8_t)((out->cpas_version >> 28) & 0x0fu);
+    out->cpas_minor = (uint16_t)((out->cpas_version >> 16) & 0x0fffu);
+    out->cpas_incr = (uint16_t)(out->cpas_version & 0xffffu);
+
+    /* Step 4: Per-CCI read-only version & status (gated on each CCI CBCR). */
+    for (unsigned i = 0u; i < 3u; i++) {
+        if (!out->cci[i].clk_on) {
+            continue;
+        }
+        if (gmsp_read32_ro(io, cci_spaces[i], GMSP_CAM_CCI_HW_VERSION, &out->cci[i].hw_version, read_counter) == GMSP_OK &&
+            gmsp_read32_ro(io, cci_spaces[i], GMSP_CAM_CCI_M0_STATUS, &out->cci[i].m0_status, read_counter) == GMSP_OK &&
+            gmsp_read32_ro(io, cci_spaces[i], GMSP_CAM_CCI_M1_STATUS, &out->cci[i].m1_status, read_counter) == GMSP_OK &&
+            out->cci[i].hw_version != 0xffffffffu) {
+            out->cci[i].probed = 1u;
+        }
+    }
+
+    /* Step 5: ICP v2.1 read-only status (gated on icp_ahb + icp_clk). */
+    if (out->icp_clks_on) {
+        if (gmsp_read32_ro(io, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_SYS_STATUS, &out->icp_sys_status, read_counter) == GMSP_OK &&
+            gmsp_read32_ro(io, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_DBG_STATUS, &out->icp_dbg_status, read_counter) == GMSP_OK &&
+            out->icp_sys_status != 0xffffffffu) {
+            out->icp_probed = 1u;
+            out->icp_standby_wfi = (uint8_t)((out->icp_sys_status & GMSP_CAM_ICP_STANDBYWFI_BIT) != 0u);
+            out->icp_cpu_enabled = (uint8_t)((out->icp_sys_status & GMSP_CAM_ICP_EN_CPU_BIT) != 0u);
+        }
+    }
+
+    out->stage = GMSP_STAGE_PROBED;
+    out->result = GMSP_OK;
+    return GMSP_OK;
+}
+
+/* ---- 11. Probe 3: NXP SN220T NFC (QUPv3_1 SE0 I2C 0x00a80000, addr 0x28) ---- */
+static inline uint32_t gmsp_nfc_ready_for_i2c_probe(const struct gmsp_nfc_report *r)
+{
+    uint32_t mask = GMSP_NFC_GATE_OK;
+    if (!r) {
+        return GMSP_NFC_GATE_NOT_PROBED;
+    }
+    if (r->geni.stage != GMSP_STAGE_PROBED) {
+        mask |= GMSP_NFC_GATE_NOT_PROBED;
+    }
+    if (!r->geni.clocks_ok) {
+        mask |= GMSP_NFC_GATE_CLOCK_OFF;
+    }
+    if (!r->geni.proto_is_i2c) {
+        mask |= GMSP_NFC_GATE_NOT_I2C;
+    }
+    if (!r->geni.bus_idle) {
+        mask |= GMSP_NFC_GATE_BUS_BUSY;
+    }
+    if (!r->geni.lines_idle_high) {
+        mask |= GMSP_NFC_GATE_LINES_LOW;
+    }
+    if (!r->pin_sda.valid || !r->pin_scl.valid ||
+        r->pin_sda.func_sel != GMSP_NFC_I2C_MUX ||
+        r->pin_scl.func_sel != GMSP_NFC_I2C_MUX) {
+        mask |= GMSP_NFC_GATE_PINMUX_BAD;
+    }
+    if (!r->pin_ven.valid || !r->ven_high) {
+        mask |= GMSP_NFC_GATE_VEN_LOW;
+    }
+    return mask;
+}
+
+static inline int gmsp_probe_nfc_ro(const struct gmsp_mmio_ro_io *io,
+    struct gmsp_nfc_report *out, uint32_t *read_counter)
+{
+    int rc;
+    if (!out) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(out, sizeof(*out));
+    if (!io || !io->read32) {
+        out->geni.result = GMSP_E_ARG;
+        out->i2c_gate_mask = gmsp_nfc_ready_for_i2c_probe(out);
+        return GMSP_E_ARG;
+    }
+
+    /* TLMM NFC pins (32/33/34/35/75/177) are always safe to inspect read-only. */
+    gmsp_read_tlmm_pin_ro(io, GMSP_NFC_GPIO_SDA, &out->pin_sda, read_counter);
+    gmsp_read_tlmm_pin_ro(io, GMSP_NFC_GPIO_SCL, &out->pin_scl, read_counter);
+    gmsp_read_tlmm_pin_ro(io, GMSP_NFC_GPIO_VEN, &out->pin_ven, read_counter);
+    gmsp_read_tlmm_pin_ro(io, GMSP_NFC_GPIO_CLKREQ, &out->pin_clkreq, read_counter);
+    gmsp_read_tlmm_pin_ro(io, GMSP_NFC_GPIO_IRQ, &out->pin_irq, read_counter);
+    gmsp_read_tlmm_pin_ro(io, GMSP_NFC_GPIO_VBAT, &out->pin_vbat, read_counter);
+
+    out->ven_high = (uint8_t)(out->pin_ven.valid && (out->pin_ven.oe ? out->pin_ven.out_level : out->pin_ven.in_level));
+    out->irq_high = (uint8_t)(out->pin_irq.valid && out->pin_irq.in_level);
+    out->clkreq_high = (uint8_t)(out->pin_clkreq.valid && out->pin_clkreq.in_level);
+    out->vbat_high = (uint8_t)(out->pin_vbat.valid && out->pin_vbat.in_level);
+
+    rc = gmsp_probe_geni_i2c_ro(io,
+        GMSP_GCC_QUP1_M_AHB_CBCR, GMSP_GCC_QUP1_S_AHB_CBCR, GMSP_GCC_QUP1_S0_CBCR,
+        GMSP_GCC_APCS_VOTE1, GMSP_GCC_VOTE1_QUP1_M_AHB, GMSP_GCC_VOTE1_QUP1_S_AHB,
+        GMSP_GCC_VOTE1_QUP1_S0, GMSP_SPACE_QUP1_WRAP, GMSP_SPACE_NFC_I2C,
+        &out->geni, read_counter);
+    out->i2c_gate_mask = gmsp_nfc_ready_for_i2c_probe(out);
+    return rc;
+}
+
+/* ---- 12. Combined strictly read-only probe entry point ---- */
+static inline int gmsp_probe_all_ro(const struct gmsp_mmio_ro_io *io,
+    struct gmsp_report *out)
+{
+    if (!out) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(out, sizeof(*out));
+    if (!io || !io->read32) {
+        out->iris.result = GMSP_E_ARG;
+        out->camera.result = GMSP_E_ARG;
+        out->nfc.geni.result = GMSP_E_ARG;
+        out->nfc.i2c_gate_mask = gmsp_nfc_ready_for_i2c_probe(&out->nfc);
+        return GMSP_E_ARG;
+    }
+    (void)gmsp_probe_iris_vpu_ro(io, &out->iris, &out->mmio_reads);
+    (void)gmsp_probe_camera_ro(io, &out->camera, &out->mmio_reads);
+    (void)gmsp_probe_nfc_ro(io, &out->nfc, &out->mmio_reads);
+    out->mmio_writes = 0u;
+    return GMSP_OK;
+}
+
+/* ---- 13. Freestanding zero-FP bounded status formatter ---- */
+struct gmsp_fmt {
+    char *buf;
+    size_t cap;
+    size_t len;
+};
+
+static inline void gmsp_fmt_putc(struct gmsp_fmt *f, char c)
+{
+    if (f->buf && f->cap > 0u && f->len + 1u < f->cap) {
+        f->buf[f->len] = c;
+    }
+    f->len++;
+}
+
+static inline void gmsp_fmt_puts(struct gmsp_fmt *f, const char *s)
+{
+    if (!s) {
+        return;
+    }
+    while (*s) {
+        gmsp_fmt_putc(f, *s++);
+    }
+}
+
+static inline void gmsp_fmt_u64(struct gmsp_fmt *f, uint64_t v)
+{
+    char tmp[24];
+    unsigned n = 0u;
+    if (v == UINT64_C(0)) {
+        gmsp_fmt_putc(f, '0');
+        return;
+    }
+    while (v > UINT64_C(0) && n < 24u) {
+        tmp[n++] = (char)('0' + (unsigned)(v % UINT64_C(10)));
+        v /= UINT64_C(10);
+    }
+    while (n > 0u) {
+        gmsp_fmt_putc(f, tmp[--n]);
+    }
+}
+
+static inline void gmsp_fmt_hex64(struct gmsp_fmt *f, uint64_t v)
+{
+    static const char hex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+    char tmp[16];
+    unsigned n = 0u;
+    gmsp_fmt_puts(f, "0x");
+    if (v == UINT64_C(0)) {
+        gmsp_fmt_putc(f, '0');
+        return;
+    }
+    while (v > UINT64_C(0) && n < 16u) {
+        tmp[n++] = hex[v & UINT64_C(0xf)];
+        v >>= 4;
+    }
+    while (n > 0u) {
+        gmsp_fmt_putc(f, tmp[--n]);
+    }
+}
+
+static inline size_t gmsp_fmt_finish(struct gmsp_fmt *f)
+{
+    size_t written;
+    if (!f->buf || f->cap == 0u) {
+        return 0u;
+    }
+    written = f->len < (f->cap - 1u) ? f->len : (f->cap - 1u);
+    f->buf[written] = '\0';
+    return written;
+}
+
+static inline const char *gmsp_stage_name(uint32_t stage)
+{
+    switch (stage) {
+    case GMSP_STAGE_INIT:     return "init";
+    case GMSP_STAGE_GCC_OFF:  return "gcc-off";
+    case GMSP_STAGE_GDSC_OFF: return "gdsc-off";
+    case GMSP_STAGE_CLK_OFF:  return "clk-off";
+    case GMSP_STAGE_PARTIAL:  return "partial";
+    case GMSP_STAGE_PROBED:   return "probed";
+    case GMSP_STAGE_IO_ERROR: return "io-err";
+    default:                  return "unknown";
+    }
+}
+
+/* Freestanding single-line status formatter for terminal/log hooks.
+ * Always NUL-terminates when cap > 0; returns bytes written excluding NUL. */
+static inline size_t giulia_media_sensors_format_status(
+    const struct gmsp_report *rep, char *buf, size_t cap)
+{
+    struct gmsp_fmt f = { buf, cap, 0u };
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    if (!rep) {
+        gmsp_fmt_puts(&f, "GIULIA MEDIA: error=null writes=0");
+        return gmsp_fmt_finish(&f);
+    }
+
+    gmsp_fmt_puts(&f, "GIULIA MEDIA: iris(st=");
+    gmsp_fmt_puts(&f, gmsp_stage_name(rep->iris.stage));
+    gmsp_fmt_puts(&f, ",ahb=");
+    gmsp_fmt_u64(&f, rep->iris.gcc_ahb_on);
+    gmsp_fmt_puts(&f, ",mvs0c=");
+    gmsp_fmt_u64(&f, rep->iris.mvs0c_gdsc_on);
+    gmsp_fmt_puts(&f, ",mvs0=");
+    gmsp_fmt_u64(&f, rep->iris.mvs0_gdsc_on);
+    gmsp_fmt_puts(&f, ",fw=");
+    gmsp_fmt_u64(&f, rep->iris.fw_ready);
+    gmsp_fmt_puts(&f, ") cam(st=");
+    gmsp_fmt_puts(&f, gmsp_stage_name(rep->camera.stage));
+    gmsp_fmt_puts(&f, ",ahb=");
+    gmsp_fmt_u64(&f, rep->camera.gcc_ahb_on);
+    gmsp_fmt_puts(&f, ",titan=");
+    gmsp_fmt_u64(&f, rep->camera.titan_gdsc_on);
+    gmsp_fmt_puts(&f, ",ver=");
+    if (rep->camera.cpas_probed) {
+        gmsp_fmt_u64(&f, rep->camera.cam_major);
+        gmsp_fmt_putc(&f, '.');
+        gmsp_fmt_u64(&f, rep->camera.cam_minor);
+        gmsp_fmt_putc(&f, '.');
+        gmsp_fmt_u64(&f, rep->camera.cam_incr);
+    } else {
+        gmsp_fmt_putc(&f, '-');
+    }
+    gmsp_fmt_puts(&f, ",icp=");
+    gmsp_fmt_u64(&f, rep->camera.icp_probed);
+    gmsp_fmt_puts(&f, ",i2c3=");
+    gmsp_fmt_u64(&f, rep->camera.front_i2c3.proto_is_i2c);
+    gmsp_fmt_puts(&f, ") nfc(st=");
+    gmsp_fmt_puts(&f, gmsp_stage_name(rep->nfc.geni.stage));
+    gmsp_fmt_puts(&f, ",i2c=");
+    gmsp_fmt_u64(&f, rep->nfc.geni.proto_is_i2c);
+    gmsp_fmt_puts(&f, ",ven=");
+    gmsp_fmt_u64(&f, rep->nfc.ven_high);
+    gmsp_fmt_puts(&f, ",irq=");
+    gmsp_fmt_u64(&f, rep->nfc.irq_high);
+    gmsp_fmt_puts(&f, ",gate=");
+    gmsp_fmt_hex64(&f, rep->nfc.i2c_gate_mask);
+    gmsp_fmt_puts(&f, ") reads=");
+    gmsp_fmt_u64(&f, rep->mmio_reads);
+    gmsp_fmt_puts(&f, " writes=");
+    gmsp_fmt_u64(&f, rep->mmio_writes);
+    return gmsp_fmt_finish(&f);
+}
+
+#endif /* GIULIA_MEDIA_SENSORS_PROBE_H */

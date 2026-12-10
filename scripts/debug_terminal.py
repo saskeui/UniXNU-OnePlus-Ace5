@@ -22,12 +22,14 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'bt.status','bt.probe',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status',
+                   'platform.pas.probe','platform.smem.status',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
                    'audio.status','audio.map','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.cmddb','gpu.stack','gpu.share',
+                   'usb.ncm.status',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
 TOPICS = {
@@ -38,12 +40,13 @@ TOPICS = {
     'touch': r'TOUCH|HID|TouchCom',
     'display': r'FB:|framebuffer|display|scanout|backboard|GIULIA DPU:|GIULIA BACKLIGHT:|GIULIA DISPLAY',
     'ufs': r'UFS|BLOCK:|ROOT:|HFS|I/O error',
-    'usb': r'USB|DEBUG:|TERM:.*usb',
+    'usb': r'USB|DEBUG:|TERM:.*usb|GIULIA NCM:',
     'process': r'SMP |pid=|launchd|SpringBoard|backboard',
     'panic': r'panic|fault|exception|crash|abort',
     'power': r'GIULIA POWER:|GIULIA CPUFREQ:|GIULIA BATTERY:|GIULIA IDLE:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
     'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
     'bt': r'GIULIA BT:|WCN7850|BT_KIWI|GENI.*898000|\bHCI\b|\bEDL\b',
+    'platform': r'GIULIA PLATFORM:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
     'all': r'.',
 }
 HELP = '''Device commands (new kernel needed except help/ping/status/replay/sample):
@@ -60,6 +63,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.cmddb               read-only cmd-db (0x81c60000) ARC/BCM & HFI table audit
   gpu.gmu.probe           read-only GMU/GPUCC/SMMU pre-TCM status probe (mode 3)
   gpu.a750.start          opt-in Adreno 750v2 G3 GMU+SMMU+3-queue HFI+GX start (giulia_debug=1, mode 3)
+  gpu.a750.ring           opt-in Adreno 750v2 G4 CP/SQE/ZAP + RB0 CP_MEM_WRITE fence proof (after gpu.a750.start)
+  usb.ncm.status          USB CDC-NCM en1 480 Mbps Ethernet link/ring/counter status (giulia_usb_ncm=1)
   audio.status           audio implementation stage; no live hardware query
   audio.map              firmware/source board metadata; does not map MMIO
   audio.preflight        opted-in runtime firmware/provider status
@@ -83,6 +88,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   power.status            live EPSS domain MHz, governor state, display-off and TSENS v2 C
   battery.status          read-only PM8550B SPMI v7 / IOPMPowerSource battery & VBUS telemetry
   idle.status             PSCI CPU_SUSPEND probe, screen-off EPSS floor & Prime cluster gating stats
+  platform.pas.probe      read-only SM8650 SCM64 PAS_IS_SUPPORTED probe for 9 subsystems (writes=0)
+  platform.smem.status    read-only SM8650 SMEM 0x81d00000 TOC/SMP2P/GLINK & IPCC MPROC probe (writes=0)
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)
@@ -95,7 +102,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
 Host commands:
   :help                  this help
   logs TOPIC             retained session logs, NOT fresh hardware queries
-                         wifi gpu audio modem touch display ufs usb process panic power haptics bt all
+                         wifi gpu audio modem touch display ufs usb process panic power haptics bt platform all
   all                    queue all bounded device queries
   collect                all queries + retained RAM replay + GUI sample;
                          saves a diagnostic bundle after 15 seconds
@@ -386,7 +393,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','platform.pas.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

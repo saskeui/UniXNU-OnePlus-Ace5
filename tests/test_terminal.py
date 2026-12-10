@@ -86,6 +86,31 @@ class Terminal(unittest.TestCase):
             finally:
                 capture.close()
 
+    def test_platform_pas_probe_and_smem_status_commands(self):
+        self.assertEqual(terminal.wire_command('platform.pas.probe'), b'platform.pas.probe\n')
+        self.assertEqual(terminal.wire_command('platform.smem.status'), b'platform.smem.status\n')
+        for command in ('platform.pas.probe now', 'platform.smem.status now',
+                        'platform.pas.probe;ping', 'platform.smem.status\nping',
+                        'platform.pas.reset', 'platform.smem.write', 'platform.unknown'):
+            with self.assertRaises(ValueError):
+                terminal.wire_command(command)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                capture.feed(b'GIULIA PLATFORM: pas.probe rc=0 smc64=1 pil_avail=0x3f adsp=1 writes=0\n'
+                             b'GIULIA PLATFORM: smem.status pa=0x81d00000 smem_rc=0 toc=1 writes=0\n')
+                self.assertEqual(len(capture.filtered('platform')), 2)
+                commands = terminal.Commands(capture, 'fake')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch platform.pas.probe 2')
+                self.assertEqual(commands.accept('watch platform.smem.status 2'), 'Polling enabled.')
+                commands.watch = None
+                commands.accept('all')
+                self.assertNotIn('platform.pas.probe', commands.queue)
+                self.assertNotIn('platform.smem.status', commands.queue)
+            finally:
+                capture.close()
+
     def test_slider_commands_require_explicit_positions_and_bounds(self):
         for command in ('slider.status','slider.stop','slider.calibrate up 1',
                         'slider.calibrate middle 32767','slider.calibrate down 100','slider.hid 0','slider.hid 1'):

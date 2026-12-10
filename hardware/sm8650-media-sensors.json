@@ -1,0 +1,602 @@
+{
+  "schema": 1,
+  "date": "2026-12-10",
+  "board": "giulia",
+  "model": "OnePlus Ace 5 / PKG110",
+  "project_id": 23851,
+  "soc": "SM8650",
+  "soc_codename": "pineapple",
+  "status": "board-recon-and-ro-probe",
+  "hardware_validated": false,
+  "live_video_decode": false,
+  "live_camera_capture": false,
+  "live_ssc_sensors": false,
+  "live_gnss_fix": false,
+  "live_nfc_nci": false,
+  "provenance": {
+    "runtime_dtb": {
+      "path": "/home/lzy/ace5-stock/dtb/runtime.dtb",
+      "sha256": "ee9f9559abd1c4760d696fc7eef91e8dab250a862b07001809ae2eb873c7c50d"
+    },
+    "runtime_dts": {
+      "path": "/home/lzy/ace5-stock/dtb/runtime.dts",
+      "sha256": "81e398e3cc726c17a09eb76b3215d3250295937fbbb1a0b2e44379943c3681f9",
+      "lines": 36679
+    },
+    "iomem": {
+      "path": "/home/lzy/ace5-stock/gpt/iomem.txt",
+      "sha256": "123443905bfc07dce86f5e527c00fee54ff1d63dff3139aa3978fbd437bab19b"
+    },
+    "device_survey": {
+      "path": "/home/lzy/ace5-stock/gpt/device_survey.txt",
+      "sha256": "750a4598401c029a94b8abd885d3bfdc26884a2ef8de47378a14a7291b008036"
+    },
+    "bsp_kernel_repo": "OnePlusOSS/android_kernel_oneplus_sm8650",
+    "bsp_kernel_commit": "d763ed47deec55451366c1187f813f2f309d88a7",
+    "bsp_modules_repo": "OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650",
+    "bsp_modules_commit": "453d8875f815bf9dfad9035982861226a4823a6c"
+  },
+  "reserved_memory_guards": {
+    "gunyah_hyp_region": {
+      "dt_node": "/reserved-memory/gunyah_hyp_region@80000000",
+      "dt_lines": "52-56",
+      "base": "0x80000000",
+      "bytes": "0x00e00000",
+      "no_map": true,
+      "must_never_probe": true
+    },
+    "cpusys_vm_region": {
+      "dt_node": "/reserved-memory/cpusys_vm_region@80e00000",
+      "dt_lines": "58-62",
+      "base": "0x80e00000",
+      "bytes": "0x00400000",
+      "no_map": true,
+      "must_never_probe": true
+    },
+    "camera_region": {
+      "dt_node": "/reserved-memory/camera_region@9b300000",
+      "dt_lines": "235-239",
+      "symbol": "camera_mem",
+      "base": "0x9b300000",
+      "bytes": "0x00800000",
+      "no_map": true,
+      "pas_id": 33,
+      "owner": "CAMERA_ICP"
+    },
+    "video_region": {
+      "dt_node": "/reserved-memory/video_region@9bb00000",
+      "dt_lines": "241-245",
+      "symbol": "video_mem",
+      "base": "0x9bb00000",
+      "bytes": "0x00800000",
+      "no_map": true,
+      "pas_id": 9,
+      "owner": "vpu33_4v"
+    },
+    "cvp_region": {
+      "dt_node": "/reserved-memory/cvp_region@9c300000",
+      "dt_lines": "247-251",
+      "symbol": "cvp_mem",
+      "base": "0x9c300000",
+      "bytes": "0x00700000",
+      "no_map": true,
+      "pas_id": 26,
+      "owner": "evass"
+    },
+    "adspslpi_region": {
+      "dt_node": "/reserved-memory/adspslpi_region@9df00000",
+      "dt_lines": "271-275",
+      "symbol": "adsp_slpi_mem",
+      "base": "0x9df00000",
+      "bytes": "0x05280000",
+      "no_map": true,
+      "pas_id": 1,
+      "owner": "adsp (includes sensor_pd)"
+    },
+    "mpss_region": {
+      "dt_node": "/reserved-memory/mpss_region@8bc00000",
+      "dt_lines": "146-150",
+      "symbol": "mpss_mem",
+      "base": "0x8bc00000",
+      "bytes": "0x0f400000",
+      "no_map": true,
+      "pas_id": 4,
+      "owner": "mpss (includes gps/gps_service)"
+    }
+  },
+  "iris_vpu": {
+    "dt_node": "/soc/qcom,vidc@aa00000",
+    "dt_lines": "24537-24607",
+    "iomem_entry": "0aa00000-0aaeffff : aa00000.qcom,vidc qcom,vidc@aa00000",
+    "compatible": "qcom,sm8650-vidc-v2",
+    "status": "okay",
+    "hardware_generation": "Iris VPU v3.3 (VPU_VERSION_IRIS33)",
+    "base": "0x0aa00000",
+    "bytes": "0x000f0000",
+    "gic_spi": 174,
+    "gic_intid": 206,
+    "pas_id": 9,
+    "firmware_name": "vpu33_4v.mbn",
+    "firmware_source_ref": "vendor/qcom/opensource/video-driver/driver/platform/pineapple/src/msm_vidc_pineapple.c:2914-2917",
+    "firmware_region": {
+      "dt_node": "/reserved-memory/video_region@9bb00000",
+      "base": "0x9bb00000",
+      "bytes": "0x00800000"
+    },
+    "codecs": {
+      "decode": ["H.264/AVC", "H.265/HEVC", "VP9", "AV1", "HEIC"],
+      "encode": ["H.264/AVC", "H.265/HEVC", "HEIC"],
+      "max_resolution": "8192x8192 (4096x4096 for VP9 / secure)",
+      "max_4k_sessions": 8,
+      "max_8k_sessions": 2
+    },
+    "videocc": {
+      "dt_node": "/soc/clock-controller@aaf0000",
+      "dt_lines": "8865-8876",
+      "iomem_entry": "0aaf0000-0aafffff : aaf0000.clock-controller clock-controller@aaf0000",
+      "compatible": ["qcom,pineapple-videocc-v2", "syscon"],
+      "base": "0x0aaf0000",
+      "bytes": "0x00010000",
+      "gcc_iface_clock": {
+        "name": "gcc_video_ahb_clk",
+        "gcc_id": "0xbb",
+        "cbcr_offset": "0x32004",
+        "source_ref": "drivers/clk/qcom/gcc-pineapple.c:4367"
+      },
+      "gcc_xo_clock": {
+        "name": "gcc_video_xo_clk",
+        "cbcr_offset": "0x32030",
+        "source_ref": "drivers/clk/qcom/gcc-pineapple.c:4368"
+      },
+      "gcc_axi0_clock": {
+        "name": "gcc_video_axi0_clk",
+        "gcc_id": "0xbc",
+        "cbcr_offset": "0x32018",
+        "hwcg_bit": 1,
+        "ares_bit": 2,
+        "source_ref": "drivers/clk/qcom/gcc-pineapple.c:4036"
+      },
+      "gcc_axi1_clock": {
+        "name": "gcc_video_axi1_clk",
+        "gcc_id": "0xbd",
+        "cbcr_offset": "0x32024",
+        "hwcg_bit": 1,
+        "ares_bit": 2,
+        "source_ref": "drivers/clk/qcom/gcc-pineapple.c:4051"
+      },
+      "gdscs": [
+        {
+          "name": "video_cc_mvs0c_gdsc",
+          "role": "iris-ctl-supply (controller / Xtensa CPU domain)",
+          "dt_node": "/soc/qcom,gdsc@aaf804c",
+          "dt_lines": "16366-16376",
+          "phys": "0x0aaf804c",
+          "offset": "0x804c",
+          "parent_supply": "pm_v6d_s3_mmcx_voter_level (MMCX)"
+        },
+        {
+          "name": "video_cc_mvs0_gdsc",
+          "role": "vcodec-supply (VPU hardware codec core domain)",
+          "dt_node": "/soc/qcom,gdsc@aaf80a4",
+          "dt_lines": "16353-16364",
+          "phys": "0x0aaf80a4",
+          "offset": "0x80a4",
+          "parent_supply": "video_cc_mvs0c_gdsc",
+          "hw_trigger_supported": true
+        },
+        {
+          "name": "video_cc_mvs1c_gdsc",
+          "role": "cvp-supply (EVA/CVP controller domain)",
+          "dt_node": "/soc/qcom,gdsc@aaf8078",
+          "dt_lines": "16391-16401",
+          "phys": "0x0aaf8078",
+          "offset": "0x8078"
+        },
+        {
+          "name": "video_cc_mvs1_gdsc",
+          "role": "cvp-core-supply (EVA/CVP core domain)",
+          "dt_node": "/soc/qcom,gdsc@aaf80cc",
+          "dt_lines": "16378-16389",
+          "phys": "0x0aaf80cc",
+          "offset": "0x80cc"
+        }
+      ],
+      "clocks": {
+        "video_cc_mvs0_clk_src_cmd_rcgr": "0x8000",
+        "video_cc_mvs0c_clk_cbcr": "0x8064",
+        "video_cc_mvs0_clk_cbcr": "0x80b8",
+        "video_cc_mvs1_clk_src_cmd_rcgr": "0x8018",
+        "video_cc_mvs1c_clk_cbcr": "0x8090",
+        "video_cc_mvs1_clk_cbcr": "0x80e0"
+      },
+      "resets": {
+        "video_axi_reset_gcc_id": "0x21",
+        "video_xo_reset_videocc_id": "0x07",
+        "video_mvs0c_reset_videocc_id": "0x02",
+        "video_mvs0_reset_videocc_id": "0x08"
+      }
+    },
+    "smmu_context_banks": [
+      {
+        "name": "non_secure_pixel_cb",
+        "compatible": "qcom,vidc,cb-ns-pxl",
+        "smmu": "/soc/apps-smmu@15000000",
+        "sid": "0x1947",
+        "mask": "0x00",
+        "iova_base": "0x00100000",
+        "iova_bytes": "0xdff00000",
+        "dma_coherent": true
+      },
+      {
+        "name": "non_secure_cb",
+        "compatible": "qcom,vidc,cb-ns",
+        "smmu": "/soc/apps-smmu@15000000",
+        "sid": "0x1940",
+        "mask": "0x00",
+        "iova_base": "0x25800000",
+        "iova_bytes": "0xba800000",
+        "dma_coherent": true
+      },
+      {
+        "name": "secure_non_pixel_cb",
+        "compatible": "qcom,vidc,cb-sec-non-pxl",
+        "smmu": "/soc/apps-smmu@15000000",
+        "sid": "0x1944",
+        "mask": "0x00",
+        "vmid": 11,
+        "iova_base": "0x01000000",
+        "iova_bytes": "0x24800000"
+      },
+      {
+        "name": "secure_bitstream_cb",
+        "compatible": "qcom,vidc,cb-sec-bitstream",
+        "smmu": "/soc/apps-smmu@15000000",
+        "sid": "0x1941",
+        "mask": "0x04",
+        "vmid": 9,
+        "iova_base": "0x00500000",
+        "iova_bytes": "0xdfb00000"
+      },
+      {
+        "name": "secure_pixel_cb",
+        "compatible": "qcom,vidc,cb-sec-pxl",
+        "smmu": "/soc/apps-smmu@15000000",
+        "sid": "0x1943",
+        "mask": "0x00",
+        "vmid": 10,
+        "iova_base": "0x00500000",
+        "iova_bytes": "0xdfb00000"
+      }
+    ],
+    "ro_probe_registers": {
+      "vcodec_ss_idle_status0": "0x000070",
+      "cpu_cs_ctrl_init": "0x0a0048",
+      "cpu_cs_ctrl_status": "0x0a004c",
+      "cpu_cs_qtbl_info": "0x0a0050",
+      "wrapper_intr_status": "0x0b000c",
+      "wrapper_intr_mask": "0x0b0010",
+      "wrapper_cpu_noc_lpi_status": "0x0b0060",
+      "wrapper_core_power_status": "0x0b0080",
+      "wrapper_core_clock_config": "0x0b0088",
+      "wrapper_tz_cpu_status": "0x0c0010",
+      "aon_mvp_noc_lpi_status": "0x0e0004"
+    },
+    "cvp_companion": {
+      "dt_node": "/soc/qcom,cvp@ab00000",
+      "dt_lines": "30737-30838",
+      "firmware_name": "evass",
+      "pas_id": 26,
+      "memory_region": "/reserved-memory/cvp_region@9c300000"
+    }
+  },
+  "camera_subsystem": {
+    "architecture": "Qualcomm Spectra / Titan 880 ISP (SM8650)",
+    "camcc": {
+      "dt_node": "/soc/clock-controller@ade0000",
+      "dt_lines": "8800-8813",
+      "iomem_entry": "0ade0000-0adfffff : ade0000.clock-controller clock-controller@ade0000",
+      "compatible": ["qcom,pineapple-camcc-v2", "syscon"],
+      "base": "0x0ade0000",
+      "bytes": "0x00020000",
+      "gcc_clocks": {
+        "gcc_camera_ahb_clk": {"gcc_id": "0x05", "cbcr_offset": "0x26004"},
+        "gcc_camera_xo_clk": {"cbcr_offset": "0x26028"},
+        "gcc_camera_hf_axi_clk": {"gcc_id": "0x06", "cbcr_offset": "0x26010", "hwcg_bit": 1},
+        "gcc_camera_sf_axi_clk": {"gcc_id": "0x07", "cbcr_offset": "0x2601c", "hwcg_bit": 1}
+      },
+      "gdscs": [
+        {"name": "cam_cc_titan_top_gdsc", "dt_lines": "16046-16058", "phys": "0x0adf32bc", "offset": "0x132bc"},
+        {"name": "cam_cc_bps_gdsc",       "dt_lines": "15925-15936", "phys": "0x0adf0004", "offset": "0x10004"},
+        {"name": "cam_cc_ipe_0_gdsc",     "dt_lines": "15985-15996", "phys": "0x0adf0080", "offset": "0x10080"},
+        {"name": "cam_cc_sbi_gdsc",       "dt_lines": "15998-16008", "phys": "0x0adf00e4", "offset": "0x100e4"},
+        {"name": "cam_cc_ife_0_gdsc",     "dt_lines": "15949-15959", "phys": "0x0adf1004", "offset": "0x11004"},
+        {"name": "cam_cc_ife_1_gdsc",     "dt_lines": "15961-15971", "phys": "0x0adf2004", "offset": "0x12004"},
+        {"name": "cam_cc_ife_2_gdsc",     "dt_lines": "15973-15983", "phys": "0x0adf2054", "offset": "0x12054"},
+        {"name": "cam_cc_sfe_0_gdsc",     "dt_lines": "16010-16020", "phys": "0x0adf3058", "offset": "0x13058"},
+        {"name": "cam_cc_sfe_1_gdsc",     "dt_lines": "16022-16032", "phys": "0x0adf30a8", "offset": "0x130a8"},
+        {"name": "cam_cc_sfe_2_gdsc",     "dt_lines": "16034-16044", "phys": "0x0adf30f8", "offset": "0x130f8"}
+      ],
+      "key_cbcr_offsets": {
+        "cam_cc_cpas_ahb_clk": "0x13220",
+        "cam_cc_core_ahb_clk": "0x132d0",
+        "cam_cc_cpas_fast_ahb_clk": "0x1322c",
+        "cam_cc_camnoc_axi_rt_clk": "0x13274",
+        "cam_cc_camnoc_axi_nrt_clk": "0x13284",
+        "cam_cc_cci_0_clk": "0x131e4",
+        "cam_cc_cci_1_clk": "0x13200",
+        "cam_cc_cci_2_clk": "0x1321c",
+        "cam_cc_icp_ahb_clk": "0x131c8",
+        "cam_cc_icp_clk": "0x131bc",
+        "cam_cc_ife_0_clk": "0x11030",
+        "cam_cc_ife_0_fast_ahb_clk": "0x11048",
+        "cam_cc_mclk0_clk": "0x15018",
+        "cam_cc_mclk1_clk": "0x15034",
+        "cam_cc_mclk2_clk": "0x15050",
+        "cam_cc_mclk4_clk": "0x15088"
+      }
+    },
+    "cam_crm": {
+      "dt_node": "/soc/crm@add7000",
+      "dt_lines": "8503-8514",
+      "base": "0x0add7000",
+      "bytes": "0x00002000",
+      "gic_spi": 121,
+      "gic_intid": 153
+    },
+    "isp_blocks": {
+      "cpas": {"dt_node": "/soc/qcom,cam-cpas@ac13000", "dt_lines": "33408-34142", "base": "0x0ac13000", "bytes": "0x00001000", "camnoc_base": "0x0ac19000", "camnoc_bytes": "0x0000ac80", "gic_spi": 459, "gic_intid": 491},
+      "icp":  {"dt_node": "/soc/qcom,icp@ac00000", "dt_lines": "34657-34686", "compatible": "qcom,cam-icp_v2_1", "csr_base": "0x0ac01000", "csr_bytes": "0x00001000", "wd0_base": "0x0ac04000", "wd0_bytes": "0x00001000", "fw_name": "CAMERA_ICP", "pas_id": 33, "memory_region": "0x9b300000/0x800000", "gic_spi": 463, "gic_intid": 495},
+      "ife0": {"dt_node": "/soc/qcom,ife0@ac62000", "dt_lines": "34375-34397", "compatible": "qcom,vfe880", "base": "0x0ac62000", "bytes": "0x0000f000", "gic_spi": 602},
+      "ife1": {"dt_node": "/soc/qcom,ife1@ac71000", "dt_lines": "34421-34443", "compatible": "qcom,vfe880", "base": "0x0ac71000", "bytes": "0x0000f000"},
+      "ife2": {"dt_node": "/soc/qcom,ife2@ac80000", "dt_lines": "34467-34489", "compatible": "qcom,vfe880", "base": "0x0ac80000", "bytes": "0x0000f000"},
+      "ife_lite0": {"dt_node": "/soc/qcom,ife-lite0@acca000", "dt_lines": "34513-34534", "compatible": "qcom,vfe-lite880", "base": "0x0accb000", "bytes": "0x00002800"},
+      "ife_lite1": {"dt_node": "/soc/qcom,ife-lite1@accf000", "dt_lines": "34558-34579", "compatible": "qcom,vfe-lite880", "base": "0x0acd0000", "bytes": "0x00002800"},
+      "ipe0": {"dt_node": "/soc/qcom,ipe0@ac42000", "dt_lines": "34688-34706", "compatible": "qcom,cam-ipe680", "base": "0x0ac42000", "bytes": "0x00018000"},
+      "bps":  {"dt_node": "/soc/qcom,bps@ac2c000", "dt_lines": "34708-34726", "compatible": "qcom,cam-bps880", "base": "0x0ac2c000", "bytes": "0x0000b000"},
+      "cre":  {"dt_node": "/soc/qcom,cre@acfc000", "dt_lines": "34735-34754", "compatible": "qcom,cre", "base": "0x0acfc000", "bytes": "0x00000200"},
+      "jpeg_enc0": {"dt_node": "/soc/qcom,jpegenc0@ac2a000", "dt_lines": "34764-34786", "compatible": "qcom,cam_jpeg_enc_780", "base": "0x0ac2a000", "bytes": "0x00001000"},
+      "jpeg_dma0": {"dt_node": "/soc/qcom,jpegdma0@ac2b000", "dt_lines": "34788-34810", "compatible": "qcom,cam_jpeg_dma_780", "base": "0x0ac2b000", "bytes": "0x00001000"}
+    },
+    "cci_controllers": [
+      {"index": 0, "dt_node": "/soc/qcom,cci0@ac15000", "dt_lines": "32696-32964", "base": "0x0ac15000", "bytes": "0x00001000", "gic_spi": 426, "gic_intid": 458, "m0_sda_gpio": 113, "m0_scl_gpio": 114, "m1_sda_gpio": 115, "m1_scl_gpio": 116},
+      {"index": 1, "dt_node": "/soc/qcom,cci1@ac16000", "dt_lines": "32966-33118", "base": "0x0ac16000", "bytes": "0x00001000", "gic_spi": 427, "gic_intid": 459, "m0_sda_gpio": 117, "m0_scl_gpio": 118, "m1_sda_gpio": 12,  "m1_scl_gpio": 13},
+      {"index": 2, "dt_node": "/soc/qcom,cci2@ac17000", "dt_lines": "33120-33208", "base": "0x0ac17000", "bytes": "0x00001000", "gic_spi": 428, "gic_intid": 460, "m0_sda_gpio": 112, "m0_scl_gpio": 153, "m1_sda_gpio": 119, "m1_scl_gpio": 120}
+    ],
+    "csiphys": [
+      {"index": 0, "base": "0x0ace4000", "bytes": "0x2000", "compatible": "qcom,csiphy-v2.2.0-enhance", "bound_sensor": "cam-sensor1 (ultrawide)"},
+      {"index": 1, "base": "0x0ace6000", "bytes": "0x2000", "compatible": "qcom,csiphy-v2.2.0-enhance_giulia", "bound_sensor": "cam-sensor0 (rear main + OIS)"},
+      {"index": 2, "base": "0x0ace8000", "bytes": "0x2000", "compatible": "qcom,csiphy-v2.2.0-enhance", "bound_sensor": "unused"},
+      {"index": 3, "base": "0x0acea000", "bytes": "0x2000", "compatible": "qcom,csiphy-v2.2.0", "bound_sensor": "cam-sensor2 (rear macro)"},
+      {"index": 4, "base": "0x0acec000", "bytes": "0x2000", "compatible": "qcom,csiphy-v2.2.0", "bound_sensor": "cam-sensor3 (front selfie AON)"},
+      {"index": 5, "base": "0x0acee000", "bytes": "0x2000", "compatible": "qcom,csiphy-v2.2.0", "bound_sensor": "unused"}
+    ],
+    "sensors": [
+      {
+        "cell_index": 0,
+        "role": "rear_main_wide",
+        "vendor_sku_part_corroborated": "Sony IMX906 (50 MP, 1/1.56 in, OIS + VCM AF, QSC calibration @ 0x2210/0xc00)",
+        "dt_node": "/soc/qcom,cci0@ac15000/qcom,cam-sensor0",
+        "dt_lines": "32855-32898",
+        "control_bus": "CCI0 Master 1 (0x0ac15000, GPIO 115 SDA / 116 SCL)",
+        "csiphy_index": 1,
+        "mclk_clock_id": "0x62 (CAM_CC_MCLK1_CLK @ 19.2 MHz)",
+        "mclk_gpio": 101,
+        "reset_gpio": 82,
+        "orientation_deg": {"yaw": 180, "pitch": 0, "roll": 90},
+        "regulators": {
+          "cam_vana": {"supply": "pm8010m_l6", "uv": 1800000},
+          "cam_v_custom1": {"supply": "pm8010m_l3", "uv": 2800000},
+          "cam_vdig": {"supply": "pm8010m_l1", "uv": 1100000},
+          "cam_vio": {"supply": "pm8010m_l5", "uv": 1800000},
+          "cam_vaf": {"supply": "pm8010m_l7", "uv": 2800000},
+          "cam_v_custom2": {"supply": "pm8010m_l7", "uv": 2800000}
+        },
+        "companion_nodes": {
+          "actuator": {"dt_node": "/soc/qcom,cci0@ac15000/qcom,actuator0", "dt_lines": "32785-32798"},
+          "ois": {"dt_node": "/soc/qcom,cci0@ac15000/qcom,ois@0", "dt_lines": "32800-32820", "ois_fw": 1, "ois_gyro_type": 3, "ois_gyro_position": 3},
+          "eeprom": {"dt_node": "/soc/qcom,cci0@ac15000/qcom,eeprom0", "dt_lines": "32822-32853", "eeprom_slave_addr_8bit": "0xa0"},
+          "flash": "/soc/qcom,camera-flash1"
+        }
+      },
+      {
+        "cell_index": 1,
+        "role": "rear_ultrawide",
+        "vendor_sku_part_corroborated": "Sony IMX355 (8 MP, 120 deg FOV, fixed focus)",
+        "dt_node": "/soc/qcom,cci0@ac15000/qcom,cam-sensor1",
+        "dt_lines": "32930-32963",
+        "control_bus": "CCI0 Master 0 (0x0ac15000, GPIO 113 SDA / 114 SCL)",
+        "csiphy_index": 0,
+        "mclk_clock_id": "0x64 (CAM_CC_MCLK2_CLK @ 19.2 MHz)",
+        "mclk_gpio": 102,
+        "reset_gpio": 14,
+        "orientation_deg": {"yaw": 180, "pitch": 0, "roll": 90},
+        "regulators": {
+          "cam_vio": {"supply": "pm8010m_l5", "uv": 1800000},
+          "cam_vana": {"supply": "pm8010m_l4", "uv": 2800000},
+          "cam_vdig": {"supply": "pm_v6g_l2", "uv": 1200000}
+        },
+        "companion_nodes": {
+          "eeprom": {"dt_node": "/soc/qcom,cci0@ac15000/qcom,eeprom1", "dt_lines": "32900-32928"},
+          "flash": "/soc/qcom,camera-flash3"
+        }
+      },
+      {
+        "cell_index": 2,
+        "role": "rear_macro",
+        "vendor_sku_part_corroborated": "OmniVision OV02B (2 MP, 2-rail VANA+VIO, no VDIG)",
+        "dt_node": "/soc/qcom,cci1@ac16000/qcom,cam-sensor2",
+        "dt_lines": "33085-33117",
+        "control_bus": "CCI1 Master 0 (0x0ac16000, GPIO 117 SDA / 118 SCL)",
+        "csiphy_index": 3,
+        "mclk_clock_id": "0x60 (CAM_CC_MCLK0_CLK @ 19.2 MHz)",
+        "mclk_gpio": 100,
+        "reset_gpio": 110,
+        "orientation_deg": {"yaw": 180, "pitch": 0, "roll": 90},
+        "regulators": {
+          "cam_vana": {"supply": "pm8010m_l4", "uv": 2800000},
+          "cam_vio": {"supply": "pm8010m_l5", "uv": 1800000}
+        },
+        "companion_nodes": {
+          "eeprom": {"dt_node": "/soc/qcom,cci1@ac16000/qcom,eeprom2", "dt_lines": "33055-33083"},
+          "flash": "/soc/qcom,camera-flash2"
+        }
+      },
+      {
+        "cell_index": 3,
+        "role": "front_selfie_aon",
+        "vendor_sku_part_corroborated": "Sony IMX480 (16 MP, roll=270 deg, AON camera ID 0 on QUPv3_2 SE1 I2C)",
+        "dt_node": "/soc/qcom,qupv3_2_geni_se@8c0000/i2c@884000/qcom,cam-sensor3",
+        "dt_lines": "17885-17918",
+        "control_bus": "QUPv3_2 SE1 I2C (0x00884000, 1 MHz, GPIO 4 SDA / 5 SCL, SPI 583 / INTID 615)",
+        "i2c_addr_7bit": "0x20",
+        "eeprom_i2c_addr_7bit": "0x54",
+        "csiphy_index": 4,
+        "aon_camera_id": 0,
+        "mclk_clock_id": "0x68 (CAM_CC_MCLK4_CLK @ 19.2 MHz)",
+        "mclk_gpio": 104,
+        "reset_gpio": 7,
+        "orientation_deg": {"yaw": 180, "pitch": 0, "roll": 270},
+        "regulators": {
+          "cam_vana": {"supply": "pm8010m_l4", "uv": 2800000},
+          "cam_vdig": {"supply": "pm8010m_l2", "uv": 1050000},
+          "cam_vio": {"supply": "pm8010m_l5", "uv": 1800000}
+        },
+        "companion_nodes": {
+          "eeprom": {"dt_node": "/soc/qcom,qupv3_2_geni_se@8c0000/i2c@884000/qcom,eeprom3", "dt_lines": "17855-17883"}
+        }
+      }
+    ],
+    "flash_led": {
+      "dt_node": "/soc/qcom,spmi@c42d000/qcom,pm8550@1/qcom,flash_led@ee00",
+      "dt_lines": "12794-12913",
+      "compatible": "qcom,pm8350c-flash-led",
+      "spmi_ppid": "0x1ee",
+      "active_channels": ["flash_0 (max 1500 mA)", "flash_3 (max 1500 mA)", "torch_0 (max 500 mA)", "torch_3 (max 500 mA)"]
+    },
+    "smmu_context_banks": [
+      {"label": "ife/sfe", "dt_lines": "33219-33239", "sids": ["0x0800 (mask 0x20)"]},
+      {"label": "jpeg",    "dt_lines": "33241-33260", "sids": ["0x18a0 (mask 0x40)"]},
+      {"label": "icp",     "dt_lines": "33262-33355", "sids": ["0x1820", "0x18c0", "0x1800", "0x1840", "0x1880"]},
+      {"label": "rt-cdm",  "dt_lines": "33357-33377", "sids": ["0x1860"]},
+      {"label": "cre",     "dt_lines": "33379-33398", "sids": ["0x18e0"]},
+      {"label": "cam-secure", "dt_lines": "33400-33405", "smmu_proxy_cb_id": 0}
+    ]
+  },
+  "sensors_adsp_ssc": {
+    "architecture": "Merged ADSP+SLPI Sensors Protection Domain (msm/adsp/sensor_pd) over GLINK SMEM + FastRPC + QMI/SSC; direct I2C alert-slider Hall AK09970",
+    "adsp_remoteproc": {
+      "dt_node": "/soc/remoteproc-adsp@03000000",
+      "dt_lines": "14413-14494",
+      "pas_id": 1,
+      "dtb_pas_id": 36,
+      "remote_pid": 2,
+      "ipcc_client": 3,
+      "glink_fastrpc_channel": "fastrpcglink-apps-dsp",
+      "glink_qrtr_channel": "IPCRTR",
+      "glink_qrtr_net_id": 2
+    },
+    "pdr_map_from_stock_modem_a": {
+      "file": "modem_a.img/image/adsps.jsn",
+      "sr_domain": "msm/adsp/sensor_pd",
+      "qmi_instance_id": 74,
+      "service": "tms/servreg"
+    },
+    "fastrpc": {
+      "dt_node": "/soc/qcom,msm_fastrpc",
+      "dt_lines": "30408-30619",
+      "adsp_sensors_pdr": true,
+      "adsp_audio_pdr": true,
+      "rpc_latency_us": 235,
+      "adsp_heap_region": "/reserved-memory/adsp_heap_region (12 MiB shared-dma-pool, L346-353)",
+      "adsp_context_banks": [
+        {"name": "cb10", "pd_type": 1, "sids": ["0x1003 (mask 0x80)", "0x1043 (mask 0x20)"]},
+        {"name": "cb11", "pd_type": 3, "sids": ["0x1004 (mask 0x80)", "0x1044 (mask 0x20)"]},
+        {"name": "cb12", "pd_type": 2, "sids": ["0x1005 (mask 0x80)", "0x1045 (mask 0x20)"]},
+        {"name": "cb13", "pd_type": 7, "sids": ["0x1006 (mask 0x80)", "0x1046 (mask 0x20)"]},
+        {"name": "cb14", "pd_type": 7, "sids": ["0x1007 (mask 0x40)", "0x1067", "0x1087"]}
+      ]
+    },
+    "oplus_sensor_nodes": {
+      "sensor_fb": {"dt_node": "/soc/sensor_fb", "dt_lines": "32409-32414", "master_id": 3, "smem_id": "0x260"},
+      "ssc_interactive": {"dt_node": "/soc/ssc_interactive", "dt_lines": "32416-32428"},
+      "oplus_sensor": {"dt_node": "/soc/oplus_sensor", "dt_lines": "32430-32439"}
+    },
+    "direct_ap_sensors": {
+      "alert_slider_hall": {
+        "dt_node": "/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@9a0000/magnachip@10",
+        "dt_lines": "18842-18863",
+        "compatible": "oplus,dhall-ak09970",
+        "i2c_bus": "0x009a0000 (I2C Hub SE8)",
+        "i2c_addr_7bit": "0x10",
+        "irq_gpio": 99,
+        "vcc_supply": "pm_humu_l1 (1.8 V)"
+      }
+    }
+  },
+  "gnss": {
+    "architecture": "MPSS-integrated GNSS engine (gps/gps_service in msm/modem/root_pd) exposed via QMI LOC (service 0x10) over MPSS QRTR/IPCRTR; no separate GNSS UART or standalone GNSS SoC in runtime.dts",
+    "mpss_remoteproc": {
+      "dt_node": "/soc/remoteproc-mss@04080000",
+      "dt_lines": "14496-14540",
+      "pas_id": 4,
+      "dtb_pas_id": 38,
+      "remote_pid": 1,
+      "ipcc_client": 2,
+      "glink_qrtr_channel": "IPCRTR"
+    },
+    "pdr_map_from_stock_modem_a": {
+      "file": "modem_a.img/image/modemr.jsn",
+      "sr_domain": "msm/modem/root_pd",
+      "qmi_instance_id": 180,
+      "services": ["tms/servreg", "gps/gps_service"]
+    },
+    "ios16_bridge_target": {
+      "qmi_service_id": "0x10 (QMI_SERVICE_LOC)",
+      "ios_modem_abi_protocol": "gnss (hardware/ios16-modem-abi.json:7019,11694)",
+      "ios_framework": "CoreLocation / locationd"
+    }
+  },
+  "nfc": {
+    "chipset": "NXP SN220T (integrated eSE/S-zone, no separate SPI eSE node)",
+    "chipset_dt_node": "/soc/nfc_chipset",
+    "chipset_dt_lines": "32404-32407",
+    "chipset_property": "chipset-23851 = \"SN220T\"",
+    "i2c_device": {
+      "dt_node": "/soc/qcom,qupv3_1_geni_se@ac0000/i2c@a80000/nq@28",
+      "dt_lines": "17157-17171",
+      "compatible": "qcom,sn-nci",
+      "i2c_addr_7bit": "0x28",
+      "secure_zone": "enable"
+    },
+    "qup_controller": {
+      "wrapper_dt_node": "/soc/qcom,qupv3_1_geni_se@ac0000",
+      "wrapper_dt_lines": "17122-17137",
+      "wrapper_base": "0x00ac0000",
+      "wrapper_bytes": "0x00002000",
+      "wrapper_smmu_sid": "0x00a3",
+      "se_dt_node": "/soc/qcom,qupv3_1_geni_se@ac0000/i2c@a80000",
+      "se_dt_lines": "17138-17172",
+      "iomem_entry": "00a80000-00a83fff : a80000.i2c i2c@a80000",
+      "se_base": "0x00a80000",
+      "se_bytes": "0x00004000",
+      "gic_spi": 353,
+      "gic_intid": 385,
+      "bus_freq_hz": 400000,
+      "gpi_dma_controller": "/soc/qcom,gpi-dma@a00000",
+      "gcc_clocks": {
+        "m_ahb": {"name": "gcc_qupv3_wrap_1_m_ahb_clk", "gcc_id": "0x8f", "cbcr_offset": "0x2313c", "hwcg_bit": 1, "vote_reg": "0x52008", "vote_bit": 20},
+        "s_ahb": {"name": "gcc_qupv3_wrap_1_s_ahb_clk", "gcc_id": "0x90", "cbcr_offset": "0x23140", "hwcg_bit": 1, "vote_reg": "0x52008", "vote_bit": 21},
+        "se_clk": {"name": "gcc_qupv3_wrap1_s0_clk", "gcc_id": "0x64", "cbcr_offset": "0x18004", "vote_reg": "0x52008", "vote_bit": 22, "cmd_rcgr": "0x18010"}
+      }
+    },
+    "gpios": {
+      "tlmm_base": "0x0f100000",
+      "sda":    {"gpio": 32,  "active_mux": 1, "function": "qup1_se0_l0", "dt_lines": "1448-1461"},
+      "scl":    {"gpio": 33,  "active_mux": 1, "function": "qup1_se0_l1", "dt_lines": "1463-1476"},
+      "ven":    {"gpio": 34,  "active_mux": 0, "property": "qcom,sn-ven", "dt_lines": "17161,5450-5463"},
+      "clkreq": {"gpio": 35,  "active_mux": 0, "property": "qcom,sn-clkreq", "dt_lines": "17162,5450-5463"},
+      "irq":    {"gpio": 75,  "active_mux": 0, "property": "qcom,sn-irq", "dt_lines": "17160,5420-5433"},
+      "vbat":   {"gpio": 177, "active_mux": 0, "property": "nxp,sn-vbat", "dt_lines": "17163"}
+    }
+  }
+}

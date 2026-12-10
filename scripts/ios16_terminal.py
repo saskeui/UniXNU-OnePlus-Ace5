@@ -88,6 +88,15 @@ def audio_terminal_source(audio=False):
     return runtime + mapping + '\n' + sia9177 + '\n' + terminal_inc
 
 
+def usb_ncm_source():
+    """Embed opt-in USB CDC-NCM 1.0 framing engine and DWC3/ifnet runtime."""
+    root = Path(__file__).resolve().parents[1]
+    ncm_core = kernel_source((root / 'ios16/terminal/giulia_usb_ncm.h').read_text())
+    ncm_runtime = kernel_source((root / 'ios16/terminal/giulia_usb_ncm_runtime.inc').read_text()).replace(
+        '#ifndef GIULIA_USB_NCM_H\n#include "giulia_usb_ncm.h"\n#endif\n', '')
+    return ncm_core + '\n' + ncm_runtime
+
+
 def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=False, audio=False, modem=False):
     if 'giulia_terminal_command' in usb.read_text():
         raise ValueError('Terminal integration already applied')
@@ -143,6 +152,33 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
         code='extern int giulia_wifi_terminal(const char *);\n'+code
         code=code.replace('    if(gs_command(cmd) || gm_command(cmd) || gr_command(cmd)) return 1;',
                           '    if(giulia_wifi_terminal(cmd) || gs_command(cmd) || gm_command(cmd) || gr_command(cmd)) return 1;')
+    edit(usb, '#include "vermeer_usb_protocol.h"',
+         '#include "vermeer_usb_protocol.h"\n'
+         '#include <kern/locks.h>\n'
+         '#include <sys/kern_event.h>\n'
+         '#include <sys/sockio.h>\n'
+         '#include <sys/kpi_mbuf.h>\n'
+         '#include <net/if.h>\n'
+         '#include <net/if_var.h>\n'
+         '#include <net/if_dl.h>\n'
+         '#include <net/if_media.h>\n'
+         '#include <net/if_types.h>\n'
+         '#include <net/kpi_interface.h>\n'
+         '#include <net/if_ether.h>')
+    edit(usb, 'static void stop_data(void)\n{\n    for (unsigned ep=2;ep<6;ep++) {',
+         usb_ncm_source() + '\nstatic void stop_data(void)\n{\n    gncm_stop_all();\n    for (unsigned ep=2;ep<6;ep++) {')
+    edit(usb, '    wr(DALEPENA,3|(1u<<2)|(1u<<3)|(1u<<5));',
+         '    wr(DALEPENA,3|(1u<<2)|(1u<<3)|(1u<<5)|gncm_configure(u.mps));')
+    edit(usb, '    if (u.setups++<40) printf("VERMEER USB: setup %02x %02x %04x %04x len%u\\n",s[0],s[1],value,index,length);\n    switch (kind) {',
+         '    if (u.setups++<40) printf("VERMEER USB: setup %02x %02x %04x %04x len%u\\n",s[0],s[1],value,index,length);\n'
+         '    if (gncm_handle_setup(s,data)) return;\n    switch (kind) {')
+    edit(usb, '    unsigned ep=(e>>1)&31,type=(e>>6)&15,status=(e>>12)&15;\n    if (type==1) {',
+         '    unsigned ep=(e>>1)&31,type=(e>>6)&15,status=(e>>12)&15;\n'
+         '    if (gncm_handle_ep_event(ep,type,status)) return;\n    if (type==1) {')
+    edit(usb, '        case DATA_PHASE:\n            if (u.set_line) {',
+         '        case DATA_PHASE:\n            if (gncm_ep0_out_complete(ep,(unsigned)n)) break;\n            if (u.set_line) {')
+    edit(usb, '    vm_offset_t qs=ml_io_map(0xa6f8800,0x100);\n    if (!qs) return;',
+         '    gncm_init_dma(width);\n    vm_offset_t qs=ml_io_map(0xa6f8800,0x100);\n    if (!qs) return;')
     edit(usb, 'static void command_line(void)', code + '\nstatic void command_line(void)')
     # Keep ping/sample/status adjacent: the complete-boot-log patch uses them
     # as context when it extends the status response later in the GUI profile.
@@ -174,11 +210,12 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          '        if(shell_n) { transfer(3,TX,shell_n,T_NORMAL);u.tx_bytes+=shell_n; }\n'
          '        return;\n    }\n'
          '    unsigned n=vermeer_debug_copy(&u.cursor,(char *)(u.dma+TX),TX_SIZE);')
-    edit(usb, '    while (!u.failed) {', '    gs_register();\n    while (!u.failed) {')
+    edit(usb, '    while (!u.failed) {', '    gncm_start_net_thread();\n    gs_register();\n    while (!u.failed) {')
     edit(usb, '        transmit();',
          '        ginput_tick(gscreen_now());\n'
-         '        if (!u.configured || !u.dtr) {gs_disconnect();gscreen_disconnect();}\n        transmit();')
+         '        if (!u.configured || !u.dtr) {gs_disconnect();gscreen_disconnect();}\n'
+         '        if (gncm_poll()) count=1;\n        transmit();')
     edit(usb, '    wr(DEVTEN,0);wr(DCTL,rd(DCTL)&~RUN);\n    thread_terminate(current_thread());',
-         '    gs_disconnect();gscreen_disconnect();\n    wr(DEVTEN,0);wr(DCTL,rd(DCTL)&~RUN);\n    thread_terminate(current_thread());')
+         '    gs_disconnect();gscreen_disconnect();gncm_shutdown();\n    wr(DEVTEN,0);wr(DCTL,rd(DCTL)&~RUN);\n    thread_terminate(current_thread());')
     code = kernel_source((root / 'ios16/storage/giulia_terminal_ufs.inc').read_text())
     edit(block, 'static uint64_t vb_device_bytes(void)', code + '\nstatic uint64_t vb_device_bytes(void)')

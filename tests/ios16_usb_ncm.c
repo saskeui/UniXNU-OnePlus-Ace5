@@ -366,6 +366,50 @@ static void test_ep0_control_and_notifications(void)
         0x001fu, GUSBNCM_IF_NCM_COMM, 0u, NULL, 0u, NULL, 0u, NULL) == GUSBNCM_OK);
     assert(cfg.packet_filter == 0x001fu);
 
+    /* GET_NET_ADDRESS / SET_NET_ADDRESS (0x81 / 0x82) */
+    static const uint8_t default_host_mac[6] = GUSBNCM_DEFAULT_HOST_MAC_INIT;
+    static const uint8_t default_dev_mac[6] = GUSBNCM_DEFAULT_DEV_MAC_INIT;
+    assert(memcmp(default_host_mac, default_dev_mac, 6u) != 0);
+    assert((default_dev_mac[0] & 0x03u) == 0x02u);
+    assert((default_host_mac[0] & 0x03u) == 0x02u);
+    assert(gusbncm_handle_control(&cfg, 0xa1u, GUSBNCM_REQ_GET_NET_ADDRESS,
+        0u, GUSBNCM_IF_NCM_COMM, 6u, NULL, 0u, out, sizeof(out), &out_len) == GUSBNCM_OK);
+    assert(out_len == 6u && memcmp(out, default_host_mac, 6u) == 0);
+
+    static const uint8_t custom_mac[6] = { 0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u };
+    static const uint8_t mcast_mac[6] = { 0x01u, 0x00u, 0x5eu, 0x00u, 0x00u, 0x01u };
+    static const uint8_t zero_mac[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    assert(gusbncm_handle_control(&cfg, 0x21u, GUSBNCM_REQ_SET_NET_ADDRESS,
+        0u, GUSBNCM_IF_NCM_COMM, 6u, mcast_mac, 6u, NULL, 0u, NULL) == GUSBNCM_EINVAL);
+    assert(gusbncm_handle_control(&cfg, 0x21u, GUSBNCM_REQ_SET_NET_ADDRESS,
+        0u, GUSBNCM_IF_NCM_COMM, 6u, zero_mac, 6u, NULL, 0u, NULL) == GUSBNCM_EINVAL);
+    assert(gusbncm_handle_control(&cfg, 0x21u, GUSBNCM_REQ_SET_NET_ADDRESS,
+        0u, GUSBNCM_IF_NCM_COMM, 6u, custom_mac, 6u, NULL, 0u, NULL) == GUSBNCM_OK);
+    assert(gusbncm_handle_control(&cfg, 0xa1u, GUSBNCM_REQ_GET_NET_ADDRESS,
+        0u, GUSBNCM_IF_NCM_COMM, 6u, NULL, 0u, out, sizeof(out), &out_len) == GUSBNCM_OK);
+    assert(out_len == 6u && memcmp(out, custom_mac, 6u) == 0);
+
+    /* 8-byte GET_NTB_INPUT_SIZE and clamped wNtbInMaxDatagrams (>32) */
+    gusbncm_put_le32(in + 0, 8192u);
+    gusbncm_put_le16(in + 4, 64u);
+    gusbncm_put_le16(in + 6, 0u);
+    assert(gusbncm_handle_control(&cfg, 0x21u, GUSBNCM_REQ_SET_NTB_INPUT_SIZE,
+        0u, GUSBNCM_IF_NCM_COMM, 8u, in, 8u, NULL, 0u, NULL) == GUSBNCM_OK);
+    assert(cfg.ntb_in_max_size == 8192u && cfg.ntb_in_max_datagrams == GUSBNCM_MAX_DATAGRAMS_PER_NTB);
+    assert(gusbncm_handle_control(&cfg, 0xa1u, GUSBNCM_REQ_GET_NTB_INPUT_SIZE,
+        0u, GUSBNCM_IF_NCM_COMM, 8u, NULL, 0u, out, sizeof(out), &out_len) == GUSBNCM_OK);
+    assert(out_len == 8u && gusbncm_get_le32(out) == 8192u &&
+           gusbncm_get_le16(out + 4) == GUSBNCM_MAX_DATAGRAMS_PER_NTB &&
+           gusbncm_get_le16(out + 6) == 0u);
+
+    /* EP0 OUT data-stage predicate */
+    assert(gusbncm_is_out_data_req(0x21u, GUSBNCM_REQ_SET_NTB_INPUT_SIZE, 0u, GUSBNCM_IF_NCM_COMM, 4u) == 1);
+    assert(gusbncm_is_out_data_req(0x21u, GUSBNCM_REQ_SET_NTB_INPUT_SIZE, 0u, GUSBNCM_IF_NCM_COMM, 8u) == 1);
+    assert(gusbncm_is_out_data_req(0x21u, GUSBNCM_REQ_SET_NTB_INPUT_SIZE, 0u, GUSBNCM_IF_NCM_COMM, 6u) == 0);
+    assert(gusbncm_is_out_data_req(0x21u, GUSBNCM_REQ_SET_MAX_DGRAM_SIZE, 0u, GUSBNCM_IF_NCM_COMM, 2u) == 1);
+    assert(gusbncm_is_out_data_req(0x21u, GUSBNCM_REQ_SET_NET_ADDRESS, 0u, GUSBNCM_IF_NCM_COMM, 6u) == 1);
+    assert(gusbncm_is_out_data_req(0x21u, GUSBNCM_REQ_SET_CRC_MODE, 1u, GUSBNCM_IF_NCM_COMM, 0u) == 0);
+
     /* Wrong interface index rejected. */
     assert(gusbncm_handle_control(&cfg, 0xa1u, GUSBNCM_REQ_GET_NTB_PARAMETERS,
         0u, GUSBNCM_IF_ACM_COMM, 28u, NULL, 0u, out, sizeof(out), &out_len) == GUSBNCM_EINVAL);
@@ -388,12 +432,16 @@ static void test_composite_descriptors_and_mac(void)
     assert(dev[0] == 18u && dev[1] == 0x01u && dev[4] == 0xefu && dev[5] == 0x02u && dev[6] == 0x01u);
     assert(gusbncm_get_le16(dev + 8) == 0x1209u && gusbncm_get_le16(dev + 10) == 0x0002u);
 
+    uint8_t qual[GUSBNCM_QUALIFIER_DESC_LEN];
+    assert(gusbncm_build_qualifier_desc(qual) == GUSBNCM_OK);
+    assert(qual[0] == 10u && qual[1] == 0x06u && qual[4] == 0xefu && qual[5] == 0x02u && qual[6] == 0x01u);
+
     const uint16_t mps_list[2] = { 512u, 64u };
     for (unsigned i = 0u; i < 2u; i++) {
         uint8_t cfg_desc[GUSBNCM_COMPOSITE_CFG_LEN];
         size_t len = 0u;
         assert(gusbncm_build_composite_config_desc(mps_list[i], GUSBNCM_ETH_MAX_LEN, 4u,
-            GUSBNCM_CAP_CRC_MODE | GUSBNCM_CAP_8B_INPUT_SIZE,
+            GUSBNCM_CAP_ALL_SUPPORTED,
             cfg_desc, sizeof(cfg_desc), &len) == GUSBNCM_OK);
         assert(len == GUSBNCM_COMPOSITE_CFG_LEN);
         assert(gusbncm_validate_composite_config_desc(cfg_desc, len, mps_list[i]) == GUSBNCM_OK);
@@ -424,6 +472,73 @@ static void test_composite_descriptors_and_mac(void)
     assert(gusbncm_derive_local_mac("", mac) == GUSBNCM_EINVAL);
 }
 
+static void test_spsc_frame_ring(void)
+{
+    static struct gusbncm_frame_ring ring;
+    static uint8_t fbuf[GUSBNCM_RING_FRAME_CAP + 4u];
+    static uint8_t obuf[GUSBNCM_RING_FRAME_CAP];
+
+    gusbncm_ring_reset(&ring);
+    assert(gusbncm_ring_count(&ring) == 0u);
+    const uint8_t *ptr = NULL;
+    size_t flen = 0u;
+    assert(gusbncm_ring_peek(&ring, &ptr, &flen) == GUSBNCM_EEMPTY);
+    assert(gusbncm_ring_pop(&ring, obuf, sizeof(obuf), &flen) == GUSBNCM_EEMPTY);
+
+    /* Reject undersized and oversized frames. */
+    assert(gusbncm_ring_push(&ring, fbuf, 13u) == GUSBNCM_EINVAL);
+    assert(gusbncm_ring_push(&ring, fbuf, GUSBNCM_RING_FRAME_CAP + 1u) == GUSBNCM_EINVAL);
+    assert(gusbncm_ring_count(&ring) == 0u);
+
+    /* Fill to exact capacity and prove backpressure drop counting. */
+    for (unsigned i = 0u; i < GUSBNCM_RING_SLOTS; i++) {
+        size_t len = 60u + (size_t)(i * 17u) % 1400u;
+        fill_eth_frame(fbuf, len, (uint8_t)i);
+        assert(gusbncm_ring_push(&ring, fbuf, len) == GUSBNCM_OK);
+    }
+    assert(gusbncm_ring_count(&ring) == GUSBNCM_RING_SLOTS);
+    assert(gusbncm_ring_push(&ring, fbuf, 64u) == GUSBNCM_EFULL);
+    assert(ring.drops == 1u);
+
+    /* Peek does not advance tail until consume. */
+    assert(gusbncm_ring_peek(&ring, &ptr, &flen) == GUSBNCM_OK);
+    assert(flen == 60u);
+    assert(gusbncm_ring_count(&ring) == GUSBNCM_RING_SLOTS);
+    gusbncm_ring_consume(&ring);
+    assert(gusbncm_ring_count(&ring) == GUSBNCM_RING_SLOTS - 1u);
+
+    /* Verify remaining frames in order. */
+    for (unsigned i = 1u; i < GUSBNCM_RING_SLOTS; i++) {
+        size_t expect_len = 60u + (size_t)(i * 17u) % 1400u;
+        fill_eth_frame(fbuf, expect_len, (uint8_t)i);
+        assert(gusbncm_ring_pop(&ring, obuf, sizeof(obuf), &flen) == GUSBNCM_OK);
+        assert(flen == expect_len && memcmp(obuf, fbuf, expect_len) == 0);
+    }
+    assert(gusbncm_ring_count(&ring) == 0u);
+
+    /* Unsigned 32-bit head/tail wraparound proof across UINT32_MAX. */
+    ring.head = 0xfffffff8u;
+    ring.tail = 0xfffffff8u;
+    for (unsigned i = 0u; i < 200u; i++) {
+        size_t len = 64u + (i % 64u);
+        fill_eth_frame(fbuf, len, (uint8_t)i);
+        assert(gusbncm_ring_push(&ring, fbuf, len) == GUSBNCM_OK);
+        assert(gusbncm_ring_count(&ring) == 1u);
+        assert(gusbncm_ring_pop(&ring, obuf, sizeof(obuf), &flen) == GUSBNCM_OK);
+        assert(flen == len && memcmp(obuf, fbuf, len) == 0);
+        assert(gusbncm_ring_count(&ring) == 0u);
+    }
+
+    /* Consumer-side drain returns exact count and empties ring. */
+    for (unsigned i = 0u; i < 11u; i++) {
+        fill_eth_frame(fbuf, 128u, (uint8_t)i);
+        assert(gusbncm_ring_push(&ring, fbuf, 128u) == GUSBNCM_OK);
+    }
+    assert(gusbncm_ring_drain(&ring) == 11u);
+    assert(gusbncm_ring_count(&ring) == 0u);
+    assert(gusbncm_ring_drain(&ring) == 0u);
+}
+
 int main(void)
 {
     test_crc32_and_alignment();
@@ -432,6 +547,7 @@ int main(void)
     test_chained_ndp_and_adversarial_rx();
     test_ep0_control_and_notifications();
     test_composite_descriptors_and_mac();
-    puts("USB CDC-NCM 1.0: NTH16/NDP16 framing, CRC32, ZLP, EP0 control, and Composite IAD descriptors passed");
+    test_spsc_frame_ring();
+    puts("USB CDC-NCM 1.0: NTH16/NDP16 framing, CRC32, ZLP, EP0 control, SPSC ring, and Composite IAD descriptors passed");
     return 0;
 }

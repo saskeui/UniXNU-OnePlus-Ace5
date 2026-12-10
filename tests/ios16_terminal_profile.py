@@ -38,6 +38,12 @@ with tempfile.TemporaryDirectory() as folder:
     assert '#define TX_SIZE 16384' in source
     assert '#define RX_SIZE 4096' in source
     assert '#define DMA_SIZE 0x8000' in source
+    assert 'void giulia_usb_ncm_status(void)' in source
+    assert 'PE_parse_boot_argn("giulia_usb_ncm"' in source
+    assert 'if (gncm_handle_setup(s,data)) return;' in source
+    assert 'if (gncm_handle_ep_event(ep,type,status)) return;' in source
+    assert 'if (gncm_poll()) count=1;' in source
+    assert 'ifnet_allocate_extended(&p, &ifp)' in source
     assert 'reboot_kernel(RB_AUTOBOOT,NULL)' in source
     assert 'int giulia_reboot_finish(void)' in source
     assert '0x84000009u' in source

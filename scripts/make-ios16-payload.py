@@ -52,6 +52,7 @@ def main():
     p.add_argument('--dpu-zerocopy',action='store_true',help='Opt-in SM8650 3-slot splash_region zero-copy DPU flip engine (giulia_dpu_zerocopy=1)')
     p.add_argument('--cpufreq',type=int,choices=(0,1,2,3),default=0,help='Opt-in SM8650 EPSS CPUFreq mode (0=off, 1=audit, 2=sustained boost, 3=dynamic display/thermal governor)')
     p.add_argument('--core-idle',type=int,choices=(0,1,2),default=0,help='Opt-in SM8650 standby idle policy (0=WFI, 1=screen-off EPSS floor + Prime gate, 2=PSCI retention)')
+    p.add_argument('--usb-ncm',action='store_true',help='Opt-in Composite USB CDC-ACM + CDC-NCM 480 Mbps Ethernet en1 (giulia_usb_ncm=1)')
     p.add_argument('--quiet-tracers',action='store_true',help='Silence default-on kernel tracers (sweetiolog=- sweetnull=- sweetsample=-)')
     a=p.parse_args()
     if a.trace_launch_services:a.trace_services=True
@@ -117,6 +118,8 @@ def main():
         raise ValueError('--dpu-zerocopy requires a GUI root and a kernel compiled with 3-slot zero-copy DPU')
     if a.core_idle and b'GIULIA IDLE:' not in a.kernel.read_bytes():
         raise ValueError('--core-idle requires a kernel compiled with Wave 4A idle power support')
+    if a.usb_ncm and b'GIULIA NCM:' not in a.kernel.read_bytes():
+        raise ValueError('--usb-ncm requires a kernel compiled with Wave 5B USB CDC-NCM support')
     if a.fb_threads is not None and (not a.root_report or not platform_match.get('gui')):
         raise ValueError('--fb-threads requires a GUI root entry')
     if a.cpus>1 and b'SWEET CPU: only single-CPU bring-up is supported' in a.kernel.read_bytes():
@@ -128,6 +131,7 @@ def main():
     args=f'-v serial=3 debug=0x14e cpus={a.cpus} rd=vermeerufs0 vermeer_usb=1 vermeer_ufs_highdma=1'
     if a.cpufreq:args+=f' giulia_cpufreq={a.cpufreq}'
     if a.core_idle:args+=f' giulia_core_idle={a.core_idle}'
+    if a.usb_ncm:args+=' giulia_usb_ncm=1'
     if a.debug_terminal:
         if b'GIULIA SHELL: /dev/giulia-debug ready;' not in a.kernel.read_bytes():
             raise ValueError('Debug terminal requires protocol 2 kernel')

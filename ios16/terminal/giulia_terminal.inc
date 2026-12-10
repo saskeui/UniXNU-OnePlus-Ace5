@@ -15,6 +15,26 @@ extern void giulia_ufs_debug(void);
 extern void giulia_power_status(void);
 extern void giulia_battery_status(void);
 extern void giulia_idle_status(void);
+extern void giulia_usb_ncm_status(void);
+#ifndef GIULIA_PLATFORM_INCLUDED
+#define GIULIA_PLATFORM_INCLUDED 0
+#endif
+#if GIULIA_PLATFORM_INCLUDED
+extern int giulia_platform_terminal(const char *cmd);
+#else
+static int giulia_platform_terminal(const char *cmd)
+{
+    if(!strcmp(cmd,"platform.pas.probe") || !strcmp(cmd,"platform.smem.status")) {
+        printf("GIULIA PLATFORM: command=%s compiled=0 service=unavailable stage=not-compiled writes=0\n",cmd);
+        return 1;
+    }
+    if(!strncmp(cmd,"platform.",9)) {
+        printf("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status writes=0\n");
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 static int giulia_terminal_proc(proc_t p, void *arg)
 {
@@ -31,6 +51,8 @@ static int giulia_terminal_command(const char *cmd)
     if(!strcmp(cmd,"power.status")) {giulia_power_status();return 1;}
     if(!strcmp(cmd,"battery.status")) {giulia_battery_status();return 1;}
     if(!strcmp(cmd,"idle.status")) {giulia_idle_status();return 1;}
+    if(!strcmp(cmd,"usb.ncm.status")) {giulia_usb_ncm_status();return 1;}
+    if(giulia_platform_terminal(cmd))return 1;
     if(!strcmp(cmd,"display.dpu.status")) {(void)giulia_display_dpu_status();return 1;}
     if(!strcmp(cmd,"display.dpu.flip")) {(void)giulia_display_dpu_flip();return 1;}
     if(!strncmp(cmd,"display.brightness ",19)) {
@@ -78,7 +100,7 @@ static int giulia_terminal_command(const char *cmd)
     } else if (!strcmp(cmd,"bootargs")) {
         const char *names[]={"cpus","serial","vermeer_usb","giulia_touch","giulia_touch_gpio",
             "giulia_keys","giulia_haptics","giulia_bt","giulia_gpu","giulia_wifip","giulia_ufs_probe","vermeer_ufs_highdma",
-            "giulia_cpufreq","giulia_cpufreq_max_mhz","giulia_core_idle","giulia_battery_spmi","giulia_battery_vbus","giulia_display_sleep","giulia_backlight","giulia_display_hz","giulia_dpu_zerocopy"};
+            "giulia_cpufreq","giulia_cpufreq_max_mhz","giulia_core_idle","giulia_battery_spmi","giulia_battery_vbus","giulia_usb_ncm","giulia_display_sleep","giulia_backlight","giulia_display_hz","giulia_dpu_zerocopy"};
         for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
             int value=0;
             int present=PE_parse_boot_argn(names[i],&value,sizeof(value));
@@ -107,6 +129,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: slider=slider.status,slider.calibrate,slider.hid,slider.stop compiled=%u requires=giulia_slider1+gh3 default_hid=0\n",GIULIA_KEYS_INCLUDED);
         printf("GIULIA TERM: audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0\n");
         printf("GIULIA TERM: power=power.status,battery.status,idle.status cpufreq=0..3(epss+governor) core_idle=0..2(psci-ro+prime-gate) battery=IOPMPowerSource(spmi-ro) thermal=tsens-v2\n");
+        printf("GIULIA TERM: platform=platform.pas.probe,platform.smem.status compiled=%u probe=read-only smem=0x81d00000 ipcc=0x00406000 writes=0\n",GIULIA_PLATFORM_INCLUDED);
         printf("GIULIA TERM: display=display.dpu.status,display.dpu.flip,display.brightness,display.hz compiled=%u dpu=read-only-clock-gated zerocopy=opt-in(giulia_dpu_zerocopy=1) backlight=AA577-0x51 hz_opt_in=60,120\n",GIULIA_DISPLAY_CTRL_INCLUDED);
     } else return 0;
     printf("GIULIA TERM: end %s\n",cmd);
