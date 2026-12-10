@@ -94,15 +94,26 @@ class Terminal(unittest.TestCase):
             with self.assertRaises(ValueError): terminal.wire_command(command)
 
     def test_display_dpu_brightness_and_hz_wire_validation(self):
-        for command in ('display.dpu.status', 'display.brightness 0', 'display.brightness 50',
+        for command in ('display.dpu.status', 'display.dpu.flip', 'display.brightness 0', 'display.brightness 50',
                         'display.brightness 100', 'display.hz 60', 'display.hz 120'):
             self.assertEqual(terminal.wire_command(command), (command + '\n').encode())
-        for command in ('display.dpu.status now', 'display.brightness', 'display.brightness -1',
+        for command in ('display.dpu.status now', 'display.dpu.flip now', 'display.dpu.flip 1', 'display.dpu.flip;ping',
+                        'display.brightness', 'display.brightness -1',
                         'display.brightness 101', 'display.brightness 0x32', 'display.brightness 50 extra',
                         'display.hz', 'display.hz 90', 'display.hz 144', 'display.hz 120;ping',
                         'display.hz 60\nping', 'display.unknown'):
             with self.assertRaises(ValueError):
                 terminal.wire_command(command)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                commands = terminal.Commands(capture, 'fake')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch display.dpu.flip 2')
+                commands.accept('all')
+                self.assertNotIn('display.dpu.flip', commands.queue)
+            finally:
+                capture.close()
 
     def test_haptics_commands_validate_read_only_probe_and_buzz_bounds(self):
         self.assertEqual(terminal.wire_command('haptics.status'), b'haptics.status\n')
@@ -119,6 +130,27 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(commands.accept('watch haptics.status 2'), 'Polling enabled.')
                 with self.assertRaises(ValueError):
                     commands.accept('watch haptics.buzz 2')
+            finally:
+                capture.close()
+
+    def test_bt_commands_validate_read_only_status_and_opt_in_probe(self):
+        self.assertEqual(terminal.wire_command('bt.status'), b'bt.status\n')
+        self.assertEqual(terminal.wire_command('bt.probe'), b'bt.probe\n')
+        for command in ('bt.status now', 'bt.probe now', 'bt.probe;ping', 'bt.status\nping',
+                        'bt.start', 'bt.scan', 'bt.reset'):
+            with self.assertRaises(ValueError): terminal.wire_command(command)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                capture.feed(b'GIULIA BT: status probe=0 clocks_on=1 se_probed=1 hw_ready=1 writes=0\n')
+                self.assertEqual(len(capture.filtered('bt')), 1)
+                commands = terminal.Commands(capture, 'fake')
+                self.assertEqual(commands.accept('watch bt.status 2'), 'Polling enabled.')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch bt.probe 2')
+                commands.watch = None
+                commands.accept('all')
+                self.assertNotIn('bt.probe', commands.queue)
             finally:
                 capture.close()
 

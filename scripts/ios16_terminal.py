@@ -60,11 +60,14 @@ def display_terminal_source(gui=False):
     if gui:
         return ('#define GIULIA_DISPLAY_CTRL_INCLUDED 1\n'
                 'extern int giulia_display_dpu_status(void);\n'
+                'extern int giulia_display_dpu_flip(void);\n'
                 'extern int giulia_display_set_brightness_pct(unsigned);\n'
                 'extern int giulia_display_set_hz(unsigned);\n')
     return ('#define GIULIA_DISPLAY_CTRL_INCLUDED 0\n'
             'static int giulia_display_dpu_status(void) {\n'
             '    printf("GIULIA DPU: compiled=0 service=unavailable stage=not-compiled\\n");return 0;\n}\n'
+            'static int giulia_display_dpu_flip(void) {\n'
+            '    printf("GIULIA DPU FLIP: compiled=0 service=unavailable stage=not-compiled\\n");return 0;\n}\n'
             'static int giulia_display_set_brightness_pct(unsigned pct) {\n'
             '    (void)pct;printf("GIULIA DISPLAY: compiled=0 service=unavailable stage=not-compiled\\n");return 0;\n}\n'
             'static int giulia_display_set_hz(unsigned hz) {\n'
@@ -72,13 +75,17 @@ def display_terminal_source(gui=False):
 
 
 def audio_terminal_source(audio=False):
-    """Embed board metadata queries without acquiring audio hardware resources."""
+    """Embed board metadata queries and read-only QUPv3 I2C4 SIA9177 probe."""
     root = Path(__file__).resolve().parents[1]
     mapping = kernel_source((root/'ios16/audio/giulia_audio_mapping.h').read_text()).replace(
         '#include <stdint.h>\n', '').replace('#include <stddef.h>\n', '')
+    sia9177 = kernel_source((root/'ios16/audio/giulia_audio_sia9177.h').read_text()).replace(
+        '#include <stdint.h>\n', '').replace('#include <stddef.h>\n', '')
+    terminal_inc = kernel_source((root/'ios16/audio/giulia_audio_terminal.inc').read_text()).replace(
+        '#ifndef GIULIA_AUDIO_SIA9177_H\n#include "giulia_audio_sia9177.h"\n#endif\n', '')
     runtime = ('extern int giulia_audio_runtime_command(const char *);\n' if audio else
                'static int giulia_audio_runtime_command(const char *cmd) {(void)cmd;return 0;}\n')
-    return runtime + mapping + '\n' + kernel_source((root/'ios16/audio/giulia_audio_terminal.inc').read_text())
+    return runtime + mapping + '\n' + sia9177 + '\n' + terminal_inc
 
 
 def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=False, audio=False, modem=False):
@@ -95,6 +102,11 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
     haptics = kernel_source((root/'ios16/platform/giulia_platform_haptics.inc').read_text()).replace(
         '/* GIULIA_HAPTICS_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/platform/giulia_platform_haptics.h').read_text()).replace('#include <stdint.h>\n', ''))
+    bt = kernel_source((root/'ios16/bt/giulia_bt.inc').read_text()).replace(
+        '/* GIULIA_BT_UART_CORE is embedded here by the profile generator. */',
+        kernel_source((root/'ios16/bt/giulia_bt_geni_uart.h').read_text())).replace(
+        '/* GIULIA_BT_HCI_CORE is embedded here by the profile generator. */',
+        kernel_source((root/'ios16/bt/giulia_bt_hci_qca.h').read_text()))
     screen = kernel_source((root/'ios16/terminal/giulia_screen.inc').read_text()).replace(
         '/* GIULIA_SCREEN_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/terminal/giulia_screen.h').read_text()).replace('#include <stdint.h>\n','').replace('#include <stddef.h>\n',''))
@@ -114,7 +126,7 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
     code = (keys_terminal_source(gui) + display_terminal_source(gui) + gpu_terminal_source(gpu) + 'extern unsigned long gPhysBase, gPhysSize;\n' +
             usb_core + '\n' + shell + '\n' +
             kernel_source((root/'ios16/terminal/giulia_mmio.inc').read_text()) + '\n' +
-            reboot + '\n' + haptics + '\n' + screen + '\n' + audio_terminal_source(audio) + '\n' +
+            reboot + '\n' + haptics + '\n' + bt + '\n' + screen + '\n' + audio_terminal_source(audio) + '\n' +
             kernel_source((root / 'ios16/terminal/giulia_terminal.inc').read_text()))
     if audio:
         code = code.replace('audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0',
@@ -138,8 +150,8 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          '    else if (giulia_terminal_command(u.command)) {}\n'
          '    else if (!strcmp(u.command,"ping"))')
     edit(usb, 'commands help status ping replay',
-         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
-         + ' keys.status power.status slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz'
+         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
+         + ' keys.status power.status slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip'
          + (' audio.preflight audio.start audio.stop audio.test' if audio else ''))
     if modem:
         edit(usb, 'audio.status audio.map',

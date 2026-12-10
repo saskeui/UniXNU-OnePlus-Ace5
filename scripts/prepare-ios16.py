@@ -522,6 +522,8 @@ def main():
         'usb_rx_buffer_bytes':4096,
         'haptics_probe_included':True,
         'haptics_hardware':'PM8550B SPMI v7 SID 7 HAP525_HV (0xf000/0xf100/0xf200)',
+        'bt_uart_foundation_included':True,
+        'bt_hardware':'WCN7850 (bt_kiwi) QUPv3 GENI HS-UART 0x00898000 (SPI 461, GPIO 16/17/18/24..27)',
         'high_physical_cache_sync_fix':True,
         'debug_userland_trust_included':bool(debug_trust),
         'usb_terminal_host':'debug-terminal.cmd',

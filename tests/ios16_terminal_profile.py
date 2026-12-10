@@ -17,7 +17,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert 'if(!strcmp(cmd,"power.status")) {giulia_power_status();return 1;}' in source
     assert 'GIULIA TERM: power=power.status' in source
     assert 'if(!strcmp(cmd,"display.dpu.status")) {(void)giulia_display_dpu_status();return 1;}' in source
-    assert 'display.dpu.status display.brightness display.hz' in source
+    assert 'if(!strcmp(cmd,"display.dpu.flip")) {(void)giulia_display_dpu_flip();return 1;}' in source
+    assert 'display.dpu.status display.brightness display.hz display.dpu.flip' in source
     if (profile/'0083-giulia-physical-keys.patch').is_file():
         assert '#define GIULIA_KEYS_INCLUDED 1' in source
         assert 'extern void giulia_keys_debug(void);' in source
@@ -31,6 +32,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert 'GIULIA REG: mapped slot=' in source
     assert 'gr_command(cmd)' in source
     assert 'ghap_command(cmd)' in source
+    assert 'gbt_command(cmd)' in source
+    assert 'bt.status bt.probe' in source
     assert 'gtusb_pace_step(&pace,' in source
     assert '#define TX_SIZE 16384' in source
     assert '#define RX_SIZE 4096' in source

@@ -19,9 +19,10 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
                    'wifi.start','wifi.status','reboot.fastboot','reboot.status',
                    'haptics.status',
+                   'bt.status','bt.probe',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status',
-                   'display.dpu.status',
+                   'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
                    'audio.status','audio.map','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume',
@@ -42,6 +43,7 @@ TOPICS = {
     'panic': r'panic|fault|exception|crash|abort',
     'power': r'GIULIA POWER:|GIULIA CPUFREQ:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
     'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
+    'bt': r'GIULIA BT:|WCN7850|BT_KIWI|GENI.*898000|\bHCI\b|\bEDL\b',
     'all': r'.',
 }
 HELP = '''Device commands (new kernel needed except help/ping/status/replay/sample):
@@ -69,6 +71,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   reboot.status           inspect a pending reboot request
   haptics.status          read-only PM8550B SPMI v7 HV-Haptics probe (no writes)
   haptics.buzz MS [MV]    opt-in direct-play buzz (10..500 ms, 500..3500 mV; requires giulia_debug=1 giulia_haptics=1)
+  bt.status               read-only WCN7850 GPIO 16..18/24..27 + GCC + GENI 0x00898000 probe (no writes)
+  bt.probe                opt-in WCN7850 H4 HCI/EDL probe at 115200 bps (requires giulia_debug=1 giulia_bt=1)
   screen.start            live screen with mouse/keyboard controls in browser
   screen.stop             stop screen transfer (logs and commands continue)
   screen.snapshot         save a real framebuffer screenshot as PNG
@@ -77,6 +81,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   keys.status             cached physical key readings, delivery counters and errors
   power.status            live EPSS domain MHz, governor state, display-off and TSENS v2 C
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
+  display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)
   display.hz 60 / 120     opt-in AA577 8-cmd DCS refresh switch (AR pause/resume + auto-revert)
   slider.status           cached AK09970 state; worker is opt-in and requires gh=3
@@ -87,7 +92,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
 Host commands:
   :help                  this help
   logs TOPIC             retained session logs, NOT fresh hardware queries
-                         wifi gpu audio modem touch display ufs usb process panic power haptics all
+                         wifi gpu audio modem touch display ufs usb process panic power haptics bt all
   all                    queue all bounded device queries
   collect                all queries + retained RAM replay + GUI sample;
                          saves a diagnostic bundle after 15 seconds
@@ -378,7 +383,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','reboot.fastboot','haptics.buzz','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

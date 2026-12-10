@@ -4,7 +4,7 @@ import re
 from ios16_sources import MODULES, module_for
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVERS = {'audio', 'display', 'gpu', 'keys', 'modem', 'slider', 'storage', 'touch', 'trust', 'wifi'}
+DRIVERS = {'audio', 'bt', 'display', 'gpu', 'keys', 'modem', 'slider', 'storage', 'touch', 'trust', 'wifi'}
 ALLOWED = {name: {'common', 'platform', 'vendor'} for name in DRIVERS}
 ALLOWED.update(common=set(), platform={'common'}, terminal={'common', 'platform'})
 
@@ -42,7 +42,7 @@ def validate(root=ROOT):
                 errors.append(f'{path.name}: unresolved repository include: {include}')
         if module in DRIVERS:
             code = re.sub(r'/\*.*?\*/|//[^\n]*', '', source, flags=re.S)
-            for full, target in re.findall(r'\b(giulia_(audio|display|gpu|keys|modem|slider|touch|wifi)_\w+)\s*\(', code):
+            for full, target in re.findall(r'\b(giulia_(audio|bt|display|gpu|keys|modem|slider|touch|wifi)_\w+)\s*\(', code):
                 if target != module and full not in public_symbols:
                     errors.append(f'{path.name}: direct call/declaration into {target}: {full}')
     for module in ('wifi', 'gpu', 'audio', 'modem'):

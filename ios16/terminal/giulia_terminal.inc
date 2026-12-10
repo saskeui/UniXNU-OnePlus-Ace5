@@ -28,6 +28,7 @@ static int giulia_terminal_command(const char *cmd)
     if(!strcmp(cmd,"keys.status")) {giulia_keys_debug();return 1;}
     if(!strcmp(cmd,"power.status")) {giulia_power_status();return 1;}
     if(!strcmp(cmd,"display.dpu.status")) {(void)giulia_display_dpu_status();return 1;}
+    if(!strcmp(cmd,"display.dpu.flip")) {(void)giulia_display_dpu_flip();return 1;}
     if(!strncmp(cmd,"display.brightness ",19)) {
         const char *p=cmd+19;unsigned pct=0;
         if(!ginput_uint(&p,100,&pct) || !ginput_end(p)) {
@@ -47,13 +48,14 @@ static int giulia_terminal_command(const char *cmd)
         (void)giulia_display_set_hz(hz);return 1;
     }
     if(!strncmp(cmd,"display.",8)) {
-        printf("GIULIA DISPLAY: rejected=invalid-command commands=display.dpu.status,display.brightness,display.hz\n");return 1;
+        printf("GIULIA DISPLAY: rejected=invalid-command commands=display.dpu.status,display.dpu.flip,display.brightness,display.hz\n");return 1;
     }
     if(giulia_slider_terminal(cmd))return 1;
     if(gaudio_command(cmd))return 1;
     if(giulia_gpu_terminal(cmd))return 1;
     if(gscreen_command(cmd))return 1;
     if(ghap_command(cmd))return 1;
+    if(gbt_command(cmd))return 1;
     if(gs_command(cmd) || gm_command(cmd) || gr_command(cmd)) return 1;
     if (!strcmp(cmd,"info")) {
         printf("GIULIA TERM: protocol=2 board=OnePlus-Ace-5 soc=SM8650\n%s\n",version);
@@ -71,8 +73,8 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: processes=%u limit=128 truncated=%u\n",count,count==128);
     } else if (!strcmp(cmd,"bootargs")) {
         const char *names[]={"cpus","serial","vermeer_usb","giulia_touch","giulia_touch_gpio",
-            "giulia_keys","giulia_haptics","giulia_gpu","giulia_wifip","giulia_ufs_probe","vermeer_ufs_highdma",
-            "giulia_cpufreq","giulia_cpufreq_max_mhz","giulia_display_sleep","giulia_backlight","giulia_display_hz"};
+            "giulia_keys","giulia_haptics","giulia_bt","giulia_gpu","giulia_wifip","giulia_ufs_probe","vermeer_ufs_highdma",
+            "giulia_cpufreq","giulia_cpufreq_max_mhz","giulia_display_sleep","giulia_backlight","giulia_display_hz","giulia_dpu_zerocopy"};
         for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
             int value=0;
             int present=PE_parse_boot_argn(names[i],&value,sizeof(value));
@@ -93,6 +95,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: protocol=2 shell=PTY-daemon giulia_debug=%d reg=map/read/write/rmw/dump/unmap (requires giulia_mmio=1)\n",gs_enabled());
         printf("GIULIA TERM: reboot=reboot.fastboot,reboot.status (requires giulia_debug=1; sync before reset)\n");
         printf("GIULIA TERM: haptics=haptics.status,haptics.buzz pmic=PM8550B spmi=0x0c42d000 sid=7 probe=read-only buzz_requires=giulia_debug=1+giulia_haptics=1\n");
+        printf("GIULIA TERM: bt=bt.status,bt.probe chip=WCN7850 geni=0x00898000 spi=461 gpio=16,17,18,24..27 status=read-only probe_requires=giulia_debug=1+giulia_bt=1\n");
         printf("GIULIA TERM: screen=screen.start,screen.stop,screen.snapshot,screen.configure GSC1 RGB565_LE max_size=160..2780 max_fps=1..30 default=695,1\n");
         printf("GIULIA TERM: input=input.status,input.touch,input.key,input.button,input.release,input.keepalive coordinates=0..65535 lease_ms=3000\n");
         printf("GIULIA TERM: gpu=gpu.status,gpu.observe compiled=%u observation=explicit-read-only hardware_ready=0\n",GIULIA_GPU_INCLUDED);
@@ -100,7 +103,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: slider=slider.status,slider.calibrate,slider.hid,slider.stop compiled=%u requires=giulia_slider1+gh3 default_hid=0\n",GIULIA_KEYS_INCLUDED);
         printf("GIULIA TERM: audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0\n");
         printf("GIULIA TERM: power=power.status cpufreq=0..3(epss+governor) thermal=tsens-v2\n");
-        printf("GIULIA TERM: display=display.dpu.status,display.brightness,display.hz compiled=%u dpu=read-only-clock-gated backlight=AA577-0x51 hz_opt_in=60,120\n",GIULIA_DISPLAY_CTRL_INCLUDED);
+        printf("GIULIA TERM: display=display.dpu.status,display.dpu.flip,display.brightness,display.hz compiled=%u dpu=read-only-clock-gated zerocopy=opt-in(giulia_dpu_zerocopy=1) backlight=AA577-0x51 hz_opt_in=60,120\n",GIULIA_DISPLAY_CTRL_INCLUDED);
     } else return 0;
     printf("GIULIA TERM: end %s\n",cmd);
     return 1;

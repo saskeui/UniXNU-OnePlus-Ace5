@@ -3,8 +3,11 @@
  * Wave 2A: Strictly read-only SM8650 MDSS DPU 10.0 telemetry (display.dpu.status).
  * Wave 2B: AA577 OLED backlight DBV (0x51 hi lo) + AppleARMBacklight CoreBrightness
  *          service + opt-in AA577 60<->120 Hz DCS switching (display.hz).
+ * Wave 3A: Opt-in (giulia_dpu_zerocopy=1) 3-slot splash_region hardware DPU
+ *          SSPP_SRC0_ADDR + CTL_FLUSH zero-copy flip engine & display.dpu.flip.
  * All ARM64 MMIO uses non-writeback ldr/str inline asm for Gunyah EL2 ESR.ISV=1.
  */
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
 static AppleCLCD *giulia_display_ctrl_fb;
 
 static void giulia_display_ctrl_register(AppleCLCD *fb)
@@ -50,16 +53,28 @@ static int giulia_dpu_ensure_space(void *ctx, unsigned space)
     AppleCLCD *fb = (AppleCLCD *)ctx;
     if (!fb) return 0;
     if (space == GDPU_SPACE_GCC) {
-        if (!fb->fDpuGcc) fb->fDpuGcc = ml_io_map((vm_offset_t)GDPU_GCC_PHYS, GDPU_GCC_SIZE);
-        return fb->fDpuGcc != 0;
+        vm_offset_t base = __atomic_load_n(&fb->fDpuGcc, __ATOMIC_ACQUIRE);
+        if (!base) {
+            base = ml_io_map((vm_offset_t)GDPU_GCC_PHYS, GDPU_GCC_SIZE);
+            if (base) __atomic_store_n(&fb->fDpuGcc, base, __ATOMIC_RELEASE);
+        }
+        return base != 0;
     }
     if (space == GDPU_SPACE_DISPCC) {
-        if (!fb->fDpuDispcc) fb->fDpuDispcc = ml_io_map((vm_offset_t)GDPU_DISPCC_PHYS, GDPU_DISPCC_SIZE);
-        return fb->fDpuDispcc != 0;
+        vm_offset_t base = __atomic_load_n(&fb->fDpuDispcc, __ATOMIC_ACQUIRE);
+        if (!base) {
+            base = ml_io_map((vm_offset_t)GDPU_DISPCC_PHYS, GDPU_DISPCC_SIZE);
+            if (base) __atomic_store_n(&fb->fDpuDispcc, base, __ATOMIC_RELEASE);
+        }
+        return base != 0;
     }
     if (space == GDPU_SPACE_MDSS) {
-        if (!fb->fDpuMdss) fb->fDpuMdss = ml_io_map((vm_offset_t)GDPU_MDSS_PHYS, GDPU_MDSS_SIZE);
-        return fb->fDpuMdss != 0;
+        vm_offset_t base = __atomic_load_n(&fb->fDpuMdss, __ATOMIC_ACQUIRE);
+        if (!base) {
+            base = ml_io_map((vm_offset_t)GDPU_MDSS_PHYS, GDPU_MDSS_SIZE);
+            if (base) __atomic_store_n(&fb->fDpuMdss, base, __ATOMIC_RELEASE);
+        }
+        return base != 0;
     }
     return 0;
 }
@@ -68,34 +83,74 @@ static uint32_t giulia_dpu_read(void *ctx, unsigned space, unsigned offset)
 {
     AppleCLCD *fb = (AppleCLCD *)ctx;
     if (!fb || (offset & 3u) != 0u) return 0xffffffffu;
-    if (space == GDPU_SPACE_GCC && fb->fDpuGcc && offset < GDPU_GCC_SIZE) {
-        return giulia_dpu_mmio_read(fb->fDpuGcc, offset);
+    if (space == GDPU_SPACE_GCC && offset < GDPU_GCC_SIZE) {
+        vm_offset_t base = __atomic_load_n(&fb->fDpuGcc, __ATOMIC_ACQUIRE);
+        if (base) return giulia_dpu_mmio_read(base, offset);
     }
-    if (space == GDPU_SPACE_DISPCC && fb->fDpuDispcc && offset < GDPU_DISPCC_SIZE) {
-        return giulia_dpu_mmio_read(fb->fDpuDispcc, offset);
+    if (space == GDPU_SPACE_DISPCC && offset < GDPU_DISPCC_SIZE) {
+        vm_offset_t base = __atomic_load_n(&fb->fDpuDispcc, __ATOMIC_ACQUIRE);
+        if (base) return giulia_dpu_mmio_read(base, offset);
     }
-    if (space == GDPU_SPACE_MDSS && fb->fDpuMdss && offset < GDPU_MDSS_SIZE) {
-        return giulia_dpu_mmio_read(fb->fDpuMdss, offset);
+    if (space == GDPU_SPACE_MDSS && offset < GDPU_MDSS_SIZE) {
+        vm_offset_t base = __atomic_load_n(&fb->fDpuMdss, __ATOMIC_ACQUIRE);
+        if (base) return giulia_dpu_mmio_read(base, offset);
     }
     return 0xffffffffu;
 }
 
-/* Strictly bounded MDSS-only write (INTF1 AR pause/resume & VSYNC config); never writes GCC/DISPCC. */
+/* Strictly bounded MDSS-only write (INTF1 AR/VSYNC + opt-in discovered CTL/SSPP
+ * flip registers); never writes GCC, DISPCC, or unverified MDSS offsets. */
 static void giulia_dpu_write(void *ctx, unsigned space, unsigned offset, uint32_t value)
 {
     AppleCLCD *fb = (AppleCLCD *)ctx;
-    if (!fb || space != GDPU_SPACE_MDSS || !fb->fDpuMdss || (offset & 3u) != 0u) return;
-    if (offset != (GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG) &&
-        offset != (GDPU_INTF1_BASE + GDPU_INTF_TEAR_SYNC_VSYNC)) {
-        return;
-    }
-    giulia_dpu_mmio_write(fb->fDpuMdss, offset, value);
+    if (!fb || space != GDPU_SPACE_MDSS) return;
+    vm_offset_t base = __atomic_load_n(&fb->fDpuMdss, __ATOMIC_ACQUIRE);
+    if (!base || !gdpu_mdss_write_allowed(&fb->fDpuZc, offset)) return;
+    giulia_dpu_mmio_write(base, offset, value);
 }
 
 static void giulia_dpu_sleep_ms(void *ctx, unsigned ms)
 {
     (void)ctx;
     IOSleep(ms);
+}
+
+static void giulia_dpu_delay_us(void *ctx, unsigned us)
+{
+    (void)ctx;
+    if (us >= 1000u) IOSleep(us / 1000u);
+    else IODelay(us);
+}
+
+static void giulia_dpu_clean_slot(void *ctx, unsigned slot, uint32_t pa, uint32_t bytes)
+{
+    AppleCLCD *fb = (AppleCLCD *)ctx;
+    if (!fb || slot >= GDPU_ZC_SLOT_COUNT || bytes == 0u ||
+        !gdpu_zc_pa_in_pool(pa, bytes)) {
+        return;
+    }
+    uintptr_t va = fb->fDpuSlotVa[slot];
+    if (va == 0) return;
+#if defined(__aarch64__)
+    if (fb->fDpuSlotCached[slot]) {
+        uint64_t ctr = 0ULL;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        unsigned dmin = (unsigned)((ctr >> 16) & 15u);
+        size_t line = (size_t)4u << dmin;
+        if (line >= 16u && line <= 4096u) {
+            uintptr_t start = va & ~(uintptr_t)(line - 1u);
+            uintptr_t last = (va + (uintptr_t)bytes - 1u) & ~(uintptr_t)(line - 1u);
+            for (uintptr_t at = start; ; at += line) {
+                __asm__ volatile("dc cvac, %0" : : "r"(at) : "memory");
+                if (at == last) break;
+            }
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)va;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 static uint64_t giulia_dpu_now_us(void *ctx)
@@ -460,6 +515,7 @@ void AppleCLCD::startBacklight()
     setProperty("GiuliaDisplayHzOptIn", fDisplayHzAllowed);
 
     giulia_display_ctrl_register(this);
+    startZeroCopy();
 
     int bl_enabled = 1;
     if (PE_parse_boot_argn("giulia_backlight", &bl_enabled, sizeof(bl_enabled)) && bl_enabled == 0) {
@@ -506,6 +562,207 @@ void AppleCLCD::startBacklight()
         GDPU_AA577_DBV_MIN_VISIBLE, GDPU_AA577_DBV_MAX, fBacklightDbv, fBacklightWorkerStarted ? 1u : 0u);
 }
 
+void AppleCLCD::startZeroCopy()
+{
+    if (fDisplayPowerLock == NULL || fCaptureLock == NULL) return;
+    IOLockLock(fDisplayPowerLock);
+    IOLockLock(fCaptureLock);
+    gdpu_zero(&fDpuZc, (unsigned)sizeof(fDpuZc));
+    for (unsigned s = 0u; s < GDPU_ZC_SLOT_COUNT; s++) {
+        fDpuSlotVa[s] = 0;
+        fDpuSlotCached[s] = false;
+    }
+    fDpuSlotVa[0] = fPixels;
+
+    int zc_arg = 0;
+    unsigned opt_in = (PE_parse_boot_argn("giulia_dpu_zerocopy", &zc_arg, sizeof(zc_arg)) && zc_arg == 1) ? 1u : 0u;
+    const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
+        giulia_dpu_write, giulia_dpu_sleep_ms, giulia_dpu_now_us };
+    int rc = gdpu_zc_init(&fDpuZc, &dpu_io, opt_in);
+    if (opt_in && rc == GDPU_FLIP_OK) {
+        if (fDpuSlotVa[0] == 0) {
+            fDpuZc.ready = 0u;
+            fDpuZc.fallback_active = 1u;
+            fDpuZc.fallback_reason = GDPU_FLIP_IO_ERROR;
+            fDpuZc.fallbacks++;
+            rc = GDPU_FLIP_IO_ERROR;
+        } else {
+            for (unsigned s = 1u; s < GDPU_ZC_SLOT_COUNT; s++) {
+                uint32_t pa = fDpuZc.slot_pa[s];
+                vm_offset_t mapped = gdpu_zc_pa_in_pool(pa, GDPU_SPLASH_SLOT_BYTES) ?
+                    ml_io_map_wcomb((vm_offset_t)pa, (vm_size_t)GDPU_SPLASH_SLOT_BYTES) : 0;
+                if (mapped == 0) {
+                    fDpuZc.ready = 0u;
+                    fDpuZc.fallback_active = 1u;
+                    fDpuZc.fallback_reason = GDPU_FLIP_IO_ERROR;
+                    fDpuZc.fallbacks++;
+                    rc = GDPU_FLIP_IO_ERROR;
+                    break;
+                }
+                fDpuSlotVa[s] = (uintptr_t)mapped;
+                fDpuSlotCached[s] = false;
+            }
+        }
+    }
+    bool ready = (fDpuZc.ready != 0u && !fDpuZc.fallback_active);
+    bool fb_active = (fDpuZc.fallback_active != 0u);
+    unsigned ctl_idx = fDpuZc.ctl_index;
+    uint32_t pipes = fDpuZc.pipe_mask;
+    uint32_t flush = fDpuZc.flush_mask;
+    unsigned need_start = fDpuZc.need_start;
+    unsigned reason = fDpuZc.fallback_reason;
+    uint32_t pa0 = fDpuZc.slot_pa[0], pa1 = fDpuZc.slot_pa[1], pa2 = fDpuZc.slot_pa[2];
+    IOLockUnlock(fCaptureLock);
+
+    setProperty("GiuliaDpuZeroCopyOptIn", opt_in != 0u);
+    setProperty("GiuliaDpuZeroCopyReady", ready);
+    setProperty("GiuliaDpuZeroCopyFallback", fb_active);
+    IOLockUnlock(fDisplayPowerLock);
+
+    if (opt_in) {
+        if (ready) {
+            IOLog("GIULIA DPU ZC: ready ctl=%u pipes=%#x flush=%#x need_start=%u slots=%#x,%#x,%#x\n",
+                ctl_idx, pipes, flush, need_start, pa0, pa1, pa2);
+        } else {
+            IOLog("GIULIA DPU ZC: disabled-fallback rc=%d fallback=%u reason=%u (using slot0 CPU blit)\n",
+                rc, fb_active ? 1u : 0u, reason);
+        }
+    }
+}
+
+/* Called with fCaptureLock held. Selects next free back slot when Wave 3A
+ * zero-copy is active, or falls back transparently to slot 0 (0xD5100000). */
+uintptr_t AppleCLCD::beginFrameTarget(unsigned *slotOut, bool *zeroCopyOut)
+{
+    if (slotOut) *slotOut = 0u;
+    if (zeroCopyOut) *zeroCopyOut = false;
+    if (fDpuZc.opt_in && fDpuZc.ready && !fDpuZc.fallback_active) {
+        unsigned slot = 0u;
+        if (gdpu_zc_acquire_back_slot(&fDpuZc, &slot) == GDPU_FLIP_OK &&
+            slot < GDPU_ZC_SLOT_COUNT && fDpuSlotVa[slot] != 0) {
+            if (slotOut) *slotOut = slot;
+            if (zeroCopyOut) *zeroCopyOut = true;
+            return fDpuSlotVa[slot];
+        }
+    }
+    if (fDpuSlotVa[0] != 0) {
+        fPixels = fDpuSlotVa[0];
+        return fDpuSlotVa[0];
+    }
+    return fPixels;
+}
+
+/* Called with fCaptureLock held after presenting enabled layers into slot. */
+void AppleCLCD::flushFrame(unsigned slot, bool zeroCopy, bool drew)
+{
+    if (!zeroCopy) return;
+    if (!drew) {
+        gdpu_zc_abort_back_slot(&fDpuZc, slot);
+        return;
+    }
+    const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
+        giulia_dpu_write, giulia_dpu_sleep_ms, giulia_dpu_now_us };
+    const struct gdpu_flip_ops flip_ops = { &dpu_io, this, giulia_dpu_delay_us,
+        giulia_dpu_clean_slot };
+    int rc = gdpu_flip_slot(&fDpuZc, &flip_ops, slot);
+    if (rc == GDPU_FLIP_OK && slot < GDPU_ZC_SLOT_COUNT && fDpuSlotVa[slot] != 0) {
+        fPixels = fDpuSlotVa[slot];
+        return;
+    }
+    if (fDpuSlotVa[0] != 0) {
+        if (slot != 0u && slot < GDPU_ZC_SLOT_COUNT && fDpuSlotVa[slot] != 0) {
+            gd_stream_copy((void *)fDpuSlotVa[0], (const void *)fDpuSlotVa[slot],
+                (size_t)GDPU_ZC_FRAME_BYTES);
+        }
+        fPixels = fDpuSlotVa[0];
+    }
+    IOLog("GIULIA DPU ZC: fallback to slot0 rc=%d flips=%llu fallbacks=%llu active_slot=%u sspp_pa=%#x\n",
+        rc, (unsigned long long)fDpuZc.flips, (unsigned long long)fDpuZc.fallbacks,
+        fDpuZc.active_slot, fDpuZc.active_sspp_pa);
+}
+
+int AppleCLCD::dpuFlipTest()
+{
+    if (fDisplayPowerLock == NULL || fCaptureLock == NULL) {
+        IOLog("GIULIA DPU FLIP: unavailable reason=lock-not-ready\n");
+        return 0;
+    }
+    IOLockLock(fDisplayPowerLock);
+    IOLockLock(fCaptureLock);
+    if (!fDpuZc.opt_in) {
+        uint64_t flips = fDpuZc.flips, fallbacks = fDpuZc.fallbacks;
+        unsigned active = fDpuZc.active_slot;
+        uint32_t sspp_pa = fDpuZc.active_sspp_pa ? fDpuZc.active_sspp_pa : GDPU_SPLASH_PHYS;
+        IOLockUnlock(fCaptureLock);
+        IOLockUnlock(fDisplayPowerLock);
+        IOLog("GIULIA DPU FLIP: opt_in=0 ready=0 rc=%d flips=%llu fallbacks=%llu active_slot=%u sspp_pa=%#x (requires giulia_dpu_zerocopy=1)\n",
+            GDPU_FLIP_DISABLED, (unsigned long long)flips, (unsigned long long)fallbacks,
+            active, sspp_pa);
+        return 0;
+    }
+    if (fDisplayPowerOff) {
+        uint64_t flips = fDpuZc.flips, fallbacks = fDpuZc.fallbacks;
+        unsigned active = fDpuZc.active_slot;
+        uint32_t sspp_pa = fDpuZc.active_sspp_pa;
+        IOLockUnlock(fCaptureLock);
+        IOLockUnlock(fDisplayPowerLock);
+        IOLog("GIULIA DPU FLIP: opt_in=1 rejected=panel-off flips=%llu fallbacks=%llu active_slot=%u sspp_pa=%#x\n",
+            (unsigned long long)flips, (unsigned long long)fallbacks, active, sspp_pa);
+        return 0;
+    }
+    if (!fDpuZc.ready || fDpuZc.fallback_active) {
+        uint64_t flips = fDpuZc.flips, fallbacks = fDpuZc.fallbacks;
+        unsigned active = fDpuZc.active_slot, reason = fDpuZc.fallback_reason;
+        uint32_t sspp_pa = fDpuZc.active_sspp_pa;
+        IOLockUnlock(fCaptureLock);
+        IOLockUnlock(fDisplayPowerLock);
+        IOLog("GIULIA DPU FLIP: opt_in=1 ready=0 fallback=1 reason=%u flips=%llu fallbacks=%llu active_slot=%u sspp_pa=%#x\n",
+            reason, (unsigned long long)flips, (unsigned long long)fallbacks, active, sspp_pa);
+        return 0;
+    }
+
+    unsigned from_slot = fDpuZc.active_slot;
+    unsigned next_slot = 0u;
+    int rc = gdpu_zc_acquire_back_slot(&fDpuZc, &next_slot);
+    if (rc == GDPU_FLIP_OK && next_slot < GDPU_ZC_SLOT_COUNT && fDpuSlotVa[next_slot] != 0) {
+        if (fPixels != 0 && fDpuSlotVa[next_slot] != fPixels) {
+            gd_stream_copy((void *)fDpuSlotVa[next_slot], (const void *)fPixels,
+                (size_t)GDPU_ZC_FRAME_BYTES);
+        }
+        const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
+            giulia_dpu_write, giulia_dpu_sleep_ms, giulia_dpu_now_us };
+        const struct gdpu_flip_ops flip_ops = { &dpu_io, this, giulia_dpu_delay_us,
+            giulia_dpu_clean_slot };
+        rc = gdpu_flip_slot(&fDpuZc, &flip_ops, next_slot);
+        if (rc == GDPU_FLIP_OK) {
+            fPixels = fDpuSlotVa[next_slot];
+        } else if (fDpuSlotVa[0] != 0) {
+            fPixels = fDpuSlotVa[0];
+        }
+    } else if (rc == GDPU_FLIP_OK) {
+        gdpu_zc_abort_back_slot(&fDpuZc, next_slot);
+        rc = GDPU_FLIP_IO_ERROR;
+    }
+
+    uint64_t flips = fDpuZc.flips, fallbacks = fDpuZc.fallbacks, kicks = fDpuZc.start_kicks;
+    unsigned ready = fDpuZc.ready, active = fDpuZc.active_slot, need_start = fDpuZc.need_start;
+    unsigned ctl_idx = fDpuZc.ctl_index;
+    uint32_t sspp_pa = fDpuZc.active_sspp_pa;
+    uint32_t pipes = fDpuZc.pipe_mask, flush_m = fDpuZc.flush_mask;
+    bool fb_active = (fDpuZc.fallback_active != 0u);
+    IOLockUnlock(fCaptureLock);
+
+    setProperty("GiuliaDpuZeroCopyReady", ready != 0u && !fb_active);
+    setProperty("GiuliaDpuZeroCopyFallback", fb_active);
+    IOLockUnlock(fDisplayPowerLock);
+
+    IOLog("GIULIA DPU FLIP: opt_in=1 ready=%u rc=%d from_slot=%u active_slot=%u sspp_pa=%#x flips=%llu fallbacks=%llu start_kicks=%llu need_start=%u ctl=%u pipes=%#x flush=%#x\n",
+        ready, rc, from_slot, active, sspp_pa,
+        (unsigned long long)flips, (unsigned long long)fallbacks,
+        (unsigned long long)kicks, need_start, ctl_idx, pipes, flush_m);
+    return rc == GDPU_FLIP_OK ? 1 : 0;
+}
+
 void AppleCLCD::updateVsyncHz(unsigned hz)
 {
     if (hz < 15u || hz > 120u || fLock == NULL) return;
@@ -528,7 +785,14 @@ int AppleCLCD::dpuStatus()
         return 0;
     }
     struct gdpu_telemetry t;
+    struct gdpu_zc_state zc_snap;
+    gdpu_zero(&zc_snap, (unsigned)sizeof(zc_snap));
     IOLockLock(fDisplayPowerLock);
+    if (fCaptureLock != NULL) {
+        IOLockLock(fCaptureLock);
+        zc_snap = fDpuZc;
+        IOLockUnlock(fCaptureLock);
+    }
     const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
         giulia_dpu_write, giulia_dpu_sleep_ms, giulia_dpu_now_us };
     (void)gdpu_read_telemetry(&dpu_io, &t);
@@ -568,6 +832,10 @@ int AppleCLCD::dpuStatus()
         t.intf1_frame0, t.intf1_frame1, t.intf1_frame_delta,
         t.intf1_line0, t.intf1_line1, (unsigned long long)t.sample_elapsed_us,
         t.measured_hz_x10 / 10u, t.measured_hz_x10 % 10u, fVsyncHz);
+    IOLog("GIULIA DPU: zerocopy opt_in=%u ready=%u fallback=%u active_slot=%u sspp_pa=%#x flips=%llu fallbacks=%llu\n",
+        zc_snap.opt_in, zc_snap.ready, zc_snap.fallback_active, zc_snap.active_slot,
+        zc_snap.active_sspp_pa ? zc_snap.active_sspp_pa : GDPU_SPLASH_PHYS,
+        (unsigned long long)zc_snap.flips, (unsigned long long)zc_snap.fallbacks);
     return 1;
 }
 
@@ -658,6 +926,16 @@ extern "C" int giulia_display_dpu_status(void)
         return 0;
     }
     return fb->dpuStatus();
+}
+
+extern "C" int giulia_display_dpu_flip(void)
+{
+    AppleCLCD *fb = __atomic_load_n(&giulia_display_ctrl_fb, __ATOMIC_ACQUIRE);
+    if (fb == NULL) {
+        IOLog("GIULIA DPU FLIP: unavailable reason=framebuffer-not-started\n");
+        return 0;
+    }
+    return fb->dpuFlipTest();
 }
 
 extern "C" int giulia_display_set_brightness_pct(unsigned percent)

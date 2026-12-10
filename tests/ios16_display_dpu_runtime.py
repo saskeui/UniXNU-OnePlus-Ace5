@@ -19,6 +19,8 @@ stubs = r'''
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
+#include "giulia_display.h"
 #include "giulia_display_power.h"
 #include "giulia_display_dpu.h"
 
@@ -120,11 +122,12 @@ static void IOLockUnlock(IOLock *l) { assert(l && l->held); l->held = false; }
 static void IOLockSleep(IOLock *, void *, int) {}
 static void IOLockWakeup(IOLock *, void *, bool) {}
 
-static int mock_boot_debug = 0, mock_boot_bl = 1, mock_boot_hz = 0;
+static int mock_boot_debug = 0, mock_boot_bl = 1, mock_boot_hz = 0, mock_boot_zc = 0;
 static int PE_parse_boot_argn(const char *name, void *arg, int) {
     if (!strcmp(name, "giulia_debug")) { *(int *)arg = mock_boot_debug; return 1; }
     if (!strcmp(name, "giulia_backlight")) { *(int *)arg = mock_boot_bl; return 1; }
     if (!strcmp(name, "giulia_display_hz")) { *(int *)arg = mock_boot_hz; return 1; }
+    if (!strcmp(name, "giulia_dpu_zerocopy")) { *(int *)arg = mock_boot_zc; return 1; }
     return 0;
 }
 
@@ -136,7 +139,53 @@ static uint64_t mock_time_ns = 1000000000ULL;
 static uint64_t mach_absolute_time() { return mock_time_ns; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns; }
 static void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns = abs; }
-static void IODelay(unsigned) {}
+static uint32_t mock_gcc[GDPU_GCC_SIZE / 4u];
+static uint32_t mock_dispcc[GDPU_DISPCC_SIZE / 4u];
+static uint32_t mock_mdss[GDPU_MDSS_SIZE / 4u];
+static std::vector<uint32_t> mock_slot_mem[GDPU_ZC_SLOT_COUNT];
+static unsigned mock_wcomb_calls = 0, mock_wcomb_fail_slot = 99u;
+static unsigned mock_delay_calls = 0, mock_stall_latch = 0;
+
+static void init_mock_dpu_hw() {
+    memset(mock_gcc, 0, sizeof(mock_gcc));
+    memset(mock_dispcc, 0, sizeof(mock_dispcc));
+    memset(mock_mdss, 0, sizeof(mock_mdss));
+    mock_gcc[GDPU_GCC_DISP_AHB_OFF / 4u] = 0x1u;
+    mock_gcc[GDPU_GCC_DISP_HF_AXI_OFF / 4u] = 0x1u;
+    mock_gcc[GDPU_GCC_DISP_XO_OFF / 4u] = 0x1u;
+    mock_dispcc[GDPU_DISPCC_MDSS_GDSCR / 4u] = 0x80000000u;
+    mock_dispcc[GDPU_DISPCC_MDSS_MDP_CBCR / 4u] = 0x1u;
+    mock_dispcc[GDPU_DISPCC_MDSS_VSYNC_CBCR / 4u] = 0x1u;
+    mock_dispcc[GDPU_DISPCC_MDSS_AHB_CBCR / 4u] = 0x1u;
+    mock_mdss[0] = 0x10000000u;
+    mock_mdss[GDPU_MDP_OFF / 4u] = 0x10000000u;
+    mock_mdss[(GDPU_CTL_BASE(0u) + GDPU_CTL_INTF_ACTIVE) / 4u] = 0x2u;
+    mock_mdss[(GDPU_CTL_BASE(0u) + GDPU_CTL_FETCH_PIPE_ACTIVE) / 4u] = 0x3u;
+    for (unsigned p = 0u; p < 2u; p++) {
+        uint32_t b = gdpu_sspp_base(p);
+        mock_mdss[(b + GDPU_SSPP_SRC_SIZE) / 4u] = (2780u << 16) | 632u;
+        mock_mdss[(b + GDPU_SSPP_SRC_XY) / 4u] = p * 632u;
+        mock_mdss[(b + GDPU_SSPP_OUT_SIZE) / 4u] = (2780u << 16) | 632u;
+        mock_mdss[(b + GDPU_SSPP_OUT_XY) / 4u] = p * 632u;
+        mock_mdss[(b + GDPU_SSPP_SRC0_ADDR) / 4u] = GDPU_SPLASH_PHYS;
+        mock_mdss[(b + GDPU_SSPP_YSTRIDE0) / 4u] = GDPU_ZC_STRIDE;
+        mock_mdss[(b + GDPU_SSPP_SRC_FORMAT) / 4u] = 0x000236ffu;
+    }
+    mock_mdss[(GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG) / 4u] = 0x80000001u;
+    mock_stall_latch = 0u;
+    mock_delay_calls = 0u;
+    for (unsigned s = 0u; s < GDPU_ZC_SLOT_COUNT; s++) {
+        mock_slot_mem[s].assign(GDPU_ZC_FRAME_BYTES / 4u, 0x10000000u + s);
+    }
+}
+
+static void IODelay(unsigned) {
+    mock_delay_calls++;
+    /* Simulate DPU hardware clearing CTL0 FLUSH on next TE edge unless stall injected. */
+    if (!mock_stall_latch) {
+        mock_mdss[(GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) / 4u] = 0u;
+    }
+}
 static void IOSleep(unsigned ms) { mock_time_ns += (uint64_t)ms * 1000000ULL; }
 #define IOLog std::printf
 
@@ -172,7 +221,21 @@ static int mock_gdpu_set_hz(const struct gdp_io *, struct gdp_state *, const str
 static int mock_gdp_power_mode(const struct gdp_io *, struct gdp_state *s, unsigned on, unsigned) {
     s->known = 1u; s->on = on; return GDP_OK;
 }
-extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t) { return phys; }
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t) {
+    if (phys == (vm_offset_t)GDPU_GCC_PHYS) return (vm_offset_t)mock_gcc;
+    if (phys == (vm_offset_t)GDPU_DISPCC_PHYS) return (vm_offset_t)mock_dispcc;
+    if (phys == (vm_offset_t)GDPU_MDSS_PHYS) return (vm_offset_t)mock_mdss;
+    return phys;
+}
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t bytes) {
+    mock_wcomb_calls++;
+    assert(bytes == GDPU_SPLASH_SLOT_BYTES);
+    assert(phys >= GDPU_ZC_POOL_BASE && phys + bytes <= GDPU_ZC_POOL_END);
+    unsigned slot = (unsigned)((phys - GDPU_ZC_POOL_BASE) / GDPU_SPLASH_SLOT_BYTES);
+    assert(slot >= 1u && slot < GDPU_ZC_SLOT_COUNT);
+    if (slot == mock_wcomb_fail_slot) return 0;
+    return (vm_offset_t)mock_slot_mem[slot].data();
+}
 
 #define gdp_power_mode mock_gdp_power_mode
 #define gdpu_read_telemetry mock_gdpu_read_telemetry
@@ -185,9 +248,13 @@ public:
     IOLock *fDisplayPowerLock = IOLockAlloc();
     IOLock *fCaptureLock = IOLockAlloc();
     IOLock *fLock = IOLockAlloc();
+    uintptr_t fPixels = 0;
     vm_offset_t fDisplayRegisters = 0;
     vm_offset_t fDpuGcc = 0, fDpuDispcc = 0, fDpuMdss = 0;
     struct gdp_state fDisplayPower = {};
+    struct gdpu_zc_state fDpuZc = {};
+    uintptr_t fDpuSlotVa[GDPU_ZC_SLOT_COUNT] = {};
+    bool fDpuSlotCached[GDPU_ZC_SLOT_COUNT] = {};
     unsigned fDisplaySleepMode = 0;
     bool fDisplayPowerOff = false, fDarkStandby = false, fDirty = false, fDisplayHzAllowed = false;
     uint32_t fVsyncHz = 60u, fVsyncUS = 16667u;
@@ -208,9 +275,13 @@ public:
     void backlightWorkerLoop();
     void scheduleBacklightWakeRestore();
     void startBacklight();
+    void startZeroCopy();
+    uintptr_t beginFrameTarget(unsigned *slotOut, bool *zeroCopyOut);
+    void flushFrame(unsigned slot, bool zeroCopy, bool drew);
     void updateVsyncHz(unsigned hz);
     int applyBrightnessDbv(uint32_t dbv, unsigned *vblankOut);
     int dpuStatus();
+    int dpuFlipTest();
     int setBrightnessPct(unsigned percent);
     int setPanelHz(unsigned hz);
 };
@@ -218,8 +289,15 @@ public:
 
 checks = r'''
 int main() {
+    init_mock_dpu_hw();
     AppleCLCD *fb = new AppleCLCD();
+    fb->fPixels = (uintptr_t)mock_slot_mem[0].data();
     fb->startBacklight();
+    assert(mock_wcomb_calls == 0); /* default opt-in=0 maps ZERO extra slots */
+    assert(fb->fDpuZc.opt_in == 0u && fb->fDpuZc.ready == 0u);
+    assert(fb->props["GiuliaDpuZeroCopyOptIn"] == kOSBooleanFalse);
+    assert(fb->props["GiuliaDpuZeroCopyReady"] == kOSBooleanFalse);
+    assert(giulia_display_dpu_flip() == 0); /* opt-in disabled */
     assert(fb->fBacklightService != nullptr && fb->fBacklightService->registered);
     assert(fb->fBacklightService->svc_name == "backlight");
     assert(fb->fBacklightService->props["backlight-control"] == kOSBooleanTrue);
@@ -300,13 +378,110 @@ int main() {
     /* 7. giulia_backlight=0 opt-out creates no AppleARMBacklight service */
     mock_boot_bl = 0;
     AppleCLCD *fb2 = new AppleCLCD();
+    fb2->fPixels = (uintptr_t)mock_slot_mem[0].data();
     fb2->startBacklight();
     assert(fb2->fBacklightService == nullptr);
     fb2->release();
 
+    /* 8. Wave 3A opt-in (giulia_dpu_zerocopy=1): 3-slot mapping, beginFrameTarget -> flushFrame
+     * rotation (0 -> 1 -> 2 -> 0 -> 1), COM7 display.dpu.flip, and automatic fallback. */
+    init_mock_dpu_hw();
+    mock_boot_bl = 0;
+    mock_boot_zc = 1;
+    mock_wcomb_calls = 0;
+    mock_wcomb_fail_slot = 99u;
+    AppleCLCD *fb3 = new AppleCLCD();
+    fb3->fPixels = (uintptr_t)mock_slot_mem[0].data();
+    fb3->startBacklight();
+    assert(mock_wcomb_calls == 2); /* mapped slots 1 & 2 via ml_io_map_wcomb */
+    assert(fb3->fDpuZc.opt_in == 1u && fb3->fDpuZc.ready == 1u && fb3->fDpuZc.fallback_active == 0u);
+    assert(fb3->props["GiuliaDpuZeroCopyOptIn"] == kOSBooleanTrue);
+    assert(fb3->props["GiuliaDpuZeroCopyReady"] == kOSBooleanTrue);
+    assert(fb3->props["GiuliaDpuZeroCopyFallback"] == kOSBooleanFalse);
+
+    /* Present 4 full frames: slots 1 -> 2 -> 0 -> 1 */
+    const unsigned want_rot[4] = { 1u, 2u, 0u, 1u };
+    for (unsigned step = 0u; step < 4u; step++) {
+        unsigned fslot = 99u;
+        bool zc_on = false;
+        IOLockLock(fb3->fCaptureLock);
+        uintptr_t target = fb3->beginFrameTarget(&fslot, &zc_on);
+        assert(zc_on && fslot == want_rot[step]);
+        assert(target == (uintptr_t)mock_slot_mem[fslot].data());
+        *(uint32_t *)target = 0xa0000000u + step;
+        fb3->flushFrame(fslot, zc_on, true);
+        IOLockUnlock(fb3->fCaptureLock);
+        uint32_t want_pa = gdpu_zc_slot_pa(fslot);
+        assert(fb3->fPixels == (uintptr_t)mock_slot_mem[fslot].data());
+        assert(fb3->fDpuZc.active_slot == fslot && fb3->fDpuZc.active_sspp_pa == want_pa);
+        assert(fb3->fDpuZc.flips == (uint64_t)(step + 1u) && fb3->fDpuZc.fallbacks == 0ULL);
+        assert(mock_mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) / 4u] == want_pa);
+        assert(mock_mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) / 4u] == want_pa);
+        assert(mock_mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_YSTRIDE0) / 4u] == GDPU_ZC_STRIDE);
+    }
+    assert(mock_delay_calls >= 4u);
+
+    /* Empty frame (drew=false) aborts back slot without hardware flip */
+    {
+        unsigned fslot = 99u;
+        bool zc_on = false;
+        IOLockLock(fb3->fCaptureLock);
+        (void)fb3->beginFrameTarget(&fslot, &zc_on);
+        assert(zc_on && fslot == 2u);
+        fb3->flushFrame(fslot, zc_on, false);
+        IOLockUnlock(fb3->fCaptureLock);
+        assert(fb3->fDpuZc.active_slot == 1u && fb3->fDpuZc.flips == 4ULL);
+        assert(fb3->fDpuZc.write_slot == GDPU_ZC_SLOT_NONE);
+    }
+
+    /* COM7 display.dpu.flip (dpuFlipTest) retries aborted slot 2, copies live displayed slot 1, and flips */
+    assert(fb3->dpuFlipTest() == 1);
+    assert(fb3->fDpuZc.flips == 5ULL && fb3->fDpuZc.active_slot == 2u);
+    assert(mock_slot_mem[2][0] == 0xa0000003u); /* copied from active slot 1 */
+    assert(fb3->fPixels == (uintptr_t)mock_slot_mem[2].data());
+    /* Flip once more via COM7 -> rotates cleanly 2 -> 0 */
+    assert(fb3->dpuFlipTest() == 1);
+    assert(fb3->fDpuZc.flips == 6ULL && fb3->fDpuZc.active_slot == 0u);
+    assert(mock_slot_mem[0][0] == 0xa0000003u);
+    assert(fb3->fPixels == (uintptr_t)mock_slot_mem[0].data());
+
+    /* Automatic fallback inside flushFrame() on latch stall: restores slot 0 & preserves frame pixels */
+    mock_stall_latch = 1u;
+    {
+        unsigned fslot = 99u;
+        bool zc_on = false;
+        IOLockLock(fb3->fCaptureLock);
+        uintptr_t target = fb3->beginFrameTarget(&fslot, &zc_on);
+        assert(zc_on && fslot == 1u);
+        *(uint32_t *)target = 0xdeadbeefu;
+        fb3->flushFrame(fslot, zc_on, true);
+        IOLockUnlock(fb3->fCaptureLock);
+        assert(fb3->fDpuZc.fallback_active == 1u && fb3->fDpuZc.ready == 0u && fb3->fDpuZc.fallbacks == 1ULL);
+        assert(fb3->fPixels == (uintptr_t)mock_slot_mem[0].data());
+        assert(mock_slot_mem[0][0] == 0xdeadbeefu); /* rendered frame preserved in slot 0 */
+        /* Subsequent frames stay transparently on slot 0 CPU blit */
+        IOLockLock(fb3->fCaptureLock);
+        uintptr_t fb_target = fb3->beginFrameTarget(&fslot, &zc_on);
+        IOLockUnlock(fb3->fCaptureLock);
+        assert(!zc_on && fslot == 0u && fb_target == (uintptr_t)mock_slot_mem[0].data());
+    }
+    assert(fb3->dpuFlipTest() == 0); /* already fallen back -> zero hardware writes */
+    fb3->release();
+
+    /* 9. Mapping failure (ml_io_map_wcomb returns 0 for slot 2) falls back cleanly */
+    init_mock_dpu_hw();
+    mock_wcomb_fail_slot = 2u;
+    AppleCLCD *fb4 = new AppleCLCD();
+    fb4->fPixels = (uintptr_t)mock_slot_mem[0].data();
+    fb4->startBacklight();
+    assert(fb4->fDpuZc.opt_in == 1u && fb4->fDpuZc.ready == 0u && fb4->fDpuZc.fallback_active == 1u);
+    assert(fb4->props["GiuliaDpuZeroCopyReady"] == kOSBooleanFalse);
+    assert(fb4->props["GiuliaDpuZeroCopyFallback"] == kOSBooleanTrue);
+    fb4->release();
+
     OSSafeReleaseNULL(fb->fBacklightService);
     fb->release();
-    puts("AppleCLCD + AppleARMBacklight runtime: DPU telemetry, CoreBrightness slider/nits arbitration, COM7 brightness/120Hz opt-in passed");
+    puts("AppleCLCD + AppleARMBacklight + Wave 3A DPU zero-copy runtime: telemetry, backlight, 120Hz, 3-slot flip & fallback passed");
     return 0;
 }
 '''

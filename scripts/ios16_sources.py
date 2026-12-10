@@ -6,7 +6,7 @@ No compatibility copies are kept in the old flat source directory.
 from pathlib import Path
 import re
 
-MODULES = ('common', 'platform', 'audio', 'display', 'gpu', 'keys', 'modem',
+MODULES = ('common', 'platform', 'audio', 'bt', 'display', 'gpu', 'keys', 'modem',
            'slider', 'storage', 'terminal', 'touch', 'trust', 'wifi')
 SPECIAL = {
     'GiuliaAMFI.cpp': 'trust', 'giulia_trust_catalog.h': 'trust',
@@ -30,7 +30,7 @@ def module_for(name):
             return module
         if name == 'Giulia' + {'gpu': 'GPU', 'wifi': 'WiFi'}.get(module, module.title()) + '.cpp':
             return module
-    if name.startswith(('giulia_screen', 'giulia_input', 'giulia_shell', 'giulia_mmio')):
+    if name.startswith(('giulia_screen', 'giulia_input', 'giulia_shell', 'giulia_mmio', 'giulia_usb')):
         return 'terminal'
     if name.startswith('giulia_reboot'):
         return 'platform'

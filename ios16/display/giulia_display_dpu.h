@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * SM8650 (pineapple) MDSS DPU 10.0 read-only telemetry, AA577 OLED backlight
- * DBV (DCS 0x51 hi lo, inverted DBV 0x0000..0x0dbb), and verified AA577
- * 8-command 60<->120 Hz DCS switching (pure integer, FP_ARITH=0, host-testable).
+ * SM8650 (pineapple) MDSS DPU 10.0 read-only telemetry, opt-in 3-slot
+ * splash_region zero-copy SSPP_SRC0_ADDR + CTL_FLUSH hardware flip engine,
+ * AA577 OLED backlight DBV (DCS 0x51 hi lo, inverted DBV 0x0000..0x0dbb), and
+ * verified AA577 8-command 60<->120 Hz DCS switching (pure integer,
+ * FP_ARITH=0, host-testable).
  *
  * All register offsets are verified against Ace 5 stock runtime.dtb and
  * OnePlusOSS/android_kernel_oneplus_sm8650 (gcc-pineapple.c, dispcc-pineapple.c)
@@ -10,6 +12,9 @@
  * SAFETY: Never touch 0x0af00000 (DISPCC) unless GCC_DISP_AHB_CBCR (0x00127004)
  * confirms active AHB clock, and never touch 0x0ae00000 (MDSS) unless DISPCC
  * confirms mdss_gdsc PWR_ON + disp_cc_mdss_ahb_clk + disp_cc_mdss_mdp_clk active.
+ * Hardware scanout flipping is strictly opt-in (giulia_dpu_zerocopy=1), gated
+ * on live clocks + discovered CTL & SSPP scanning 0xD5100000 (stride 5056),
+ * and automatically falls back to slot 0 CPU blit on clock drop or latch stall.
  */
 #ifndef GIULIA_DISPLAY_DPU_H
 #define GIULIA_DISPLAY_DPU_H
@@ -46,6 +51,22 @@
 #define GDPU_SPLASH_SIZE              0x02b00000u /* 43.0 MiB reserved splash_region */
 #define GDPU_SPLASH_SLOT_BYTES        0x00e00000u /* 14 MiB aligned (3 slots = 42 MiB) */
 
+/* Wave 3A: 3-slot zero-copy splash_region pool [0xD5100000, 0xD7B00000).
+ * Top 1 MiB [0xD7B00000, 0xD7C00000) stays untouched as a guard region.
+ * Identity-mapped by /soc/qcom,smmu_sde_unsec_cb (SID 0x1c00). */
+#define GDPU_ZC_SLOT_COUNT            3u
+#define GDPU_ZC_WIDTH                 1264u
+#define GDPU_ZC_HEIGHT                2780u
+#define GDPU_ZC_STRIDE                5056u
+#define GDPU_ZC_FRAME_BYTES           (GDPU_ZC_STRIDE * GDPU_ZC_HEIGHT) /* 14,055,680 B */
+#define GDPU_ZC_POOL_BASE             GDPU_SPLASH_PHYS                  /* 0xd5100000 */
+#define GDPU_ZC_POOL_END              (GDPU_SPLASH_PHYS + GDPU_ZC_SLOT_COUNT * GDPU_SPLASH_SLOT_BYTES) /* 0xd7b00000 */
+#define GDPU_ZC_SLOT_NONE             0xffffffffu
+#define GDPU_FLIP_LATCH_POLL_US       200u
+#define GDPU_FLIP_PRE_WAIT_POLLS      50u   /* ~10 ms bounded wait for prior flush clear */
+#define GDPU_FLIP_AR_WAIT_POLLS       90u   /* ~18 ms (>1 frame @ 60 Hz, >2 @ 120 Hz) */
+#define GDPU_FLIP_START_WAIT_POLLS    125u  /* ~25 ms after explicit cmd-mode CTL_START */
+
 #define GDPU_CTL_COUNT                6u
 #define GDPU_CTL_BASE(n)              (GDPU_MDP_OFF + 0x15000u + 0x1000u * (n))
 #define GDPU_CTL_LAYER(lm)            (4u * (lm))
@@ -55,6 +76,7 @@
 #define GDPU_CTL_INTF_ACTIVE          0x0f4u
 #define GDPU_CTL_FETCH_PIPE_ACTIVE    0x0fcu
 #define GDPU_CTL_FLUSH_CTL            (1u << 17)
+#define GDPU_CTL_FLUSH_ACTIVE         GDPU_CTL_FLUSH_CTL /* DPU 10.0 active-CTL master flush (sde_hw_ctl.c CTL_IDX=17) */
 
 #define GDPU_SSPP_COUNT               10u
 #define GDPU_SSPP_SRC_SIZE            0x00u
@@ -152,6 +174,49 @@ struct gdpu_dcs_step {
     uint8_t dt;
     uint8_t len;
     uint8_t data[10];
+};
+
+enum {
+    GDPU_FLIP_OK = 0,
+    GDPU_FLIP_DISABLED = 1,
+    GDPU_FLIP_BAD_ARG = 2,
+    GDPU_FLIP_BOUNDS = 3,
+    GDPU_FLIP_CLOCK_GATED = 4,
+    GDPU_FLIP_NO_SCANOUT = 5,
+    GDPU_FLIP_IO_ERROR = 6,
+    GDPU_FLIP_LATCH_TIMEOUT = 7,
+    GDPU_FLIP_FALLBACK = 8
+};
+
+struct gdpu_flip_ops {
+    const struct gdpu_io *dpu;
+    void *cookie;
+    void (*delay_us)(void *cookie, unsigned us);
+    void (*clean_slot)(void *cookie, unsigned slot, uint32_t pa, uint32_t bytes);
+};
+
+struct gdpu_zc_state {
+    unsigned opt_in;
+    unsigned ready;
+    unsigned fallback_active;
+    unsigned fallback_reason;
+    unsigned ctl_index;
+    uint32_t pipe_mask;
+    uint32_t flush_mask;
+    uint32_t pipe_addr_off[GDPU_SSPP_COUNT];
+    uint32_t pipe_ystride0[GDPU_SSPP_COUNT];
+    uint32_t intf1_ar_cfg;
+    unsigned need_start;
+    uint32_t slot_pa[GDPU_ZC_SLOT_COUNT];
+    unsigned active_slot;
+    unsigned write_slot;
+    unsigned boot_slot_free;
+    unsigned next_cursor;
+    uint32_t active_sspp_pa;
+    uint64_t flips;
+    uint64_t fallbacks;
+    uint64_t start_kicks;
+    uint64_t latch_polls;
 };
 
 #ifdef __cplusplus
@@ -641,6 +706,385 @@ static inline int gdpu_aa577_set_hz(const struct gdp_io *dsi_io, struct gdp_stat
     }
     if (res) res->error = GDP_OK;
     return GDP_OK;
+}
+
+/* ---- Wave 3A: 3-slot splash_region zero-copy allocator & DPU hardware flip ---- */
+static inline uint32_t gdpu_zc_slot_pa(unsigned slot)
+{
+    if (slot >= GDPU_ZC_SLOT_COUNT) return 0u;
+    return GDPU_ZC_POOL_BASE + slot * GDPU_SPLASH_SLOT_BYTES;
+}
+
+/* Strictly verify [pa, pa + bytes) lies inside the 3-slot pool [0xD5100000, 0xD7B00000). */
+static inline unsigned gdpu_zc_pa_in_pool(uint32_t pa, uint32_t bytes)
+{
+    if (bytes == 0u || bytes > GDPU_SPLASH_SLOT_BYTES) return 0u;
+    if (pa < GDPU_ZC_POOL_BASE || pa >= GDPU_ZC_POOL_END) return 0u;
+    if ((pa & 0x3fu) != 0u) return 0u;
+    if ((uint64_t)pa + (uint64_t)bytes > (uint64_t)GDPU_ZC_POOL_END) return 0u;
+    return 1u;
+}
+
+/* Verify a per-pipe SSPP_SRC0_ADDR lies inside its exact slot [slot_pa, slot_pa + 14 MiB). */
+static inline unsigned gdpu_zc_pipe_pa_in_slot(unsigned slot, uint32_t pipe_pa, uint32_t pipe_off)
+{
+    if (slot >= GDPU_ZC_SLOT_COUNT) return 0u;
+    if (pipe_off >= GDPU_ZC_STRIDE || (pipe_off & 3u) != 0u) return 0u;
+    uint32_t base = gdpu_zc_slot_pa(slot);
+    if (pipe_pa != base + pipe_off) return 0u;
+    if ((pipe_pa & 3u) != 0u) return 0u;
+    uint64_t span = (uint64_t)(GDPU_ZC_FRAME_BYTES - pipe_off);
+    if ((uint64_t)pipe_pa + span > (uint64_t)base + (uint64_t)GDPU_SPLASH_SLOT_BYTES) return 0u;
+    if ((uint64_t)pipe_pa + span > (uint64_t)GDPU_ZC_POOL_END) return 0u;
+    return 1u;
+}
+
+/* Strict MDSS-only write whitelist shared by kernel MMIO adapter and host tests.
+ * Always permits Wave 2B INTF1 AR/VSYNC; permits CTL FLUSH/START and SSPP
+ * SRC0_ADDR/YSTRIDE0 ONLY for the discovered scanout path when opt_in == 1. */
+static inline unsigned gdpu_mdss_write_allowed(const struct gdpu_zc_state *zc, unsigned offset)
+{
+    if ((offset & 3u) != 0u || offset >= GDPU_MDSS_SIZE) return 0u;
+    if (offset == (GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG) ||
+        offset == (GDPU_INTF1_BASE + GDPU_INTF_TEAR_SYNC_VSYNC)) {
+        return 1u;
+    }
+    if (!zc || !zc->opt_in || zc->fallback_active ||
+        zc->pipe_mask == 0u || zc->ctl_index >= GDPU_CTL_COUNT) {
+        return 0u;
+    }
+    uint32_t ctl_base = GDPU_CTL_BASE(zc->ctl_index);
+    if (offset == ctl_base + GDPU_CTL_FLUSH || offset == ctl_base + GDPU_CTL_START) {
+        return 1u;
+    }
+    for (unsigned p = 0u; p < GDPU_SSPP_COUNT; p++) {
+        if ((zc->pipe_mask & (1u << p)) == 0u) continue;
+        uint32_t sspp_base = gdpu_sspp_base(p);
+        if (offset == sspp_base + GDPU_SSPP_SRC0_ADDR ||
+            offset == sspp_base + GDPU_SSPP_YSTRIDE0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+/* Strictly read-only Wave 3A discovery: verifies opt-in, live SM8650 clocks,
+ * active DSI CTL, and SSPP pipe(s) scanning 0xD5100000 with stride 5056. */
+static inline int gdpu_zc_init(struct gdpu_zc_state *zc, const struct gdpu_io *dpu_io, unsigned opt_in)
+{
+    if (!zc) return GDPU_FLIP_BAD_ARG;
+    gdpu_zero(zc, (unsigned)sizeof(*zc));
+    for (unsigned s = 0u; s < GDPU_ZC_SLOT_COUNT; s++) {
+        zc->slot_pa[s] = gdpu_zc_slot_pa(s);
+    }
+    zc->active_slot = 0u;
+    zc->write_slot = GDPU_ZC_SLOT_NONE;
+    zc->next_cursor = 1u;
+    zc->active_sspp_pa = GDPU_SPLASH_PHYS;
+    zc->opt_in = (opt_in != 0u) ? 1u : 0u;
+    if (!zc->opt_in) {
+        zc->fallback_reason = GDPU_FLIP_DISABLED;
+        return GDPU_FLIP_DISABLED;
+    }
+    if (!dpu_io || !dpu_io->ensure_space || !dpu_io->read || !dpu_io->write) {
+        zc->fallback_reason = GDPU_FLIP_BAD_ARG;
+        return GDPU_FLIP_BAD_ARG;
+    }
+
+    struct gdpu_clock_status clk;
+    gdpu_probe_clocks(dpu_io, &clk);
+    if (!clk.mdss_safe) {
+        zc->fallback_reason = GDPU_FLIP_CLOCK_GATED;
+        return GDPU_FLIP_CLOCK_GATED;
+    }
+    if (!dpu_io->ensure_space(dpu_io->cookie, GDPU_SPACE_MDSS)) {
+        zc->fallback_reason = GDPU_FLIP_IO_ERROR;
+        return GDPU_FLIP_IO_ERROR;
+    }
+    uint32_t mdss_ver = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS, 0x0u);
+    uint32_t mdp_rev = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS, GDPU_MDP_OFF);
+    if (mdss_ver == 0xffffffffu || mdp_rev == 0xffffffffu || mdss_ver == 0u || mdp_rev == 0u) {
+        zc->fallback_reason = GDPU_FLIP_IO_ERROR;
+        return GDPU_FLIP_IO_ERROR;
+    }
+
+    unsigned dsi_ctl_found = 0u, dsi_ctl_idx = 0u;
+    for (unsigned n = 0u; n < GDPU_CTL_COUNT; n++) {
+        uint32_t c = GDPU_CTL_BASE(n);
+        uint32_t intf = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS, c + GDPU_CTL_INTF_ACTIVE);
+        if (intf != 0xffffffffu && (intf & 0x6u) != 0u) {
+            dsi_ctl_found = 1u;
+            dsi_ctl_idx = n;
+            break;
+        }
+    }
+    if (!dsi_ctl_found) {
+        zc->fallback_reason = GDPU_FLIP_NO_SCANOUT;
+        return GDPU_FLIP_NO_SCANOUT;
+    }
+
+    uint32_t pipe_mask = 0u;
+    uint32_t flush_bits = 0u;
+    unsigned saw_splash_base = 0u;
+    for (unsigned p = 0u; p < GDPU_SSPP_COUNT; p++) {
+        uint32_t b = gdpu_sspp_base(p);
+        uint32_t addr = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_SRC0_ADDR);
+        uint32_t sz = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_SRC_SIZE);
+        if (addr == 0u || addr == 0xffffffffu || sz == 0u || sz == 0xffffffffu) continue;
+        if (addr < GDPU_SPLASH_PHYS || addr - GDPU_SPLASH_PHYS >= GDPU_ZC_STRIDE) continue;
+        uint32_t off = addr - GDPU_SPLASH_PHYS;
+        if ((off & 3u) != 0u) continue;
+        uint32_t stride = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_YSTRIDE0);
+        if (stride == 0xffffffffu || (stride & 0xffffu) != GDPU_ZC_STRIDE) {
+            zc->fallback_reason = GDPU_FLIP_NO_SCANOUT;
+            return GDPU_FLIP_NO_SCANOUT;
+        }
+        uint32_t fbit = gdpu_sspp_flush_bit(p);
+        if (fbit == 0u) continue;
+        pipe_mask |= (1u << p);
+        flush_bits |= fbit;
+        zc->pipe_addr_off[p] = off;
+        zc->pipe_ystride0[p] = stride;
+        if (addr == GDPU_SPLASH_PHYS) saw_splash_base = 1u;
+    }
+    if (pipe_mask == 0u || flush_bits == 0u || !saw_splash_base) {
+        zc->fallback_reason = GDPU_FLIP_NO_SCANOUT;
+        return GDPU_FLIP_NO_SCANOUT;
+    }
+
+    uint32_t ar_cfg = dpu_io->read(dpu_io->cookie, GDPU_SPACE_MDSS,
+        GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG);
+    if (ar_cfg == 0xffffffffu) ar_cfg = 0u;
+
+    zc->ctl_index = dsi_ctl_idx;
+    zc->pipe_mask = pipe_mask;
+    zc->flush_mask = GDPU_CTL_FLUSH_ACTIVE | flush_bits;
+    zc->intf1_ar_cfg = ar_cfg;
+    zc->need_start = ((ar_cfg & GDPU_INTF_AR_ENABLE) == 0u) ? 1u : 0u;
+    zc->ready = 1u;
+    zc->fallback_active = 0u;
+    zc->fallback_reason = GDPU_FLIP_OK;
+    return GDPU_FLIP_OK;
+}
+
+/* Acquire next free back slot (round-robin across 3 slots).
+ * Guarantees: never returns active_slot, never returns an already checked-out
+ * write_slot, and never reclaims ABL slot 0 before a flip away from slot 0 latches. */
+static inline int gdpu_zc_acquire_back_slot(struct gdpu_zc_state *zc, unsigned *slot_out)
+{
+    if (!zc || !slot_out) return GDPU_FLIP_BAD_ARG;
+    if (!zc->opt_in) return GDPU_FLIP_DISABLED;
+    if (zc->fallback_active) return GDPU_FLIP_FALLBACK;
+    if (!zc->ready) return GDPU_FLIP_NO_SCANOUT;
+
+    for (unsigned attempt = 0u; attempt < GDPU_ZC_SLOT_COUNT; attempt++) {
+        unsigned cand = (zc->next_cursor + attempt) % GDPU_ZC_SLOT_COUNT;
+        if (cand == zc->active_slot) continue;
+        if (cand == zc->write_slot) continue;
+        if (cand == 0u && !zc->boot_slot_free) continue;
+        if (!gdpu_zc_pa_in_pool(zc->slot_pa[cand], GDPU_ZC_FRAME_BYTES) ||
+            zc->slot_pa[cand] != gdpu_zc_slot_pa(cand)) {
+            return GDPU_FLIP_BOUNDS;
+        }
+        zc->write_slot = cand;
+        zc->next_cursor = (cand + 1u) % GDPU_ZC_SLOT_COUNT;
+        *slot_out = cand;
+        return GDPU_FLIP_OK;
+    }
+    return GDPU_FLIP_BOUNDS;
+}
+
+static inline void gdpu_zc_abort_back_slot(struct gdpu_zc_state *zc, unsigned slot)
+{
+    if (!zc) return;
+    if (zc->write_slot == slot) {
+        zc->write_slot = GDPU_ZC_SLOT_NONE;
+        if (slot < GDPU_ZC_SLOT_COUNT) {
+            zc->next_cursor = slot;
+        }
+    }
+}
+
+static inline void gdpu_zc_delay_poll(const struct gdpu_flip_ops *ops)
+{
+    if (ops->delay_us) {
+        ops->delay_us(ops->cookie, GDPU_FLIP_LATCH_POLL_US);
+    } else if (ops->dpu && ops->dpu->sleep_ms) {
+        ops->dpu->sleep_ms(ops->dpu->cookie, 1u);
+    }
+}
+
+static inline unsigned gdpu_zc_wait_flush_clear(const struct gdpu_flip_ops *ops,
+    uint32_t ctl_base, uint32_t flush_mask, unsigned max_polls,
+    uint64_t *polls_acc, unsigned *io_err)
+{
+    unsigned limit = max_polls;
+    if (!ops->delay_us && limit > 25u) {
+        /* 1 ms sleep fallback: keep timeout bounded to ~25 ms. */
+        limit = 25u;
+    }
+    if (io_err) *io_err = 0u;
+    for (unsigned w = 0u; w < limit; w++) {
+        uint32_t v = ops->dpu->read(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_FLUSH);
+        if (polls_acc) (*polls_acc)++;
+        if (v == 0xffffffffu) {
+            if (io_err) *io_err = 1u;
+            return 0u;
+        }
+        if ((v & flush_mask) == 0u) return 1u;
+        if (w + 1u < limit) gdpu_zc_delay_poll(ops);
+    }
+    return 0u;
+}
+
+static inline void gdpu_zc_enter_fallback(struct gdpu_zc_state *zc,
+    const struct gdpu_flip_ops *ops, unsigned reason, unsigned restore_slot0)
+{
+    if (!zc) return;
+    if (restore_slot0 && ops && ops->dpu && ops->dpu->ensure_space &&
+        ops->dpu->read && ops->dpu->write && zc->ctl_index < GDPU_CTL_COUNT &&
+        zc->pipe_mask != 0u && zc->flush_mask != 0u) {
+        struct gdpu_clock_status clk;
+        gdpu_probe_clocks(ops->dpu, &clk);
+        if (clk.mdss_safe && ops->dpu->ensure_space(ops->dpu->cookie, GDPU_SPACE_MDSS)) {
+            uint32_t ctl_base = GDPU_CTL_BASE(zc->ctl_index);
+            for (unsigned p = 0u; p < GDPU_SSPP_COUNT; p++) {
+                if ((zc->pipe_mask & (1u << p)) == 0u) continue;
+                uint32_t pipe_pa = GDPU_SPLASH_PHYS + zc->pipe_addr_off[p];
+                if (!gdpu_zc_pipe_pa_in_slot(0u, pipe_pa, zc->pipe_addr_off[p])) continue;
+                uint32_t b = gdpu_sspp_base(p);
+                uint32_t stride = (zc->pipe_ystride0[p] & 0xffff0000u) | GDPU_ZC_STRIDE;
+                ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_SRC0_ADDR, pipe_pa);
+                ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_YSTRIDE0, stride);
+            }
+            ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_FLUSH, zc->flush_mask);
+            ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_START, 1u);
+        }
+    }
+    zc->ready = 0u;
+    zc->fallback_active = 1u;
+    zc->fallback_reason = reason;
+    zc->active_slot = 0u;
+    zc->active_sspp_pa = GDPU_SPLASH_PHYS;
+    zc->write_slot = GDPU_ZC_SLOT_NONE;
+    zc->fallbacks++;
+}
+
+/* Wave 3A hardware page-flip primitive:
+ * 1) Strict opt-in + slot/pipe bounds validation inside [0xD5100000, 0xD7B00000)
+ * 2) Live SM8650 GCC/DISPCC clock-active check before touching MDSS
+ * 3) PoC cache clean / WC drain callback before reprogramming scanout address
+ * 4) SSPP_SRC0_ADDR (+0x14) + preserved SSPP_SRC_YSTRIDE0 (+0x24 = 5056) write
+ * 5) DPU 10.0 active-CTL flush: CTL_FLUSH = pipe_bits | GDPU_CTL_FLUSH_ACTIVE
+ * 6) Cmd-mode CTL_START=1 kick if needed + bounded latch confirmation
+ * 7) Immediate automatic fallback to slot 0 on any clock drop, IO error, or stall */
+static inline int gdpu_flip_slot(struct gdpu_zc_state *zc,
+    const struct gdpu_flip_ops *ops, unsigned slot)
+{
+    if (!zc || !ops || !ops->dpu || !ops->dpu->ensure_space ||
+        !ops->dpu->read || !ops->dpu->write) {
+        return GDPU_FLIP_BAD_ARG;
+    }
+    if (!zc->opt_in) return GDPU_FLIP_DISABLED;
+    if (zc->fallback_active) {
+        zc->fallbacks++;
+        return GDPU_FLIP_FALLBACK;
+    }
+    if (!zc->ready || zc->pipe_mask == 0u || zc->flush_mask == 0u ||
+        zc->ctl_index >= GDPU_CTL_COUNT) {
+        return GDPU_FLIP_NO_SCANOUT;
+    }
+    if (slot >= GDPU_ZC_SLOT_COUNT) return GDPU_FLIP_BOUNDS;
+
+    uint32_t slot_pa = zc->slot_pa[slot];
+    if (slot_pa != gdpu_zc_slot_pa(slot) ||
+        !gdpu_zc_pa_in_pool(slot_pa, GDPU_ZC_FRAME_BYTES)) {
+        return GDPU_FLIP_BOUNDS;
+    }
+    for (unsigned p = 0u; p < GDPU_SSPP_COUNT; p++) {
+        if ((zc->pipe_mask & (1u << p)) == 0u) continue;
+        uint32_t pipe_pa = slot_pa + zc->pipe_addr_off[p];
+        if (!gdpu_zc_pipe_pa_in_slot(slot, pipe_pa, zc->pipe_addr_off[p]) ||
+            (zc->pipe_ystride0[p] & 0xffffu) != GDPU_ZC_STRIDE) {
+            return GDPU_FLIP_BOUNDS;
+        }
+    }
+
+    struct gdpu_clock_status clk;
+    gdpu_probe_clocks(ops->dpu, &clk);
+    if (!clk.mdss_safe) {
+        gdpu_zc_enter_fallback(zc, ops, GDPU_FLIP_CLOCK_GATED, 0u);
+        return GDPU_FLIP_CLOCK_GATED;
+    }
+    if (!ops->dpu->ensure_space(ops->dpu->cookie, GDPU_SPACE_MDSS)) {
+        gdpu_zc_enter_fallback(zc, ops, GDPU_FLIP_IO_ERROR, 0u);
+        return GDPU_FLIP_IO_ERROR;
+    }
+
+    uint32_t ctl_base = GDPU_CTL_BASE(zc->ctl_index);
+    uint32_t pre_flush = ops->dpu->read(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_FLUSH);
+    if (pre_flush == 0xffffffffu) {
+        gdpu_zc_enter_fallback(zc, ops, GDPU_FLIP_IO_ERROR, 0u);
+        return GDPU_FLIP_IO_ERROR;
+    }
+    if ((pre_flush & zc->flush_mask) != 0u) {
+        unsigned pre_io_err = 0u;
+        if (!gdpu_zc_wait_flush_clear(ops, ctl_base, zc->flush_mask,
+                GDPU_FLIP_PRE_WAIT_POLLS, &zc->latch_polls, &pre_io_err)) {
+            int err = pre_io_err ? GDPU_FLIP_IO_ERROR : GDPU_FLIP_LATCH_TIMEOUT;
+            gdpu_zc_enter_fallback(zc, ops, (unsigned)err, pre_io_err ? 0u : 1u);
+            return err;
+        }
+    }
+
+    if (ops->clean_slot) {
+        ops->clean_slot(ops->cookie, slot, slot_pa, GDPU_ZC_FRAME_BYTES);
+    }
+
+    for (unsigned p = 0u; p < GDPU_SSPP_COUNT; p++) {
+        if ((zc->pipe_mask & (1u << p)) == 0u) continue;
+        uint32_t b = gdpu_sspp_base(p);
+        uint32_t pipe_pa = slot_pa + zc->pipe_addr_off[p];
+        uint32_t stride = (zc->pipe_ystride0[p] & 0xffff0000u) | GDPU_ZC_STRIDE;
+        ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_SRC0_ADDR, pipe_pa);
+        ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, b + GDPU_SSPP_YSTRIDE0, stride);
+    }
+
+    ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_FLUSH, zc->flush_mask);
+
+    unsigned io_err = 0u;
+    unsigned latched = 0u;
+    if (zc->need_start) {
+        ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_START, 1u);
+        zc->start_kicks++;
+        latched = gdpu_zc_wait_flush_clear(ops, ctl_base, zc->flush_mask,
+            GDPU_FLIP_START_WAIT_POLLS, &zc->latch_polls, &io_err);
+    } else {
+        latched = gdpu_zc_wait_flush_clear(ops, ctl_base, zc->flush_mask,
+            GDPU_FLIP_AR_WAIT_POLLS, &zc->latch_polls, &io_err);
+        if (!latched && !io_err) {
+            ops->dpu->write(ops->dpu->cookie, GDPU_SPACE_MDSS, ctl_base + GDPU_CTL_START, 1u);
+            zc->start_kicks++;
+            latched = gdpu_zc_wait_flush_clear(ops, ctl_base, zc->flush_mask,
+                GDPU_FLIP_START_WAIT_POLLS, &zc->latch_polls, &io_err);
+            if (latched) {
+                zc->need_start = 1u;
+            }
+        }
+    }
+
+    if (io_err || !latched) {
+        int err = io_err ? GDPU_FLIP_IO_ERROR : GDPU_FLIP_LATCH_TIMEOUT;
+        gdpu_zc_enter_fallback(zc, ops, (unsigned)err, io_err ? 0u : 1u);
+        return err;
+    }
+
+    zc->active_slot = slot;
+    zc->active_sspp_pa = slot_pa;
+    zc->write_slot = GDPU_ZC_SLOT_NONE;
+    if (slot != 0u) zc->boot_slot_free = 1u;
+    zc->flips++;
+    return GDPU_FLIP_OK;
 }
 
 #endif

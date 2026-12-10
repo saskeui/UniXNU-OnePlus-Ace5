@@ -13,6 +13,20 @@ struct mock_dpu {
     uint32_t frame_step_after_switch;
     unsigned switched;
     uint64_t clock_us;
+    /* Wave 3A flip instrumentation */
+    unsigned event_seq;
+    unsigned clean_calls, clean_last_seq, clean_last_slot;
+    uint32_t clean_last_pa, clean_last_bytes;
+    unsigned sspp_write_count, sspp_first_seq;
+    unsigned ctl_flush_writes, ctl_flush_last_seq;
+    uint32_t ctl_flush_last_val;
+    unsigned ctl_start_writes;
+    unsigned flush_clear_after_polls;  /* 0 = clear on 1st poll */
+    unsigned flush_clear_only_on_start;
+    unsigned flush_never_clear;
+    unsigned flush_bus_fault;
+    unsigned flush_polls_since_write;
+    unsigned start_seen_since_flush;
 };
 
 struct mock_dsi {
@@ -46,6 +60,19 @@ static uint32_t dpu_read(void *cookie, unsigned space, unsigned offset)
     }
     assert(space == GDPU_SPACE_MDSS);
     m->mdss_reads++;
+    if (offset == GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) {
+        if (m->flush_bus_fault) return 0xffffffffu;
+        uint32_t cur = m->mdss[offset / 4u];
+        if (cur != 0u && !m->flush_never_clear) {
+            if (!m->flush_clear_only_on_start || m->start_seen_since_flush) {
+                if (m->flush_polls_since_write >= m->flush_clear_after_polls) {
+                    m->mdss[offset / 4u] = 0u;
+                    return 0u;
+                }
+                m->flush_polls_since_write++;
+            }
+        }
+    }
     return m->mdss[offset / 4u];
 }
 
@@ -54,11 +81,48 @@ static void dpu_write(void *cookie, unsigned space, unsigned offset, uint32_t va
     struct mock_dpu *m = (struct mock_dpu *)cookie;
     assert(space == GDPU_SPACE_MDSS && (offset & 3u) == 0u);
     m->dpu_writes++;
+    m->event_seq++;
     m->mdss[offset / 4u] = val;
     if (offset == GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG) {
         if ((val & GDPU_INTF_AR_ENABLE) == 0u) m->ar_paused_during_dcs++;
         else m->ar_resumed_after_dcs++;
+    } else if (offset == GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) {
+        m->ctl_flush_writes++;
+        m->ctl_flush_last_seq = m->event_seq;
+        m->ctl_flush_last_val = val;
+        m->flush_polls_since_write = 0u;
+        m->start_seen_since_flush = 0u;
+    } else if (offset == GDPU_CTL_BASE(0u) + GDPU_CTL_START) {
+        assert(val == 1u);
+        m->ctl_start_writes++;
+        m->start_seen_since_flush = 1u;
+    } else {
+        for (unsigned p = 0u; p < GDPU_SSPP_COUNT; p++) {
+            uint32_t b = gdpu_sspp_base(p);
+            if (offset == b + GDPU_SSPP_SRC0_ADDR) {
+                if (m->sspp_write_count == 0u) m->sspp_first_seq = m->event_seq;
+                m->sspp_write_count++;
+                break;
+            }
+        }
     }
+}
+
+static void flip_delay_us(void *cookie, unsigned us)
+{
+    struct mock_dpu *m = (struct mock_dpu *)cookie;
+    m->clock_us += (uint64_t)us;
+}
+
+static void flip_clean_slot(void *cookie, unsigned slot, uint32_t pa, uint32_t bytes)
+{
+    struct mock_dpu *m = (struct mock_dpu *)cookie;
+    m->event_seq++;
+    m->clean_calls++;
+    m->clean_last_seq = m->event_seq;
+    m->clean_last_slot = slot;
+    m->clean_last_pa = pa;
+    m->clean_last_bytes = bytes;
 }
 
 static void dpu_sleep_ms(void *cookie, unsigned ms)
@@ -343,6 +407,206 @@ int main(void)
     assert(gdpu_aa577_set_hz(&dsi_io, &st, &dpu_io, 0u, &res) == GDP_ARGUMENT && d.cmd_count == 0u);
     cases++;
 
-    printf("SM8650 DPU telemetry, AA577 DBV & 120Hz DCS: %u cases passed\n", cases);
+    /* ---- Wave 3A: 3-Slot Zero-Copy Hardware Scanout & Active-CTL Flip Tests ---- */
+    struct gdpu_zc_state zc;
+    const struct gdpu_flip_ops flip_ops = { &dpu_io, &m, flip_delay_us, flip_clean_slot };
+
+    /* 15. Opt-in disabled (default): ZERO MMIO reads/writes, flip & acquire rejected. */
+    init_active_mocks(&m, &d, &st);
+    assert(gdpu_zc_init(&zc, &dpu_io, 0u) == GDPU_FLIP_DISABLED);
+    assert(zc.opt_in == 0u && zc.ready == 0u && zc.active_slot == 0u && zc.active_sspp_pa == GDPU_SPLASH_PHYS);
+    assert(m.gcc_reads == 0u && m.dispcc_reads == 0u && m.mdss_reads == 0u && m.dpu_writes == 0u);
+    unsigned slot = 99u;
+    assert(gdpu_zc_acquire_back_slot(&zc, &slot) == GDPU_FLIP_DISABLED);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_DISABLED);
+    assert(m.gcc_reads == 0u && m.mdss_reads == 0u && m.dpu_writes == 0u);
+    cases++;
+
+    /* 16. Init clock-gated (GCC, GDSC, AHB, MDP): ZERO MDSS reads/writes. */
+    init_active_mocks(&m, &d, &st);
+    m.gcc[GDPU_GCC_DISP_AHB_OFF / 4u] = 0x80000000u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_CLOCK_GATED);
+    assert(zc.ready == 0u && m.dispcc_reads == 0u && m.mdss_reads == 0u && m.dpu_writes == 0u);
+    init_active_mocks(&m, &d, &st);
+    m.dispcc[GDPU_DISPCC_MDSS_MDP_CBCR / 4u] = 0x80000000u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_CLOCK_GATED);
+    assert(zc.ready == 0u && m.mdss_reads == 0u && m.dpu_writes == 0u);
+    cases++;
+
+    /* 17. Init rejects wrong SSPP_SRC0_ADDR, wrong stride, or missing DSI CTL. */
+    init_active_mocks(&m, &d, &st);
+    m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) / 4u] = 0x80000000u;
+    m.mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) / 4u] = 0x80000000u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_NO_SCANOUT && zc.ready == 0u && m.dpu_writes == 0u);
+    init_active_mocks(&m, &d, &st);
+    m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_YSTRIDE0) / 4u] = 4096u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_NO_SCANOUT && zc.ready == 0u && m.dpu_writes == 0u);
+    init_active_mocks(&m, &d, &st);
+    m.mdss[(GDPU_CTL_BASE(0u) + GDPU_CTL_INTF_ACTIVE) / 4u] = 0u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_NO_SCANOUT && zc.ready == 0u && m.dpu_writes == 0u);
+    cases++;
+
+    /* 18. Strict [0xD5100000, 0xD7B00000) bounds checking & MDSS write whitelist. */
+    assert(gdpu_zc_slot_pa(0u) == 0xd5100000u);
+    assert(gdpu_zc_slot_pa(1u) == 0xd5f00000u);
+    assert(gdpu_zc_slot_pa(2u) == 0xd6d00000u);
+    assert(gdpu_zc_slot_pa(3u) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xd5100000u, GDPU_ZC_FRAME_BYTES) == 1u);
+    assert(gdpu_zc_pa_in_pool(0xd5f00000u, GDPU_ZC_FRAME_BYTES) == 1u);
+    assert(gdpu_zc_pa_in_pool(0xd6d00000u, GDPU_ZC_FRAME_BYTES) == 1u);
+    assert(gdpu_zc_pa_in_pool(0xd6d00000u, GDPU_SPLASH_SLOT_BYTES) == 1u);
+    /* Reject below pool, guard 1 MiB [0xD7B00000, 0xD7C00000), unaligned, overflow, zero bytes */
+    assert(gdpu_zc_pa_in_pool(0xd50fffc0u, GDPU_ZC_FRAME_BYTES) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xd7b00000u, 4096u) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xd6d00040u, GDPU_SPLASH_SLOT_BYTES) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xd5100004u, GDPU_ZC_FRAME_BYTES) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xd5100000u, 0u) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xd5100000u, GDPU_SPLASH_SLOT_BYTES + 4u) == 0u);
+    assert(gdpu_zc_pa_in_pool(0xffffffc0u, 4096u) == 0u);
+
+    init_active_mocks(&m, &d, &st);
+    assert(gdpu_zc_init(&zc, &dpu_io, 0u) == GDPU_FLIP_DISABLED);
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG) == 1u);
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) == 0u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) == 0u);
+
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) == 1u);
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_CTL_BASE(0u) + GDPU_CTL_START) == 1u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) == 1u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(0u) + GDPU_SSPP_YSTRIDE0) == 1u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) == 1u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(1u) + GDPU_SSPP_YSTRIDE0) == 1u);
+    /* Undiscovered CTL/SSPP & non-flip offsets MUST be rejected */
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_CTL_BASE(1u) + GDPU_CTL_FLUSH) == 0u);
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_CTL_BASE(0u) + GDPU_CTL_TOP) == 0u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(2u) + GDPU_SSPP_SRC0_ADDR) == 0u);
+    assert(gdpu_mdss_write_allowed(&zc, gdpu_sspp_base(0u) + GDPU_SSPP_SRC_FORMAT) == 0u);
+    /* Out-of-range slot index and tampered slot PA rejected with ZERO writes */
+    assert(gdpu_flip_slot(&zc, &flip_ops, 3u) == GDPU_FLIP_BOUNDS && m.dpu_writes == 0u);
+    zc.slot_pa[1] = 0xd7b00000u;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_BOUNDS && m.dpu_writes == 0u);
+    cases++;
+
+    /* 19. Full 3-slot rotation (0 -> 1 -> 2 -> 0 -> 1 -> 2), ABL slot-0 guard,
+     * cache-clean ordering, SSPP_SRC0_ADDR + preserved YSTRIDE0 + active-CTL FLUSH. */
+    init_active_mocks(&m, &d, &st);
+    m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_YSTRIDE0) / 4u] = 0x13c013c0u; /* preserve upper 16b */
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    assert(zc.ready == 1u && zc.ctl_index == 0u && zc.pipe_mask == 0x3u);
+    assert(zc.flush_mask == (GDPU_CTL_FLUSH_ACTIVE | (1u << 0) | (1u << 1)));
+    assert(zc.active_slot == 0u && zc.boot_slot_free == 0u && zc.need_start == 0u);
+    assert(m.dpu_writes == 0u); /* init is strictly read-only */
+
+    /* Abort test before flip: acquiring slot 1 then aborting leaves active_slot=0,
+     * boot_slot_free=0, and rewinds next_cursor to 1 so no slot is skipped. */
+    assert(gdpu_zc_acquire_back_slot(&zc, &slot) == GDPU_FLIP_OK && slot == 1u);
+    gdpu_zc_abort_back_slot(&zc, slot);
+    assert(zc.write_slot == GDPU_ZC_SLOT_NONE && zc.next_cursor == 1u);
+
+    const unsigned expected_slots[6] = { 1u, 2u, 0u, 1u, 2u, 0u };
+    for (unsigned step = 0u; step < 6u; step++) {
+        m.sspp_write_count = 0u;
+        m.sspp_first_seq = 0u;
+        assert(gdpu_zc_acquire_back_slot(&zc, &slot) == GDPU_FLIP_OK);
+        assert(slot == expected_slots[step]);
+        assert(slot != zc.active_slot);
+        if (step == 0u) assert(zc.boot_slot_free == 0u);
+        assert(gdpu_flip_slot(&zc, &flip_ops, slot) == GDPU_FLIP_OK);
+        uint32_t want_pa = gdpu_zc_slot_pa(slot);
+        assert(zc.active_slot == slot && zc.active_sspp_pa == want_pa);
+        assert(zc.write_slot == GDPU_ZC_SLOT_NONE && zc.boot_slot_free == 1u);
+        assert(zc.flips == (uint64_t)(step + 1u) && zc.fallbacks == 0ULL);
+        /* Cache clean MUST occur strictly before SSPP_SRC0_ADDR and CTL_FLUSH writes! */
+        assert(m.clean_calls == step + 1u && m.clean_last_slot == slot && m.clean_last_pa == want_pa);
+        assert(m.clean_last_bytes == GDPU_ZC_FRAME_BYTES);
+        assert(m.clean_last_seq < m.sspp_first_seq && m.sspp_first_seq < m.ctl_flush_last_seq);
+        /* Verify both pipes updated + YSTRIDE0 preserved + CTL_FLUSH active mask written. */
+        assert(m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) / 4u] == want_pa);
+        assert(m.mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) / 4u] == want_pa);
+        assert(m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_YSTRIDE0) / 4u] == 0x13c013c0u);
+        assert(m.mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_YSTRIDE0) / 4u] == 5056u);
+        assert(m.ctl_flush_last_val == 0x00020003u);
+    }
+    assert(m.ctl_start_writes == 0u);
+    cases++;
+
+    /* 20. Source-split Case B (vig1 has byte offset 632*4 = 2528 inside row 0). */
+    init_active_mocks(&m, &d, &st);
+    m.mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) / 4u] = GDPU_SPLASH_PHYS + 632u * 4u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    assert(zc.pipe_mask == 0x3u && zc.pipe_addr_off[0] == 0u && zc.pipe_addr_off[1] == 2528u);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 2u) == GDPU_FLIP_OK);
+    assert(m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) / 4u] == 0xd6d00000u);
+    assert(m.mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) / 4u] == 0xd6d00000u + 2528u);
+    cases++;
+
+    /* 21. Command-mode CTL_START when INTF1 AR is disabled from boot. */
+    init_active_mocks(&m, &d, &st);
+    m.mdss[(GDPU_INTF1_BASE + GDPU_INTF_TEAR_AR_CONFIG) / 4u] = 0x00000001u; /* AR bit 31 = 0 */
+    m.flush_clear_only_on_start = 1u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK && zc.need_start == 1u);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_OK);
+    assert(m.ctl_start_writes == 1u && zc.start_kicks == 1ULL && zc.flips == 1ULL);
+    cases++;
+
+    /* 22. Command-mode CTL_START auto-detection when AR=1 but TE needs explicit CTL_START. */
+    init_active_mocks(&m, &d, &st);
+    m.flush_clear_only_on_start = 1u;
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK && zc.need_start == 0u);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_OK);
+    assert(zc.need_start == 1u && m.ctl_start_writes == 1u && zc.start_kicks == 1ULL);
+    uint64_t polls_before = zc.latch_polls;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 2u) == GDPU_FLIP_OK);
+    assert(m.ctl_start_writes == 2u && zc.latch_polls - polls_before <= 2ULL);
+    cases++;
+
+    /* 23. Automatic fallback on live mid-run clock drop (ZERO MDSS reads/writes). */
+    init_active_mocks(&m, &d, &st);
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_OK && zc.flips == 1ULL);
+    m.dispcc[GDPU_DISPCC_MDSS_MDP_CBCR / 4u] = 0x80000000u; /* clock dropped! */
+    unsigned mdss_r_before = m.mdss_reads, dpu_w_before = m.dpu_writes;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 2u) == GDPU_FLIP_CLOCK_GATED);
+    assert(m.mdss_reads == mdss_r_before && m.dpu_writes == dpu_w_before);
+    assert(zc.fallback_active == 1u && zc.ready == 0u && zc.fallbacks == 1ULL);
+    assert(gdpu_mdss_write_allowed(&zc, GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) == 0u);
+    assert(gdpu_zc_acquire_back_slot(&zc, &slot) == GDPU_FLIP_FALLBACK);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 2u) == GDPU_FLIP_FALLBACK && zc.fallbacks == 2ULL);
+    assert(m.mdss_reads == mdss_r_before && m.dpu_writes == dpu_w_before);
+    cases++;
+
+    /* 24. Automatic fallback on CTL_FLUSH latch stall -> restores SSPP to slot 0 (0xD5100000). */
+    init_active_mocks(&m, &d, &st);
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_OK && zc.active_slot == 1u);
+    m.flush_never_clear = 1u;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 2u) == GDPU_FLIP_LATCH_TIMEOUT);
+    assert(zc.fallback_active == 1u && zc.ready == 0u && zc.fallbacks == 1ULL);
+    assert(zc.active_slot == 0u && zc.active_sspp_pa == GDPU_SPLASH_PHYS);
+    assert(m.mdss[(gdpu_sspp_base(0u) + GDPU_SSPP_SRC0_ADDR) / 4u] == GDPU_SPLASH_PHYS);
+    assert(m.mdss[(gdpu_sspp_base(1u) + GDPU_SSPP_SRC0_ADDR) / 4u] == GDPU_SPLASH_PHYS);
+    cases++;
+
+    /* 25. Automatic fallback on MDSS bus fault (0xffffffffu) without issuing restore writes. */
+    init_active_mocks(&m, &d, &st);
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    m.flush_bus_fault = 1u;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_IO_ERROR);
+    assert(m.dpu_writes == 0u && zc.fallback_active == 1u && zc.ready == 0u && zc.fallbacks == 1ULL);
+    cases++;
+
+    /* 26. Pre-existing pending CTL_FLUSH clears before flip; stuck pre-flush falls back. */
+    init_active_mocks(&m, &d, &st);
+    assert(gdpu_zc_init(&zc, &dpu_io, 1u) == GDPU_FLIP_OK);
+    m.mdss[(GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) / 4u] = zc.flush_mask;
+    m.flush_clear_after_polls = 2u;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 1u) == GDPU_FLIP_OK && zc.active_slot == 1u);
+    m.mdss[(GDPU_CTL_BASE(0u) + GDPU_CTL_FLUSH) / 4u] = zc.flush_mask;
+    m.flush_never_clear = 1u;
+    assert(gdpu_flip_slot(&zc, &flip_ops, 2u) == GDPU_FLIP_LATCH_TIMEOUT && zc.fallback_active == 1u);
+    cases++;
+
+    printf("SM8650 DPU telemetry, AA577 DBV, 120Hz DCS & Wave 3A 3-slot zero-copy flip: %u cases passed\n", cases);
     return 0;
 }

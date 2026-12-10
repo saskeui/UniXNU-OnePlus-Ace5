@@ -17,6 +17,7 @@ void giulia_display_register_wake(void (*callback)(void));
 void giulia_display_unregister_wake(void (*callback)(void));
 void giulia_cpufreq_boost(void);
 int giulia_display_dpu_status(void);
+int giulia_display_dpu_flip(void);
 int giulia_display_set_brightness_pct(unsigned percent);
 int giulia_display_set_hz(unsigned hz);
 #ifdef __cplusplus
