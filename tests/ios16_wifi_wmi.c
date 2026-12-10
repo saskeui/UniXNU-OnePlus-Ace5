@@ -5,7 +5,17 @@
 #include <stddef.h>
 #include "fixtures/ath12k_wifi_station_layout.h"
 #include "../ios16/wifi/giulia_wifi_wmi.h"
-struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,ready_credits,ready_size,ready_max_ep,send_init_credits,multi_hw_modes,ext_country;uint64_t time;};
+struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,ready_credits,ready_size,ready_max_ep,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
+static int mock_alloc(void *v,size_t n,uint64_t *pa,void **va) {
+    struct fixture *f=v;if(!n || n>sizeof(f->mem_pool)-f->mem_used)return 1;
+    uint8_t *p=f->mem_pool+f->mem_used;memset(p,0xaa,n);
+    *va=p;*pa=f->next_iova+f->mem_used;f->mem_used=(f->mem_used+n+15u)&~(size_t)15u;f->mem_alloc_calls++;return 0;
+}
+static void mock_clean(void *v,const void *p,size_t n) {
+    struct fixture *f=v;const uint8_t *b=p;assert(n>0);
+    for(size_t i=0;i<n;i++)assert(b[i]==0);
+    f->mem_clean_calls++;
+}
 static size_t hardware_modes(uint8_t *b,unsigned modes) {
     memset(b,0,1024);gwq_w32(b,0x4009);gww_tlv(b+4,428,76);gww_tlv(b+84,530,8);gwq_w32(b+88,modes);
     size_t at=96;gww_tlv(b+at,18,modes*16);at+=4;
@@ -57,18 +67,74 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
             uint8_t cr[16]={1,2,8,0,8,0,0,0,1,4,0,0,1,(uint8_t)f->send_init_credits,0,0};
             int ce=gww_receive(&f->s,&f->io,2,cr,sizeof(cr));if(ce)return ce;
         }
-        gwq_w32(reply,1);gww_tlv(reply+4,32,76);gwq_w32(reply+8+36,2);gww_tlv(reply+84,16,128);
+        gwq_w32(reply,1);gww_tlv(reply+4,32,76);
+        for(unsigned i=0;i<6;i++)gwq_w32(reply+8+4+4*i,f->fw_abi[i]);
+        gwq_w32(reply+8+36,2);
+        unsigned nreqs=f->overflow_mem_req?(GWW_MEM_REQS_MAX+1):f->send_mem_reqs?4u:0u;
+        gwq_w32(reply+8+72,nreqs);
+        gww_tlv(reply+84,16,128);
         const unsigned services[]={76,77,79,117};for(unsigned i=0;i<4;i++){unsigned bit=services[i];uint8_t *word=reply+88+4*(bit/4);gwq_w32(word,gwq_u32(word)|(1u<<(bit%4)));}
-        int e=rx(f,1,reply,216);if(e)return e;
-        return rx(f,1,reply,f->multi_hw_modes?hardware_modes(reply,f->multi_hw_modes):hardware(reply));}
+        size_t sr_len=216;
+        if(f->send_mem_reqs) {
+            /* 4 wlan_host_mem_req entries: fixed units (2x17->2x20=40B),
+             * per-vdev (bit0 -> 4x32=128B), per-peer (bit1 -> 17x16=272B),
+             * and a 0-unit entry that must be skipped without error. */
+            const uint32_t reqs[4][4]={{1,17,0,2},{2,32,1,0},{3,16,2,0},{4,64,0,0}};
+            gww_tlv(reply+sr_len,18,4*20);sr_len+=4;
+            for(unsigned i=0;i<4;i++,sr_len+=20) {
+                gww_tlv(reply+sr_len,34,16);
+                gwq_w32(reply+sr_len+4,f->dup_mem_req&&i==1?1u:reqs[i][0]);
+                gwq_w32(reply+sr_len+8,reqs[i][1]);
+                gwq_w32(reply+sr_len+12,reqs[i][2]);
+                gwq_w32(reply+sr_len+16,reqs[i][3]);
+            }
+        }
+        int e=rx(f,1,reply,sr_len);if(e)return e;
+        if(f->kiwi_profile || f->ext2_meta || f->svc365 || f->svc179) {
+            uint8_t avail[64]={0};gwq_w32(avail,3);gww_tlv(avail+4,559,20);gwq_w32(avail+8,128);
+            /* Set bit 220 (EXT2_MSG = word 2 bit 28) and optionally bit 179 (EXTEND_ADDRESS = word 1 bit 19). */
+            gwq_w32(avail+12+2*4,1u<<(220-192));
+            if(f->svc179)gwq_w32(avail+12+1*4,1u<<(179-160));
+            gww_tlv(avail+28,16,16);
+            /* Bit 281 (REG_CC_EXT = word 0 bit 25), optionally bit 365 (PEER_METADATA_V1A_V1B = word 3 bit 13). */
+            gwq_w32(avail+32+0*4,1u<<(281-256));
+            if(f->svc365)gwq_w32(avail+32+3*4,1u<<(365-352));
+            e=rx(f,1,avail,48);if(e)return e;
+        }
+        e=rx(f,1,reply,f->multi_hw_modes?hardware_modes(reply,f->multi_hw_modes):hardware(reply));if(e)return e;
+        if(f->kiwi_profile || f->ext2_meta || f->svc365 || f->svc179) {
+            uint8_t ext2[40]={0};gwq_w32(ext2,0x4022);gww_tlv(ext2+4,820,32);
+            gwq_w32(ext2+8+28,f->ext2_meta);
+            return rx(f,1,ext2,40);
+        }
+        return 0;}
     assert(ep==1&&pipe==3);
     if(f->send_init_credits) {
         uint8_t cr[16]={1,2,8,0,8,0,0,0,1,4,0,0,1,1,0,0};
         int ce=gww_receive(&f->s,&f->io,2,cr,sizeof(cr));if(ce)return ce;
     }
-    if(msg==1){assert(bytes==340&&gwq_u16(cmd+6)==74&&gwq_u16(cmd+38)==75);assert(gwq_u32(cmd+36+32)==3);
-        assert(gwq_u16(cmd+36)==sizeof(struct ath12k_wmi_resource_config_params)-4);
+    if(msg==1){unsigned expected_chunks=f->send_mem_reqs?3u:0u;
+        assert(bytes==384+expected_chunks*20 && gwq_u16(cmd+6)==74 && gwq_u16(cmd+38)==75);
+        for(unsigned i=0;i<6;i++)assert(gwq_u32(cmd+8+4*i)==f->fw_abi[i]);
+        assert(gwq_u32(cmd+32)==expected_chunks);
+        assert(gwq_u16(cmd+36)==GWW_RESOURCE_CONFIG_BYTES-4u);
+        assert(gwq_u32(cmd+36+32)==3);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,rx_decap_mode))==1);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,flag1))==((1u<<30)|32u));
+        unsigned expected_meta=f->svc365?2u:(f->ext2_meta&3u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,flags2))==(512u|(expected_meta<<4)));
+        assert(gwq_u32(cmd+36+324)==4u);
+        assert(gwq_u16(cmd+372)==expected_chunks*20u && gwq_u16(cmd+374)==18u);
+        if(f->send_mem_reqs) {
+            const uint32_t expected_ids[3]={1,2,3},expected_sizes[3]={40,128,272};
+            for(unsigned i=0;i<3;i++) {
+                const uint8_t *q=cmd+376+i*20;
+                assert(gwq_u16(q)==16 && gwq_u16(q+2)==76);
+                assert(gwq_u32(q+4)==expected_ids[i] && gwq_u32(q+12)==expected_sizes[i]);
+                assert(gwq_u32(q+8)!=0);
+                assert(gwq_u32(q+16)==(f->svc179?(uint32_t)(f->next_iova>>32):0u));
+            }
+        }
         gwq_w32(reply,2);gww_tlv(reply+4,35,52);reply[8+24]=2;return rx(f,1,reply,60);}
     if(msg==0x5001){assert(bytes==96&&gwq_u32(cmd+12)==2&&gwq_u32(cmd+32)==0);assert(gwq_u32(cmd+60)==0&&gwq_u32(cmd+76)==1);return 0;}
     if(msg==WMI_VDEV_SET_PARAM_CMDID) {
@@ -86,7 +152,7 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
     assert(msg==0x3001);assert(bytes==276&&gwq_u32(cmd+4+60)==0x10001&&gwq_u32(cmd+4+68)==22);
     assert(gwq_u16(cmd+166)==16&&gwq_u32(cmd+168)==2412&&gwq_u32(cmd+252)==5825);return 0;
 }
-static struct fixture *make(void){struct fixture *f=calloc(1,sizeof(*f));assert(f);f->io=(struct gww_io){f,sendmsg,pump,now,done};return f;}
+static struct fixture *make(void){struct fixture *f=calloc(1,sizeof(*f));assert(f);f->io=(struct gww_io){f,sendmsg,pump,now,done};f->next_iova=0x22800000ull;f->s.mem_context=f;f->s.mem_alloc=mock_alloc;f->s.mem_clean=mock_clean;return f;}
 static void scan_event(struct fixture *f,unsigned event,unsigned reason,uint32_t id){uint8_t b[36]={0};gwq_w32(b,0x3001);gww_tlv(b+4,36,28);gwq_w32(b+8,event);gwq_w32(b+12,reason);gwq_w32(b+20,0xa001);gwq_w32(b+24,id);assert(!rx(f,1,b,sizeof(b)));}
 static void beacon(struct fixture *f,int corrupt){
     uint8_t b[136]={0};gwq_w32(b,0x7001);gww_tlv(b+4,44,68);gwq_w32(b+8+16,44);gwq_w32(b+8+44,(uint32_t)-54);gwq_w32(b+8+64,2412);
@@ -116,14 +182,22 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
     assert(gww_set_country_cn(&f->s,&f->io)==GWW_TIMEOUT && !f->s.regulatory.valid && f->time-start==5000);free(f);
     f=make();f->fail_param=WMI_VDEV_PARAM_RX_DECAP_TYPE;
     assert(gww_initialize(&f->s,&f->io,mac)==GWW_TRANSPORT && !f->s.vdev && f->encap_params==1);free(f);
-    /* WCN7850/kiwi live firmware profile: credit_size=2184 (>2048), MaxEndpoints=0,
+    /* WCN7850/kiwi live firmware profile: credit_size=2176 (>2048), MaxEndpoints=0,
      * credit_total=2, post-SETUP_COMPLETE_EX credit trailer (+2), 11 hw modes,
+     * fw_abi echo, WMI_SERVICE_READY_EVENT mem_reqs allocation (4 reqs -> 3 chunks),
+     * service 179/220/281/365, EXT2 target_cap_flags, IPA_DISABLE in flag1,
      * 5-array WMI_REG_CHAN_LIST_CC_EXT_EVENT, and 3-ARRAY_BYTE WMI_MGMT_RX_EVENT. */
-    f=make();f->ready_credits=2;f->ready_size=2184;f->ready_max_ep=UINT32_MAX;
+    f=make();f->ready_credits=2;f->ready_size=2176;f->ready_max_ep=UINT32_MAX;
     f->send_init_credits=2;f->multi_hw_modes=11;f->ext_country=1;
+    f->kiwi_profile=1;f->ext2_meta=1;f->svc365=1;f->svc179=1;f->send_mem_reqs=1;
+    f->next_iova=UINT64_C(0x120000000);
+    f->fw_abi[0]=0x01000000u;f->fw_abi[1]=1822u;f->fw_abi[2]=0x5f414351u;f->fw_abi[3]=0x4c4du;
     assert(!gww_initialize(&f->s,&f->io,mac));
-    assert(f->s.credit_total==2 && f->s.credit_alloc==2 && f->s.credit_size==2184 && f->s.max_endpoints==0);
-    assert(f->s.vdev && f->s.fw_ready && f->s.hw_valid);
+    assert(f->s.credit_total==2 && f->s.credit_alloc==2 && f->s.credit_size==2176 && f->s.max_endpoints==0);
+    assert(f->s.vdev && f->s.fw_ready && f->s.hw_valid && f->s.service_ext2);
+    assert(f->s.mem_req_count==4 && f->s.mem_alloc_count==3 && f->s.mem_total_bytes==440);
+    assert(f->mem_alloc_calls==3 && f->mem_clean_calls==3);
+    assert(f->s.init_flag1==0x40000020u && f->s.init_flags2==0x220u);
     assert(!gww_set_country_cn(&f->s,&f->io) && f->s.regulatory.valid && f->s.regulatory.count==1);
     assert(!gww_scan(&f->s,&f->io));
     {
@@ -134,6 +208,17 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         assert(!rx(f,1,b,132) && f->s.bss_count==1 && f->s.bss[0].ssid_len==3);
     }
     free(f);
+    /* Without service 365, EXT2 target_cap_flags bits 1:0 drive RX_PEER_METADATA_VERSION. */
+    f=make();f->ext2_meta=1;
+    assert(!gww_initialize(&f->s,&f->io,mac) && f->s.init_flags2==0x210u);free(f);
+    /* Missing allocator when firmware requests host memory fails cleanly. */
+    f=make();f->send_mem_reqs=1;f->s.mem_alloc=NULL;
+    assert(gww_initialize(&f->s,&f->io,mac)==GWW_TRANSPORT && !f->s.fw_ready);free(f);
+    /* Duplicate req_id or overflowing num_mem_reqs fails closed with GWW_FIRMWARE. */
+    f=make();f->send_mem_reqs=1;f->dup_mem_req=1;
+    assert(gww_initialize(&f->s,&f->io,mac)==GWW_FIRMWARE && !f->s.service_ready);free(f);
+    f=make();f->overflow_mem_req=1;
+    assert(gww_initialize(&f->s,&f->io,mac)==GWW_FIRMWARE && !f->s.service_ready);free(f);
     /* credit_total > 255 clamps RECV_ALLOC to 255 without failing HTC_MSG_READY_ID. */
     f=make();f->ready_credits=300;f->ready_size=4096;
     assert(!gww_initialize(&f->s,&f->io,mac) && f->s.credit_total==300 && f->s.credit_alloc==255);free(f);

@@ -71,9 +71,25 @@
 #define GSIA9177_GENI_STATUS_ACTIVE     0x00001001u /* M_CMD_ACTIVE | S_CMD_ACTIVE */
 #define GSIA9177_GENI_PROTO_SHFT        8u
 #define GSIA9177_GENI_PROTO_MASK        0xffu
+#define GSIA9177_GENI_FW_VER_MASK       0xffu
 #define GSIA9177_GENI_PROTO_I2C         3u
+#define GSIA9177_GENI_SER_CLK_EN        (1u << 0)
+#define GSIA9177_GENI_SER_CLK_DIV_SHFT  4u
+#define GSIA9177_GENI_SER_CLK_DIV_MASK  0xfffu
 #define GSIA9177_GENI_IOS_IDLE_HIGH     0x3u        /* SDA(bit0)=1, SCL(bit1)=1 */
 #define GSIA9177_GENI_DMA_ACTIVE_MASK   0x3u
+
+/* Pre-read gate bitmask returned by gsia9177_se7_ready_for_i2c_read(). */
+#define GSIA9177_GATE_OK                0u
+#define GSIA9177_GATE_NOT_PROBED        (1u << 0)
+#define GSIA9177_GATE_CLOCK_OFF         (1u << 1)
+#define GSIA9177_GATE_NOT_I2C           (1u << 2)
+#define GSIA9177_GATE_BUS_BUSY          (1u << 3)
+#define GSIA9177_GATE_LINES_LOW         (1u << 4)
+#define GSIA9177_GATE_PINMUX_BAD        (1u << 5)
+#define GSIA9177_GATE_FIFO_OFF          (1u << 6)
+#define GSIA9177_GATE_AMP_RESET         (1u << 7)
+#define GSIA9177_GATE_BAD_CHANNEL       (1u << 8)
 
 /* TLMM GPIO physical aperture (stride 0x1000 per pin; +0x0 CFG, +0x4 IN_OUT) */
 #define GSIA9177_TLMM_PHYS              0x0f100000ULL
@@ -689,5 +705,217 @@ static inline int gsia9177_probe_geni_i2c(const struct gsia9177_mmio_io *io,
     r->scl_cycle = (uint16_t)(r->geni_scl_counters & 0x3ffu);
     r->stage = GSIA9177_PROBE_PROBED;
     return GSIA9177_OK;
+}
+
+#if defined(__aarch64__) && !defined(GSIA9177_HOST_TEST)
+/* Gunyah EL2-safe non-writeback 32-bit MMIO read (ESR.ISV=1). Strictly RO. */
+static inline uint32_t gsia9177_aarch64_mmio_read32(uintptr_t base, uint32_t offset)
+{
+    uintptr_t addr = base + (uintptr_t)offset;
+    uint32_t v;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+    __asm__ volatile("dmb oshld" ::: "memory");
+    return v;
+}
+#endif
+
+static inline uint8_t gsia9177_geni_fw_version(const struct gsia9177_geni_report *r)
+{
+    if (!r || r->stage != GSIA9177_PROBE_PROBED) {
+        return 0u;
+    }
+    return (uint8_t)(r->geni_fw_rev & GSIA9177_GENI_FW_VER_MASK);
+}
+
+static inline uint8_t gsia9177_geni_ser_clk_enabled(const struct gsia9177_geni_report *r)
+{
+    if (!r || r->stage != GSIA9177_PROBE_PROBED) {
+        return 0u;
+    }
+    return (uint8_t)((r->geni_ser_m_clk & GSIA9177_GENI_SER_CLK_EN) != 0u);
+}
+
+static inline uint16_t gsia9177_geni_ser_clk_div(const struct gsia9177_geni_report *r)
+{
+    if (!r || r->stage != GSIA9177_PROBE_PROBED) {
+        return 0u;
+    }
+    return (uint16_t)((r->geni_ser_m_clk >> GSIA9177_GENI_SER_CLK_DIV_SHFT) &
+                      GSIA9177_GENI_SER_CLK_DIV_MASK);
+}
+
+/* Evaluate ALL read-only QUPv3 I2C Hub SE7 hardware gates before allowing any
+ * SIA9177 0x6c/0x6d chip-ID I2C read. Returns GSIA9177_GATE_OK (0) iff EVERY
+ * prerequisite is verified (clocks active, I2C protocol loaded, bus idle,
+ * SDA/SCL high & muxed to QUP, FIFO enabled, and target amp not held in reset).
+ */
+static inline uint32_t gsia9177_se7_ready_for_i2c_read(
+    const struct gsia9177_geni_report *r, unsigned channel)
+{
+    if (!r) {
+        return GSIA9177_GATE_NOT_PROBED;
+    }
+    uint32_t mask = GSIA9177_GATE_OK;
+    if (channel >= GSIA9177_CHANNEL_COUNT) {
+        mask |= GSIA9177_GATE_BAD_CHANNEL;
+    }
+    if (r->stage != GSIA9177_PROBE_PROBED) {
+        mask |= GSIA9177_GATE_NOT_PROBED;
+    }
+    if (!r->clocks_ok) {
+        mask |= GSIA9177_GATE_CLOCK_OFF;
+    }
+    if (!r->proto_is_i2c) {
+        mask |= GSIA9177_GATE_NOT_I2C;
+    }
+    if (!r->bus_idle) {
+        mask |= GSIA9177_GATE_BUS_BUSY;
+    }
+    if (!r->lines_idle_high) {
+        mask |= GSIA9177_GATE_LINES_LOW;
+    }
+    if (!r->pin_sda.valid || !r->pin_scl.valid ||
+        r->pin_sda.func_sel == 0u || r->pin_scl.func_sel == 0u) {
+        mask |= GSIA9177_GATE_PINMUX_BAD;
+    }
+    if (!r->fifo_enabled) {
+        mask |= GSIA9177_GATE_FIFO_OFF;
+    }
+    if (channel < GSIA9177_CHANNEL_COUNT) {
+        const struct gsia9177_gpio_snap *rst =
+            (channel == 0u) ? &r->pin_rst_left : &r->pin_rst_right;
+        /* SIA9177 reset GPIO is active-high (1 = held in reset). */
+        if (!rst->valid || rst->in_level != GSIA9177_RESET_ENABLE_LEVEL) {
+            mask |= GSIA9177_GATE_AMP_RESET;
+        }
+    }
+    return mask;
+}
+
+/* Clock- and protocol-gated read-only SIA9177 chip-ID probe.
+ * Guarantees ZERO I2C transactions if QUPv3 SE7 clocks, I2C protocol mode,
+ * bus idle state, pinmux, FIFO, or amp reset GPIO fail readiness verification.
+ */
+static inline int gsia9177_probe_chip_ro_gated(
+    const struct gsia9177_geni_report *geni,
+    const struct gsia9177_i2c_ro_ops *ops,
+    unsigned channel,
+    struct gsia9177_chip_status *out,
+    uint32_t *gate_mask_out)
+{
+    uint32_t gates = gsia9177_se7_ready_for_i2c_read(geni, channel);
+    if (gate_mask_out) {
+        *gate_mask_out = gates;
+    }
+    if (!ops || !ops->read_reg16 || !out || (gates & GSIA9177_GATE_BAD_CHANNEL) != 0u) {
+        return GSIA9177_EINVAL;
+    }
+    if (gates != GSIA9177_GATE_OK) {
+        gsia9177_zero(out, sizeof(*out));
+        out->channel = (uint8_t)channel;
+        const struct gsia9177_channel_info *info = gsia9177_channel_desc(channel);
+        if (info) {
+            out->i2c_addr = info->i2c_addr;
+        }
+        if ((gates & GSIA9177_GATE_CLOCK_OFF) != 0u) {
+            return GSIA9177_ECLOCK;
+        }
+        if ((gates & (GSIA9177_GATE_NOT_PROBED | GSIA9177_GATE_NOT_I2C |
+                      GSIA9177_GATE_BUS_BUSY | GSIA9177_GATE_LINES_LOW |
+                      GSIA9177_GATE_PINMUX_BAD | GSIA9177_GATE_FIFO_OFF)) != 0u) {
+            return GSIA9177_EIO;
+        }
+        return GSIA9177_ERESET;
+    }
+    return gsia9177_probe_chip_ro(ops, channel, 0u, out);
+}
+
+/* Freestanding bounded formatter for QUPv3 SE7 GENI read-only report. */
+static inline size_t gsia9177_format_geni_status(
+    const struct gsia9177_geni_report *r, char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    static const char hex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+    size_t len = 0u;
+    const char *p;
+    if (!r) {
+        p = "GIULIA AUDIO: se7.probe report=null writes=0";
+        while (*p != '\0') {
+            if (len + 1u < cap) {
+                buf[len] = *p;
+            }
+            len++;
+            p++;
+        }
+        buf[len < cap - 1u ? len : cap - 1u] = '\0';
+        return len < cap - 1u ? len : cap - 1u;
+    }
+    const char *keys[11] = {
+        "GIULIA AUDIO: se7.probe stage=",
+        " clk=",
+        " proto=",
+        " i2c=",
+        " fw_ver=",
+        " idle=",
+        " ios=0x",
+        " ser_clk=",
+        " gate_l=0x",
+        " gate_r=0x",
+        " writes="
+    };
+    uint32_t vals[11];
+    uint8_t is_hex[11] = { 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 0u };
+    vals[0] = r->stage;
+    vals[1] = r->clocks_ok;
+    vals[2] = r->proto;
+    vals[3] = r->proto_is_i2c;
+    vals[4] = gsia9177_geni_fw_version(r);
+    vals[5] = r->bus_idle;
+    vals[6] = r->geni_ios;
+    vals[7] = gsia9177_geni_ser_clk_enabled(r);
+    vals[8] = gsia9177_se7_ready_for_i2c_read(r, 0u);
+    vals[9] = gsia9177_se7_ready_for_i2c_read(r, 1u);
+    vals[10] = 0u;
+
+    for (unsigned k = 0u; k < 11u; k++) {
+        p = keys[k];
+        while (*p != '\0') {
+            if (len + 1u < cap) {
+                buf[len] = *p;
+            }
+            len++;
+            p++;
+        }
+        char num[16];
+        unsigned n = 0u;
+        uint32_t v = vals[k];
+        if (v == 0u) {
+            num[n++] = '0';
+        } else if (is_hex[k]) {
+            while (v > 0u && n < 16u) {
+                num[n++] = hex[v & 0xfu];
+                v >>= 4;
+            }
+        } else {
+            while (v > 0u && n < 16u) {
+                num[n++] = (char)('0' + (v % 10u));
+                v /= 10u;
+            }
+        }
+        while (n > 0u) {
+            if (len + 1u < cap) {
+                buf[len] = num[n - 1u];
+            }
+            len++;
+            n--;
+        }
+    }
+    size_t written = len < cap - 1u ? len : cap - 1u;
+    buf[written] = '\0';
+    return written;
 }
 #endif

@@ -27,7 +27,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'audio.status','audio.map','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.cmddb','gpu.stack','gpu.share',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
 TOPICS = {
@@ -59,6 +59,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.hfi.log             read the first 64 words of the GMU log buffer
   gpu.cmddb               read-only cmd-db (0x81c60000) ARC/BCM & HFI table audit
   gpu.gmu.probe           read-only GMU/GPUCC/SMMU pre-TCM status probe (mode 3)
+  gpu.a750.start          opt-in Adreno 750v2 G3 GMU+SMMU+3-queue HFI+GX start (giulia_debug=1, mode 3)
   audio.status           audio implementation stage; no live hardware query
   audio.map              firmware/source board metadata; does not map MMIO
   audio.preflight        opted-in runtime firmware/provider status
@@ -383,7 +384,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

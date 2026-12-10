@@ -22,11 +22,15 @@ STUB = r'''
 typedef uint64_t IOByteCount;
 typedef uint32_t IOOptionBits;
 enum { kIODirectionInOut = 3, kIODirectionIn = 1,
+       kIOMemoryMapperNone = 0x800,
        kIOMapInhibitCache = 0x100, kIOMapReadOnly = 0x200,
        kIOMapWriteCombineCache = 0x500 };
 struct IOMemoryMap { void *getVirtualAddress(); void release(); };
 struct IOBufferMemoryDescriptor {
     void *getBytesNoCopy();
+    uint64_t getPhysicalSegment(unsigned, IOByteCount *, unsigned);
+    IOByteCount getLength();
+    void release();
 };
 struct IOMemoryDescriptor {
     static IOMemoryDescriptor *withPhysicalAddress(uint64_t, uint64_t, uint32_t);
@@ -34,24 +38,32 @@ struct IOMemoryDescriptor {
     void release();
 };
 #define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
+int PE_parse_boot_argn(const char *, void *, int);
 void IODelay(unsigned);
 void *IOMalloc(size_t);
 void IOFree(void *, size_t);
 void IOLog(const char *, ...);
+extern "C" int giulia_gpu_cache_publish(const void *, size_t);
+IOBufferMemoryDescriptor *gpuAllocateHostMemory(size_t, bool);
+bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_gpu_pack.h"
 #include "giulia_gpu_memory.h"
 #include "giulia_gpu_gmu_boot.h"
 #include "giulia_gpu_cmd_db.h"
 #include "giulia_gpu_a750_legacy_hfi.h"
 #include "giulia_gpu_g3_probe.h"
+#include "giulia_gpu_a750_start.h"
+#include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
 #include "giulia_gpu_control.h"
 #include "giulia_gpu_terminal.h"
 struct GiuliaGPU {
-    unsigned mode, reservationCount, firmwarePowerState;
+    unsigned mode, reservationCount, firmwarePowerState, hfiIndex;
     bool hostPrepared, firmwareVerified, smmuActive, gmuFaulted;
-    bool gmuWindowMapped, gmuActive;
+    bool gmuWindowMapped, gmuActive, manualMemoryPinned, platformPoisoned;
+    uint64_t gmuRoot, gpuRoot;
+    struct ggs_state scmState;
     struct gpp_report firmwarePower;
     struct gg_gmu_state gmuState;
     struct gg_gmu_state dummyState;
@@ -60,8 +72,10 @@ struct GiuliaGPU {
     IOMemoryDescriptor *gmuMemory;
     IOMemoryMap *gmuMap;
     IOMemoryMap *firmwareMap;
+    IOBufferMemoryDescriptor *tableMemory, *gpuTableMemory;
     IOBufferMemoryDescriptor *allocations[GG_FW_MAX_BLOCKS];
     unsigned gmuLoadCalls, gmuStartCalls, smmuAsid, smmuBank, smmuSlot;
+    void retain();
     bool gmuEnsureWindow();
     struct ggb_config gmuConfigValues();
     struct gg_gmu_ops gmuOps();
@@ -69,9 +83,23 @@ struct GiuliaGPU {
     void gmuReport();
     int cmdDbCommand();
     int gmuProbeCommand();
+    int a750StartCommand();
+    static int platformScmCall(void *, struct ggs_regs *);
+    static int platformScmDelay(void *, unsigned);
     static int readRegister(void *, unsigned, uint32_t, uint32_t *);
     static int gmuProbeRead(void *, unsigned, uint32_t, uint32_t *);
     static int gmuProbeDelay(void *, unsigned);
+    static int a750Read32(void *, unsigned, uint32_t, uint32_t *);
+    static int a750Write32(void *, unsigned, uint32_t, uint32_t);
+    static int a750Read64(void *, unsigned, uint32_t, uint64_t *);
+    static int a750Write64(void *, unsigned, uint32_t, uint64_t);
+    static int a750Barrier(void *);
+    static int a750DelayUs(void *, unsigned);
+    static int a750ScmCall(void *, struct ggs_regs *);
+    static int a750ScmDelay(void *, unsigned);
+    static int a750ScmPrereq(void *, unsigned);
+    static int a750ScmGpuInit(void *, int *);
+    static int a750CachePublish(void *, const void *, size_t);
     static int gmuReadWord(void *, uint32_t, uint32_t *);
     static int gmuWriteWord(void *, uint32_t, uint32_t);
     static int gmuBarrierFn(void *);

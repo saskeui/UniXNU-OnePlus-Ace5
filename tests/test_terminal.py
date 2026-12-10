@@ -35,24 +35,25 @@ class Terminal(unittest.TestCase):
                 terminal.wire_command(command)
 
     def test_gpu_g3_probe_commands_require_exact_syntax_and_stay_explicit(self):
-        for command in ('gpu.cmddb', 'gpu.gmu.probe'):
+        for command in ('gpu.cmddb', 'gpu.gmu.probe', 'gpu.a750.start'):
             self.assertEqual(terminal.wire_command(command), (command + '\n').encode())
             for suffix in (' now', ';ping', '\nping'):
                 with self.assertRaises(ValueError):
                     terminal.wire_command(command + suffix)
-        for command in ('gpu.cmddb.write', 'gpu.gmu.reset', 'gpu.gmu'):
+        for command in ('gpu.cmddb.write', 'gpu.gmu.reset', 'gpu.gmu', 'gpu.a750.stop', 'gpu.a750'):
             with self.assertRaises(ValueError):
                 terminal.wire_command(command)
         with tempfile.TemporaryDirectory() as directory:
             capture = terminal.Capture(Path(directory))
             try:
                 commands = terminal.Commands(capture, 'fake')
-                for command in ('gpu.cmddb', 'gpu.gmu.probe'):
+                for command in ('gpu.cmddb', 'gpu.gmu.probe', 'gpu.a750.start'):
                     with self.assertRaises(ValueError):
                         commands.accept(f'watch {command} 1')
                 commands.accept('all')
                 self.assertNotIn('gpu.cmddb', commands.queue)
                 self.assertNotIn('gpu.gmu.probe', commands.queue)
+                self.assertNotIn('gpu.a750.start', commands.queue)
             finally:
                 capture.close()
 

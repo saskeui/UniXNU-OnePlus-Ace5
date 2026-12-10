@@ -66,7 +66,10 @@ enum {
     /* Fixed wire sizes in dwords */
     GGL_HFI_PERF_TABLE_MAX_GX   = 16u,
     GGL_HFI_PERF_TABLE_MAX_CX   = 4u,
-    GGL_HFI_PERF_TABLE_WORDS    = 59u,        /* 1 + 2 + 16*3 + 4*2 */
+    GGL_HFI_PERF_TABLE_WORDS    = 59u,        /* 1 + 2 + 16*3 + 4*2 (ID 4 legacy) */
+    GGL_HFI_TABLE_GPU_PERF      = 1u,         /* HFI_TABLE_GPU_PERF for ID 15 */
+    GGL_HFI_PERF_TABLE_V2_WORDS = 52u,        /* 1 + 2 + (2+13*3) + (2+3*2) (ID 15 v2.6.1+) */
+    GGL_GMU_HFI_VER_TABLE_V2    = 0x20060001u,/* HFI v2.6.1+ uses H2F_MSG_TABLE (15) */
     GGL_HFI_BW_TABLE_MAX_CNOC   = 6u,
     GGL_HFI_BW_TABLE_MAX_DDR    = 8u,
     GGL_HFI_BW_TABLE_MAX_LVLS   = 16u,
@@ -169,6 +172,20 @@ struct ggl_hfi_msg_perf_table {
     struct ggl_hfi_perf_cx_level cx_votes[GGL_HFI_PERF_TABLE_MAX_CX];
 };
 
+/* HFI v2.6.1+ H2F_MSG_TABLE (ID 15, type=HFI_TABLE_GPU_PERF) used by SM8650
+ * gmu_gen70900.bin (GMU_VERSION_HFI=0x20060001, adreno_gen7_hfi.c:722). */
+struct ggl_hfi_msg_perf_table_v2 {
+    uint32_t                     header;
+    uint32_t                     version;
+    uint32_t                     type;
+    uint32_t                     gx_count;
+    uint32_t                     gx_stride;
+    struct ggl_hfi_perf_gx_level gx_votes[GGL_SM8650_GPU_PWRLEVELS];
+    uint32_t                     cx_count;
+    uint32_t                     cx_stride;
+    struct ggl_hfi_perf_cx_level cx_votes[GGL_SM8650_GMU_PWRLEVELS];
+};
+
 struct ggl_hfi_msg_bw_table {
     uint32_t header;
     uint32_t bw_level_num;
@@ -214,6 +231,8 @@ struct ggl_hfi_ack {
 
 GGL_STATIC_ASSERT(sizeof(struct ggl_hfi_msg_perf_table) == GGL_HFI_PERF_TABLE_WORDS * 4u,
                   "perf table wire size must be 59 dwords");
+GGL_STATIC_ASSERT(sizeof(struct ggl_hfi_msg_perf_table_v2) == GGL_HFI_PERF_TABLE_V2_WORDS * 4u,
+                  "perf table v2 wire size must be 52 dwords");
 GGL_STATIC_ASSERT(sizeof(struct ggl_hfi_msg_bw_table) == GGL_HFI_BW_TABLE_WORDS * 4u,
                   "bw table wire size must be 160 dwords");
 GGL_STATIC_ASSERT(sizeof(struct ggl_hfi_msg_start) == GGL_HFI_START_WORDS * 4u,
@@ -561,6 +580,56 @@ static inline int ggl_hfi_build_perf_table(const void *cmd_db, size_t cmd_db_len
     return GGL_HFI_OK;
 }
 
+static inline int ggl_hfi_build_perf_table_v2(const void *cmd_db, size_t cmd_db_len,
+                                              uint32_t seqnum,
+                                              struct ggl_hfi_msg_perf_table_v2 *out)
+{
+    struct ggl_hfi_msg_perf_table legacy;
+    uint32_t i;
+    int rc;
+
+    if (!cmd_db || !out)
+        return GGL_HFI_INVALID;
+
+    out->header = 0u;
+    out->version = 0u;
+    out->type = 0u;
+    out->gx_count = 0u;
+    out->gx_stride = 0u;
+    out->cx_count = 0u;
+    out->cx_stride = 0u;
+    for (i = 0u; i < (uint32_t)GGL_SM8650_GPU_PWRLEVELS; ++i) {
+        out->gx_votes[i].vote = 0u;
+        out->gx_votes[i].acd = 0u;
+        out->gx_votes[i].freq_khz = 0u;
+    }
+    for (i = 0u; i < (uint32_t)GGL_SM8650_GMU_PWRLEVELS; ++i) {
+        out->cx_votes[i].vote = 0u;
+        out->cx_votes[i].freq_khz = 0u;
+    }
+
+    rc = ggl_hfi_build_perf_table(cmd_db, cmd_db_len, seqnum, &legacy);
+    if (rc != GGL_HFI_OK)
+        return rc;
+
+    out->version = 0u;
+    out->type = (uint32_t)GGL_HFI_TABLE_GPU_PERF;
+    out->gx_count = (uint32_t)GGL_SM8650_GPU_PWRLEVELS;
+    out->gx_stride = (uint32_t)(sizeof(struct ggl_hfi_perf_gx_level) / 4u);
+    for (i = 0u; i < (uint32_t)GGL_SM8650_GPU_PWRLEVELS; ++i)
+        out->gx_votes[i] = legacy.gx_votes[i];
+
+    out->cx_count = (uint32_t)GGL_SM8650_GMU_PWRLEVELS;
+    out->cx_stride = (uint32_t)(sizeof(struct ggl_hfi_perf_cx_level) / 4u);
+    for (i = 0u; i < (uint32_t)GGL_SM8650_GMU_PWRLEVELS; ++i)
+        out->cx_votes[i] = legacy.cx_votes[i];
+
+    out->header = GGL_HFI_MAKE_HDR(GGL_HFI_H2F_MSG_TABLE,
+                                   GGL_HFI_PERF_TABLE_V2_WORDS,
+                                   GGL_HFI_MSG_CMD, seqnum);
+    return GGL_HFI_OK;
+}
+
 static inline int ggl_hfi_build_bw_table(const void *cmd_db, size_t cmd_db_len,
                                          uint32_t seqnum,
                                          struct ggl_hfi_msg_bw_table *out)
@@ -745,9 +814,11 @@ static inline int ggl_hfi_parse_ack(const uint32_t *pkt, uint32_t dwords,
         return GGL_HFI_FW_ERROR;
     }
 
+    /* Gen7 HFI v2.6.1+ (gmu_gen70900.bin) sets type=HFI_MSG_ACK and either
+     * id=HFI_F2H_MSG_ACK (126) or echoes the request ID from pkt[1]. */
     if (dwords < (uint32_t)GGL_HFI_ACK_MIN_WORDS ||
-        id != (uint32_t)GGL_HFI_F2H_MSG_ACK ||
-        (type != (uint32_t)GGL_HFI_MSG_ACK && type != (uint32_t)GGL_HFI_MSG_ACK_V1))
+        (type != (uint32_t)GGL_HFI_MSG_ACK && type != (uint32_t)GGL_HFI_MSG_ACK_V1) ||
+        (id != (uint32_t)GGL_HFI_F2H_MSG_ACK && id != GGL_HFI_HDR_ID(pkt[1])))
         return GGL_HFI_CORRUPT;
 
     out->ret_header = pkt[1];

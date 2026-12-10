@@ -51,6 +51,7 @@ struct gwm_io {
 struct gwm_state {
     uint32_t stage,error,soc,major,bhi,bhie,chdb,erdb,ee,bhi_status,bhie_status;
     uint32_t last_register,last_value,sequence;
+    uint32_t mhi_status,bhi_ee,bhi_errcode,bhi_errdbg[3];
     unsigned bus_master,quarantined,running;
     unsigned ev_cons[2],ev_free[2],cmd_wp,cmd_pending,cmd_slot,cmd_channel,cmd_result;
     unsigned tx_wp,tx_rp,rx_wp,rx_rp;
@@ -104,9 +105,24 @@ static inline int gwm_stop(const struct gwm_io *b,struct gwm_state *s)
     if(!b->master(b->context,0)) {s->quarantined=1;return 0;}
     s->bus_master=0;s->stage=GWM_STOPPED;return 1;
 }
+/* Capture MHISTATUS and BHI crash/debug registers before MHI reset clears them. */
+static inline void gwm_snapshot(const struct gwm_io *b,struct gwm_state *s)
+{
+    uint32_t saved_reg=s->last_register,saved_val=s->last_value;
+    s->mhi_status=gwm_read(b,s,0x48);
+    if(s->bhi>=0xb0 && gwm_reg_valid(b,s->bhi,0x40)) {
+        s->bhi_ee=gwm_read(b,s,s->bhi+0x28);
+        s->bhi_errcode=gwm_read(b,s,s->bhi+0x30);
+        s->bhi_errdbg[0]=gwm_read(b,s,s->bhi+0x34);
+        s->bhi_errdbg[1]=gwm_read(b,s,s->bhi+0x38);
+        s->bhi_errdbg[2]=gwm_read(b,s,s->bhi+0x3c);
+    }
+    s->last_register=saved_reg;s->last_value=saved_val;
+}
 static inline int gwm_fail(const struct gwm_io *b,struct gwm_state *s,unsigned error)
 {
     unsigned stage=s->stage;s->error=error;
+    gwm_snapshot(b,s);
     if(!gwm_stop(b,s)) s->quarantined=1;
     s->stage=stage;return (int)error;
 }

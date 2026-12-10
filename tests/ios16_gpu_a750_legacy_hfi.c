@@ -418,6 +418,7 @@ static void test_packets_and_ack(void)
     uint8_t cdb[1024];
     size_t cdb_len = build_synth_cmd_db(cdb, sizeof(cdb), &opts);
     struct ggl_hfi_msg_perf_table perf;
+    struct ggl_hfi_msg_perf_table_v2 perf_v2;
     struct ggl_hfi_msg_bw_table bw;
     struct ggl_hfi_msg_start start_msg;
     struct ggl_hfi_msg_core_fw_start core_msg;
@@ -442,6 +443,17 @@ static void test_packets_and_ack(void)
     assert(perf.cx_votes[0].freq_khz == 0u && perf.cx_votes[0].vote == 0u);
     assert(perf.cx_votes[1].freq_khz == 260000u && perf.cx_votes[1].vote == 0x00400101u);
     assert(perf.cx_votes[2].freq_khz == 625000u && perf.cx_votes[2].vote == 0x00800202u);
+
+    /* 1b. HFI v2.6.1+ PERF_TABLE_V2 (H2F_MSG_TABLE ID 15, type=1, 52 dwords) */
+    assert(ggl_hfi_build_perf_table_v2(cdb, cdb_len, 1u, &perf_v2) == GGL_HFI_OK);
+    assert(ggl_hfi_validate_packet_header((const uint32_t *)&perf_v2,
+                                          GGL_HFI_PERF_TABLE_V2_WORDS,
+                                          GGL_HFI_H2F_MSG_TABLE) == GGL_HFI_OK);
+    assert(perf_v2.version == 0u && perf_v2.type == GGL_HFI_TABLE_GPU_PERF);
+    assert(perf_v2.gx_count == 13u && perf_v2.gx_stride == 3u);
+    assert(perf_v2.cx_count == 3u && perf_v2.cx_stride == 2u);
+    assert(perf_v2.gx_votes[1].vote == 0x00340101u && perf_v2.gx_votes[12].vote == 0x0180060cu);
+    assert(perf_v2.cx_votes[2].vote == 0x00800202u);
 
     /* With gmxc.lvl present, GX uses gmxc.lvl (0x180 is index 5 instead of 6!) */
     {
@@ -592,11 +604,25 @@ static void test_packets_and_ack(void)
             start_msg.header,
             0u
         };
+        uint32_t gen7_echo_ack[3] = {
+            GGL_HFI_MAKE_HDR(GGL_HFI_H2F_MSG_TABLE, 3u, GGL_HFI_MSG_ACK, 13u),
+            perf_v2.header,
+            0u
+        };
+        uint32_t foreign_id_ack[3] = {
+            GGL_HFI_MAKE_HDR(99u, 3u, GGL_HFI_MSG_ACK, 14u),
+            start_msg.header,
+            0u
+        };
 
         assert(ggl_hfi_parse_ack(ok_ack, 5u, start_msg.header, &ack) == GGL_HFI_OK);
         assert(ack.req_id == GGL_HFI_H2F_MSG_START && ack.req_seqnum == 3u &&
                ack.ack_seqnum == 7u && ack.error == 0u && ack.payload_dwords == 2u &&
                ack.payload[0] == 0x11223344u && ack.payload[1] == 0x55667788u);
+
+        assert(ggl_hfi_parse_ack(gen7_echo_ack, 3u, perf_v2.header, &ack) == GGL_HFI_OK);
+        assert(ack.req_id == GGL_HFI_H2F_MSG_TABLE && ack.req_seqnum == 1u && ack.error == 0u);
+        assert(ggl_hfi_parse_ack(foreign_id_ack, 3u, start_msg.header, &ack) == GGL_HFI_CORRUPT);
 
         assert(ggl_hfi_parse_ack(v1_ack, 3u, core_msg.header, &ack) == GGL_HFI_OK);
         assert(ack.req_id == GGL_HFI_H2F_MSG_CORE_FW_START && ack.req_seqnum == 4u);

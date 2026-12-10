@@ -202,7 +202,7 @@ static struct mock_hw make_ready_hw(void)
     hw.gx_gdsc           = 0x00000001u;
     hw.pll1_mode         = 0xc0000007u;
     hw.gmu_rcg_cmd       = 0x00000000u;
-    hw.gmu_rcg_cfg       = 0x00000403u; /* PLL1/2 = 625 MHz */
+    hw.gmu_rcg_cfg       = 0x00000303u; /* PLL1/2 = 625 MHz (gpucc-pineapple.c) */
     hw.gmu_cbcr          = 0x00002001u;
     hw.hub_cbcr          = 0x00000000u; /* Ace 5 AON hub CBCR reads 0 */
     hw.hub_rcg_cmd       = 0x00000000u;

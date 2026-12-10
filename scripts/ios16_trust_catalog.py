@@ -50,8 +50,8 @@ def im4p_payload(data, expected_type=b'trst'):
     return fields[3][1]
 
 
-def code_hashes(binary):
-    """Return hashes of embedded CodeDirectories; never invent a missing one."""
+def _arm64_slice(binary):
+    """Return the thin ARM64 Mach-O slice from a thin or fat Mach-O binary."""
     if binary[:4] == bytes.fromhex('cafebabe'):
         n, = struct.unpack_from('>I', binary, 4)
         if n > 16 or 8+20*n > len(binary): raise ValueError('Fat Mach-O header')
@@ -62,6 +62,11 @@ def code_hashes(binary):
         if offset+size > len(binary): raise ValueError('Fat slice bounds')
         binary = binary[offset:offset+size]
     if binary[:4] != bytes.fromhex('cffaedfe'): raise ValueError('Expected ARM64 Mach-O')
+    return binary
+
+
+def _signature_superblob(binary):
+    binary = _arm64_slice(binary)
     cpu, = struct.unpack_from('<I', binary, 4)
     count, commands_size = struct.unpack_from('<II', binary, 16)
     if cpu != 0x100000c or 32+commands_size > len(binary) or count > 4096:
@@ -81,6 +86,12 @@ def code_hashes(binary):
     magic, length, count = struct.unpack_from('>III', signature)
     if magic != 0xfade0cc0 or length > len(signature) or 12+8*count > length:
         raise ValueError('Signature superblob')
+    return signature, length, count
+
+
+def code_hash_entries(binary):
+    """Return embedded CodeDirectory entries with 20-byte cdhash and hash_type (1..4)."""
+    signature, length, count = _signature_superblob(binary)
     result = []
     for i in range(count):
         slot, offset = struct.unpack_from('>II', signature, 12+8*i)
@@ -92,6 +103,62 @@ def code_hashes(binary):
             kind = signature[offset+37]
             algorithm = {1:'sha1', 2:'sha256', 3:'sha256', 4:'sha384'}.get(kind)
             if not algorithm: raise ValueError('CodeDirectory hash algorithm')
-            result.append(hashlib.new(algorithm, signature[offset:offset+size]).digest()[:20])
+            cdhash = hashlib.new(algorithm, signature[offset:offset+size]).digest()[:20]
+            result.append({'cdhash': cdhash, 'hash_type': kind, 'algorithm': algorithm})
     if not result: raise ValueError('Missing CodeDirectory')
     return result
+
+
+def entitlements_summary(binary):
+    """Inspect whether an ARM64 Mach-O embeds XML and/or DER entitlements."""
+    signature, length, count = _signature_superblob(binary)
+    has_xml = False
+    has_der = False
+    for i in range(count):
+        slot, offset = struct.unpack_from('>II', signature, 12+8*i)
+        if offset < 12+8*count or offset+8 > length: raise ValueError('Signature slot')
+        magic, size = struct.unpack_from('>II', signature, offset)
+        if size < 8 or offset+size > length: raise ValueError('Signature blob')
+        if slot == 5 and magic == 0xfade7171:
+            has_xml = True
+        elif slot == 7 and magic == 0xfade7172:
+            has_der = True
+    return {'has_xml_entitlements': has_xml, 'has_der_entitlements': has_der}
+
+
+def code_hashes(binary):
+    """Return hashes of embedded CodeDirectories; never invent a missing one."""
+    return [entry['cdhash'] for entry in code_hash_entries(binary)]
+
+
+def build_v2_module(entries, uuid_bytes=None):
+    """Build a strictly sorted Apple v2 trust-cache module validated by modules()."""
+    dedup = {}
+    for item in entries:
+        if isinstance(item, dict):
+            raw_hash = item['cdhash']
+            cdhash = bytes.fromhex(raw_hash) if isinstance(raw_hash, str) else bytes(raw_hash)
+            hash_type = int(item['hash_type'])
+            flags = int(item.get('flags', 0))
+        else:
+            raw_hash, hash_type = item[0], int(item[1])
+            cdhash = bytes.fromhex(raw_hash) if isinstance(raw_hash, str) else bytes(raw_hash)
+            flags = int(item[2]) if len(item) > 2 else 0
+        if len(cdhash) != 20 or not 1 <= hash_type <= 4 or not 0 <= flags <= 255:
+            raise ValueError('Invalid trust-cache v2 entry')
+        prev = dedup.get(cdhash)
+        if prev is not None and prev != (hash_type, flags):
+            raise ValueError('Conflicting hash_type/flags for duplicate cdhash')
+        dedup[cdhash] = (hash_type, flags)
+    if not dedup:
+        raise ValueError('Trust-cache v2 module requires at least one entry')
+    sorted_hashes = sorted(dedup)
+    body = b''.join(h + struct.pack('<BBH', dedup[h][0], dedup[h][1], 0) for h in sorted_hashes)
+    if uuid_bytes is None:
+        uuid_bytes = hashlib.sha256(b'giulia-v2-trustcache:' + body).digest()[:16]
+    elif len(uuid_bytes) != 16:
+        raise ValueError('Trust-cache module UUID must be 16 bytes')
+    payload = struct.pack('<I16sI', 2, uuid_bytes, len(sorted_hashes)) + body
+    # Self-verify against the exact container validator matching giulia_trust_catalog.h.
+    modules(struct.pack('<II', 1, 8) + payload)
+    return payload

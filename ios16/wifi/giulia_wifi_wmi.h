@@ -16,6 +16,9 @@ static const uint16_t gww_scan_frequencies[]={2412,2417,2422,2427,2432,2437,2442
 #define GWW_SCAN_SSID_MAX 10u
 #define GWW_SCAN_BSSID_MAX 4u
 #define GWW_SCAN_FREQ_MAX 64u
+#define GWW_MEM_REQS_MAX 16u
+#define GWW_RESOURCE_CONFIG_BYTES 336u
+struct gww_mem_req { uint32_t req_id,unit_size,num_unit_info,num_units,bytes; uint64_t iova; };
 struct gww_scan_ssid {uint8_t length,bytes[32];};
 struct gww_scan_request {
     unsigned active,connected,home_frequency,ssid_count,bssid_count,frequency_count;
@@ -37,7 +40,11 @@ struct gww_state {
     unsigned scan_cancel_pending,scan_failure,scan_reg_generation;
     uint32_t scan_id,last_event;uint64_t scan_deadline;uint8_t mac[6],tx[2048];
     struct gww_scan_request scan_request;
-    uint32_t services[12];unsigned services_valid,service_ext,service_ext2;
+    uint32_t services[16];unsigned services_valid,service_ext,service_ext2;
+    uint32_t fw_abi[6],max_frag_entry,init_flag1,init_flags2;
+    unsigned hw_mode,peer_metadata_ver,mem_req_count,mem_alloc_count;
+    uint64_t mem_total_bytes;
+    struct gww_mem_req mem_reqs[GWW_MEM_REQS_MAX];
     /* WCN7850 exposes one logical pdev (0), even when firmware advertises
      * multiple physical radios. Keep physical IDs separate from WMI pdev. */
     unsigned hw_valid,pdev,pmac,fw_pdev,phy,bands,tx_chain_mask,rx_chain_mask;
@@ -47,10 +54,13 @@ struct gww_state {
     int (*connect_services)(void *);
     int (*htc_control)(void *,const uint8_t *,size_t);
     int (*htc_data)(void *,unsigned,const uint8_t *,size_t);
+    void *mem_context;
+    int (*mem_alloc)(void *,size_t,uint64_t *,void **);
+    void (*mem_clean)(void *,const void *,size_t);
     struct gww_bss bss[GWW_BSS_MAX];
 };
 static inline int gww_service(const struct gww_state *s,unsigned bit) {
-    return s && s->services_valid && bit<384 && (s->services[bit/32]&(1u<<(bit%32)))!=0;
+    return s && s->services_valid && bit<512 && (s->services[bit/32]&(1u<<(bit%32)))!=0;
 }
 static inline int gww_fail(struct gww_state *s,unsigned e){if(!s->error)s->error=e;return (int)s->error;}
 static inline void gww_tlv(void *p,unsigned tag,unsigned bytes){gwq_w32(p,(uint32_t)tag<<16|bytes);}
@@ -108,7 +118,7 @@ static inline int gww_hardware(struct gww_state *s,const uint8_t *p,size_t n) {
         unsigned used=4+gwq_u16(a);a+=used;z-=used;
     }
     if(!found)return gww_fail(s,GWW_FIRMWARE);
-    s->hw_valid=1;s->service_ext=1;return GWW_OK;
+    s->hw_mode=chosen_mode;s->hw_valid=1;s->service_ext=1;return GWW_OK;
 }
 static inline unsigned gww_channel(unsigned frequency) {
     if(frequency>=2412&&frequency<=2472&&(frequency-2412)%5==0)return 1+(frequency-2412)/5;
@@ -176,9 +186,30 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
     if(event==1) {
         v=gww_field(p,n,32,&z); /* WMI_SERVICE_READY_EVENT */
         if(!v || z<76 || s->service_ready)return gww_fail(s,GWW_FRAME);
+        for(unsigned i=0;i<6;i++)s->fw_abi[i]=gwq_u32(v+4+4*i);
+        s->max_frag_entry=gwq_u32(v+32);
         s->chains=gwq_u32(v+36);
         if(!s->chains || s->chains>4)return gww_fail(s,GWW_FIRMWARE);
         if(s->chains>2)s->chains=2;
+        unsigned mem_reqs=gwq_u32(v+72);
+        if(mem_reqs>GWW_MEM_REQS_MAX)return gww_fail(s,GWW_FIRMWARE);
+        s->mem_req_count=mem_reqs;
+        if(mem_reqs) {
+            const uint8_t *ma=gww_array(p,n,0,&z);if(!ma)return gww_fail(s,GWW_FRAME);
+            unsigned parsed=0;
+            while(z) {
+                if(z<20 || gwq_u16(ma)<16 || gwq_u16(ma)>z-4 || gwq_u16(ma+2)!=34 || parsed>=mem_reqs)
+                    return gww_fail(s,GWW_FRAME);
+                struct gww_mem_req *m=&s->mem_reqs[parsed];
+                m->req_id=gwq_u32(ma+4);m->unit_size=gwq_u32(ma+8);
+                m->num_unit_info=gwq_u32(ma+12);m->num_units=gwq_u32(ma+16);
+                m->bytes=0;m->iova=0;
+                if(!m->unit_size)return gww_fail(s,GWW_FIRMWARE);
+                for(unsigned j=0;j<parsed;j++)if(s->mem_reqs[j].req_id==m->req_id)return gww_fail(s,GWW_FIRMWARE);
+                parsed++;unsigned used=4+gwq_u16(ma);ma+=used;z-=used;
+            }
+            if(parsed!=mem_reqs)return gww_fail(s,GWW_FRAME);
+        }
         /* Linux v6.12 ath12k_wmi_service_bitmap_copy: only the low four
          * bits of each 32-bit service word are meaningful. The first
          * ARRAY_UINT32 is the legacy 128-service map, not a linear bitmap. */
@@ -199,12 +230,14 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         v=gww_field(p,n,559,&z);if(!v || z<20 || gwq_u32(v)!=128)return gww_fail(s,GWW_FRAME);
         for(unsigned i=0;i<4;i++)s->services[i+4]=gwq_u32(v+4+4*i);
         v=gww_field(p,n,16,&z);
-        if(v){if(z<16)return gww_fail(s,GWW_FRAME);for(unsigned i=0;i<4;i++)s->services[i+8]=gwq_u32(v+4*i);}
+        if(v){if((z&3) || z<16)return gww_fail(s,GWW_FRAME);
+            for(unsigned i=0;i<8 && i*4<z;i++)s->services[i+8]=gwq_u32(v+4*i);}
     } else if(event==0x4009) {
         if(!s->service_ready || gww_hardware(s,p,n))return gww_fail(s,GWW_FIRMWARE);
     } else if(event==0x4022) {
         v=gww_field(p,n,820,&z);
         if(!s->service_ext || s->service_ext2 || !v || z<32)return gww_fail(s,GWW_FRAME);
+        s->peer_metadata_ver=gwq_u32(v+28)&3u;
         s->service_ext2=1;
     } else if(event==2) {
         v=gww_field(p,n,35,&z);
@@ -312,26 +345,75 @@ static inline int gww_wait(struct gww_state *s,const struct gww_io *io,const uns
     for(unsigned i=0;i<10000 && !*flag && !s->error;i++)if(io->pump(io->context,1000))gww_fail(s,GWW_TRANSPORT);
     if(s->error)return (int)s->error;return *flag?0:gww_fail(s,GWW_TIMEOUT);
 }
+/* Fulfill WMI_SERVICE_READY_EVENT wlan_host_mem_req entries from the host
+ * DMA arena, matching OnePlus SM8650 extract_host_mem_req_tlv(). */
+static inline int gww_alloc_mem_reqs(struct gww_state *s,unsigned num_vdevs,unsigned num_peers) {
+    s->mem_alloc_count=0;s->mem_total_bytes=0;
+    for(unsigned i=0;i<s->mem_req_count;i++) {
+        struct gww_mem_req *m=&s->mem_reqs[i];
+        unsigned units=m->num_units;
+        if(m->num_unit_info&1u)units=num_vdevs;
+        if(m->num_unit_info&6u)units=num_peers+1u; /* +1 for target self peer */
+        if(!units)continue;
+        uint64_t unit=((uint64_t)m->unit_size+3u)&~UINT64_C(3);
+        if(!unit || unit>UINT64_C(0x1000000)/units)return gww_fail(s,GWW_FIRMWARE);
+        size_t bytes=(size_t)(unit*units);
+        if(!s->mem_alloc)return gww_fail(s,GWW_TRANSPORT);
+        uint64_t iova=0;void *va=NULL;
+        if(s->mem_alloc(s->mem_context,bytes,&iova,&va) || !va || !iova)return gww_fail(s,GWW_TRANSPORT);
+        volatile uint8_t *b=(volatile uint8_t *)va;
+        for(size_t j=0;j<bytes;j++)b[j]=0;
+        if(s->mem_clean)s->mem_clean(s->mem_context,va,bytes);
+        m->iova=iova;m->bytes=(uint32_t)bytes;
+        s->mem_alloc_count++;s->mem_total_bytes+=bytes;
+    }
+    return 0;
+}
 static inline int gww_initialize(struct gww_state *s,const struct gww_io *io,const uint8_t mac[6]) {
     if(!s || !io || !mac || (mac[0]&1) || s->vdev)return GWW_ARGUMENT;
     unsigned nonzero=0;for(unsigned i=0;i<6;i++)nonzero|=mac[i];if(!nonzero)return GWW_ARGUMENT;
     if(gww_wait(s,io,&s->htc_ready))return (int)s->error;
-    uint8_t cmd[512]={0};gwq_w32(cmd,0x01000002);gwq_w32(cmd+4,s->credit_alloc<<8);s->connecting=1;
+    uint8_t cmd[1024]={0};gwq_w32(cmd,0x01000002);gwq_w32(cmd+4,s->credit_alloc<<8);s->connecting=1;
     if(gww_send(s,io,0,cmd,8) || gww_wait(s,io,&s->endpoint))return (int)s->error;
     if(s->connect_services && s->connect_services(s->service_context))return gww_fail(s,GWW_TRANSPORT);
     gwq_w32(cmd,5);gwq_w32(cmd+4,0);gwq_w32(cmd+8,0);
     if(gww_send(s,io,0,cmd,12) || gww_wait(s,io,&s->service_ready))return (int)s->error;
     if(gww_wait(s,io,&s->service_ext) || (gww_service(s,220) && gww_wait(s,io,&s->service_ext2)))return (int)s->error;
+    if(gww_alloc_mem_reqs(s,4u,16u))return (int)s->error;
     for(unsigned i=0;i<sizeof(cmd);i++)cmd[i]=0;
-    gwq_w32(cmd,1);gww_tlv(cmd+4,74,28); /* ABI zero, host-memory chunk count zero */
-    uint8_t *c=cmd+36;gww_tlv(c,75,288);
-    const unsigned offsets[]={4,8,12,16,20,24,28,40,44,48,52,56,60,64,68,72,88,112,116,120,124,128,132,136,140,176,216,228,272};
-    const unsigned values[]={4,16,3,3,2,32,16,100,100,100,40,1,4,3,3,8,1024,2,1024,10,1,8,2,32,22,32,1,1,512};
+    gwq_w32(cmd,1);gww_tlv(cmd+4,74,28);
+    for(unsigned i=0;i<6;i++)gwq_w32(cmd+8+4*i,s->fw_abi[i]);
+    gwq_w32(cmd+32,s->mem_alloc_count);
+    /* Match OnePlus SM8650 kiwi_v2 amss20.bin WMITLV_TABLE_WMI_INIT_CMDID
+     * (336-byte wmi_resource_config, IPA disabled via flag1 bit 30,
+     * RX_PEER_METADATA_VERSION in flags2 bits 5:4, and host memory chunks). */
+    uint8_t *c=cmd+36;gww_tlv(c,75,GWW_RESOURCE_CONFIG_BYTES-4u);
+    const unsigned offsets[]={4,8,12,16,20,24,28,40,44,48,52,56,60,64,68,72,88,112,116,120,124,128,132,136,140,216,228,252,324};
+    const unsigned values[]={4,16,5,5,2,32,16,100,100,100,40,1,4,3,3,8,1024,2,1024,10,1,8,2,32,22,1,1,1,4};
     for(unsigned i=0;i<sizeof(offsets)/sizeof(offsets[0]);i++)gwq_w32(c+offsets[i],values[i]);
+    if(s->max_frag_entry && s->max_frag_entry<10u)gwq_w32(c+120,s->max_frag_entry);
     gwq_w32(c+32,s->tx_chain_mask);gwq_w32(c+36,s->rx_chain_mask);
-    gwq_w32(c+276,gww_service(s,281)?16:0);
-    gww_tlv(cmd+328,18,0);s->initializing=1;
-    if(gww_send(s,io,s->endpoint,cmd,332) || gww_wait(s,io,&s->fw_ready))return (int)s->error;
+    /* WMI_RSRC_CFG_FLAG_IPA_DISABLE (BIT 30) | BSS_CHANNEL_INFO_64 (BIT 5). */
+    uint32_t flag1=(1u<<30)|32u;
+    /* OnePlus init_cmd_api.c: select V1_A_B (2) when service 365 is set,
+     * else echo target_cap_flags bits 1:0 from SERVICE_READY_EXT2. */
+    unsigned meta_ver=gww_service(s,365)?2u:(s->peer_metadata_ver&3u);
+    uint32_t flags2=512u|((meta_ver&3u)<<4);
+    uint32_t host_svc=(gww_service(s,281)?16u:0u)|2u;
+    gwq_w32(c+176,flag1);gwq_w32(c+272,flags2);gwq_w32(c+276,host_svc);
+    s->init_flag1=flag1;s->init_flags2=flags2;
+    size_t off=36u+GWW_RESOURCE_CONFIG_BYTES;
+    gww_tlv(cmd+off,18,s->mem_alloc_count*20u);off+=4;
+    for(unsigned i=0;i<s->mem_req_count;i++) {
+        const struct gww_mem_req *m=&s->mem_reqs[i];
+        if(!m->bytes)continue;
+        uint8_t *q=cmd+off;gww_tlv(q,76,16);
+        gwq_w32(q+4,m->req_id);gwq_w32(q+8,(uint32_t)m->iova);gwq_w32(q+12,m->bytes);
+        gwq_w32(q+16,gww_service(s,179)?(uint32_t)(m->iova>>32):0u);
+        off+=20;
+    }
+    s->initializing=1;
+    if(gww_send(s,io,s->endpoint,cmd,off) || gww_wait(s,io,&s->fw_ready))return (int)s->error;
     for(unsigned i=0;i<sizeof(cmd);i++)cmd[i]=0;
     gwq_w32(cmd,0x5001);gww_tlv(cmd+4,86,44);gwq_w32(cmd+12,2);gwq_copy(cmd+20,mac,6);
     gwq_w32(cmd+28,2);gwq_w32(cmd+32,s->pdev);gwq_w32(cmd+48,0xff);gww_tlv(cmd+52,18,32);

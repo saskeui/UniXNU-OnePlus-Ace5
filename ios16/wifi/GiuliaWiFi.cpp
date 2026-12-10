@@ -645,6 +645,7 @@ static int gw_bringup(giulia_wifi_runtime *r) {
     r->qio=(struct gwq_io){r,gq_send,gq_pump,gq_allocate,gq_clean,gq_asset,GW_IOVA+GW_ALLOC_START,GW_ARENA_BYTES-GW_ALLOC_START,gw_now,gq_power};
     r->cio=(struct gwc_io){r,gc_read,gc_write,gm_ready,gc_sync,gc_receive,r->memory+GW_CE_OFFSET,GW_IOVA+GW_CE_OFFSET};
     r->wio=(struct gww_io){r,gw_send,gw_pump,gw_now,gw_notice};
+    r->wmi.mem_context=r;r->wmi.mem_alloc=gq_allocate;r->wmi.mem_clean=gq_clean;
     r->stage=4;r->error_domain="MHI";r->operation="mhi-probe";
     e=gwm_probe(&r->mio,&r->mhi);
     IOLog("GIULIA MHI: probe result=%d soc=0x%x major=%u bhi=0x%x bhie=0x%x ee=%u\n",
@@ -703,13 +704,17 @@ static int gw_bringup(giulia_wifi_runtime *r) {
     e=gn_prepare(r);if(e)return e;
     r->error_domain="WMI";r->operation="wmi-initialize";
     r->stage=7;e=gww_initialize(&r->wmi,&r->wio,r->mac);
-    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u sr=%u ext=%u ext2=%u fr=%u le=0x%x ce=%u\n",
+    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u sr=%u ext=%u ext2=%u fr=%u le=0x%x ce=%u mr=%u ma=%u mb=%llu mode=%u pmv=%u abi=0x%x:0x%x f1=0x%x f2=0x%x\n",
         (unsigned)e,r->wmi.htc_ready,r->wmi.endpoint,r->wmi.credit_total,r->wmi.credit_alloc,r->wmi.credits,
         r->wmi.credit_size,r->wmi.max_endpoints,r->wmi.max_message,r->wmi.service_ready,r->wmi.service_ext,
-        r->wmi.service_ext2,r->wmi.fw_ready,r->wmi.last_event,r->ce.error);return e;}
-    IOLog("GIULIA WMI: ready ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u chains=%u bands=0x%x tx=0x%x rx=0x%x\n",
+        r->wmi.service_ext2,r->wmi.fw_ready,r->wmi.last_event,r->ce.error,r->wmi.mem_req_count,r->wmi.mem_alloc_count,
+        (unsigned long long)r->wmi.mem_total_bytes,r->wmi.hw_mode,r->wmi.peer_metadata_ver,
+        r->wmi.fw_abi[0],r->wmi.fw_abi[1],r->wmi.init_flag1,r->wmi.init_flags2);return e;}
+    IOLog("GIULIA WMI: ready ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u chains=%u bands=0x%x tx=0x%x rx=0x%x mr=%u ma=%u mb=%llu mode=%u pmv=%u\n",
         r->wmi.endpoint,r->wmi.credit_total,r->wmi.credit_alloc,r->wmi.credits,r->wmi.credit_size,
-        r->wmi.max_endpoints,r->wmi.max_message,r->wmi.chains,r->wmi.bands,r->wmi.tx_chain_mask,r->wmi.rx_chain_mask);
+        r->wmi.max_endpoints,r->wmi.max_message,r->wmi.chains,r->wmi.bands,r->wmi.tx_chain_mask,r->wmi.rx_chain_mask,
+        r->wmi.mem_req_count,r->wmi.mem_alloc_count,(unsigned long long)r->wmi.mem_total_bytes,
+        r->wmi.hw_mode,r->wmi.peer_metadata_ver);
     r->operation="regulatory-country";
     e=gww_set_country_cn(&r->wmi,&r->wio);
     if(e){IOLog("GIULIA WMI: reg fail err=%u valid=%u reg_err=%u gen=%u count=%u le=0x%x\n",
@@ -762,6 +767,9 @@ static void gw_worker(void *v,wait_result_t) {
     if(r->error)IOLog("GIULIA WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
         r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
         (unsigned long long)r->pci.bar_base,(unsigned long long)r->pci.bar_bytes);
+    if(r->mhi.error)IOLog("GIULIA MHI: diag status=0x%x ee=0x%x errcode=0x%x dbg=0x%x,0x%x,0x%x\n",
+        r->mhi.mhi_status,r->mhi.bhi_ee,r->mhi.bhi_errcode,
+        r->mhi.bhi_errdbg[0],r->mhi.bhi_errdbg[1],r->mhi.bhi_errdbg[2]);
     IOLockLock(r->lock);gw_shutdown(r);IOLockUnlock(r->lock);
     gn_deliver(r);
     gw_unpublish(r);

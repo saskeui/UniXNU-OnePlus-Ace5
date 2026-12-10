@@ -2,6 +2,7 @@
 #ifndef GIULIA_MODEM_PLATFORM_H
 #define GIULIA_MODEM_PLATFORM_H
 #include "giulia_modem_contract.h"
+#include "giulia_modem_lun5_ro_guard.h"
 
 #define GMP_ABI 1u
 #define GMP_NATIVE 1u
@@ -12,7 +13,10 @@
  * the core lock; callbacks never call core entrypoints directly. IRQ handlers
  * use their own bounded queue and publish events through poll.
  * The provider must use the common resource broker and prove each hardware
- * operation; membership in the software broker is not a hardware grant. */
+ * operation; membership in the software broker is not a hardware grant.
+ * Physical UFS LUN 5 (/dev/block/sdf: modemst1/modemst2/fsg/fsc) MUST remain
+ * strictly read-only via giulia_modem_lun5_ro_guard.h; all RMTFS NV writes
+ * must be redirected to an isolated RAM or /private/var overlay. */
 struct gmp_platform {
     uint32_t abi,bytes,source;
     void *ctx;

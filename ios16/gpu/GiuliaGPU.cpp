@@ -42,6 +42,7 @@ extern "C" { extern unsigned long gPhysBase, gPhysSize, gVirtBase; }
 #include "giulia_gpu_cmd_db.h"
 #include "giulia_gpu_a750_legacy_hfi.h"
 #include "giulia_gpu_g3_probe.h"
+#include "giulia_gpu_a750_start.h"
 #include "giulia_gpu_terminal.h"
 #include "../platform/giulia_platform_power.h"
 #include "giulia_gpu_gunyah_boot.h"
@@ -245,8 +246,20 @@ class GiuliaGPU : public IOService {
     void gmuReport();
     int cmdDbCommand();
     int gmuProbeCommand();
+    int a750StartCommand();
     static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
     static int gmuProbeDelay(void *,unsigned);
+    static int a750Read32(void *,unsigned,uint32_t,uint32_t *);
+    static int a750Write32(void *,unsigned,uint32_t,uint32_t);
+    static int a750Read64(void *,unsigned,uint32_t,uint64_t *);
+    static int a750Write64(void *,unsigned,uint32_t,uint64_t);
+    static int a750Barrier(void *);
+    static int a750DelayUs(void *,unsigned);
+    static int a750ScmCall(void *,struct ggs_regs *);
+    static int a750ScmDelay(void *,unsigned);
+    static int a750ScmPrereq(void *,unsigned);
+    static int a750ScmGpuInit(void *,int *);
+    static int a750CachePublish(void *,const void *,size_t);
     static int gmuReadWord(void *,uint32_t,uint32_t *);
     static int gmuWriteWord(void *,uint32_t,uint32_t);
     static int gmuBarrierFn(void *);
@@ -828,6 +841,7 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_GMU_START)self->gmuCommand(2);
         if(requests&GGT_GMU_STATUS)self->gmuCommand(0);
         if(requests&GGT_GMU_PROBE)self->gmuProbeCommand();
+        if(requests&GGT_A750_START)self->a750StartCommand();
         if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();

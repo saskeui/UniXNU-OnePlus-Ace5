@@ -29,7 +29,7 @@ def gpu_patch(out, root):
              '     "   {"\n')
     names = ['GiuliaGPU.cpp', *units, *[p.name for p in sorted((root/'ios16/gpu').glob('giulia_gpu_*.h'))]]
     sources = {name: source_path(root, name).read_text() for name in names}
-    required_g3 = ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h')
+    required_g3 = ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h')
     missing_g3 = [name for name in required_g3 if name not in sources]
     if missing_g3:
         raise FileNotFoundError('Missing required G3 GPU headers: ' + ', '.join(missing_g3))

@@ -154,6 +154,12 @@ int main(void) {
     init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
     gwm_put64(h.arena+GWM_ECA+44+28,io.dma_base+io.dma_bytes);
     assert(gwm_poll(&io,&s,32)==GWM_EVENT_CORRUPT && !h.master);cases++;
+    init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
+    h.reg[0x48/4]=0x205;h.reg[0x228/4]=3;h.reg[0x230/4]=0xdeadbeefu;
+    h.reg[0x234/4]=0x11110001u;h.reg[0x238/4]=0x22220002u;h.reg[0x23c/4]=0x33330003u;
+    assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
+    assert(s.mhi_status==0x205 && s.bhi_ee==3 && s.bhi_errcode==0xdeadbeefu);
+    assert(s.bhi_errdbg[0]==0x11110001u && s.bhi_errdbg[1]==0x22220002u && s.bhi_errdbg[2]==0x33330003u);cases++;
     free(h.arena);free(h.image);
     printf("Wi-Fi MHI boot: %u firmware-byte, vector, state, timeout and DMA-lifetime cases passed\n",cases);
 }

@@ -14,6 +14,7 @@ SPECIAL = {
     'GiuliaPlatformQmp.cpp': 'platform',
     'giulia_sha256.h': 'common', 'giulia_debug_abi.h': 'common',
     'giulia_log_bytes.h': 'common', 'giulia_scm.h': 'platform',
+    'giulia_scm_pas_probe.h': 'platform',
     'giulia_input_provider.h': 'common',
     'giulia_smmu.h': 'storage',
     'giulia_input_hid.inc': 'display', 'giulia_input_keyboard.inc': 'display',

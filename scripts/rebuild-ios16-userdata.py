@@ -50,9 +50,12 @@ def volume_header(path):
 
 def prepare_root(root, build, *, startup_compat=False, migration_baseline=False,
                  full_boot_log=False, skip_setup=False, cellular_policy=None,
-                 modem_runtime=None, modem_adt=None, perf_compat=False, zh_cn=False):
+                 modem_runtime=None, modem_adt=None, perf_compat=False, zh_cn=False,
+                 files_compat=False, jb_rootless=False, jb_bootstrap=None):
     if full_boot_log and not migration_baseline:
         raise ValueError('--full-boot-log requires --migration-baseline')
+    if jb_bootstrap is not None and not jb_rootless:
+        raise ValueError('jb_bootstrap requires jb_rootless=True')
     if cellular_policy == 'managed':
         from ios16_modem_apple import require_managed_contract
         if modem_runtime is None or modem_adt is None:
@@ -75,6 +78,14 @@ def prepare_root(root, build, *, startup_compat=False, migration_baseline=False,
     if perf_compat or zh_cn:
         from ios16_perf_compat import prepare_perf_compat
         result.update(prepare_perf_compat(root, enabled=perf_compat, zh_cn=zh_cn))
+    if files_compat or jb_rootless or zh_cn:
+        from ios16_jb_rootfs import audit_cjk_assets, prepare_files_compat, prepare_jb_rootless
+        if files_compat:
+            result.update(prepare_files_compat(root, enabled=True))
+        if jb_rootless:
+            result.update(prepare_jb_rootless(root, enabled=True, bootstrap=jb_bootstrap))
+        if zh_cn or files_compat:
+            result['cjk_assets'] = audit_cjk_assets(root)
     if skip_setup:
         result['scope'] = ('fresh-root migration baseline with Setup UI skipped' if migration_baseline
                            else 'normal first-boot migration with Setup UI skipped')
@@ -95,6 +106,9 @@ def main():
     parser.add_argument('--full-boot-log', action='store_true', help='Enable normal and failure logs for every launch daemon; requires baseline')
     parser.add_argument('--perf-compat', action='store_true', help='Throttle absent-hardware/TTS crash-loops and heavy offline daemons, enable Reduce Motion/Transparency, and tune Jetsam for >=4 GiB RAM')
     parser.add_argument('--zh-cn', action='store_true', help='Configure Simplified Chinese (zh-Hans-CN / zh_CN) locale and Pinyin keyboard defaults in .GlobalPreferences.plist')
+    parser.add_argument('--files-compat', action='store_true', help='Prepare Files.app & Share Sheet HFSX directories, preferences, non-APFS FeatureFlags overrides, Jetsam headroom, and daemon checks')
+    parser.add_argument('--jb-rootless', nargs='?', const='', default=None, metavar='BOOTSTRAP_DIR_OR_TAR',
+                        help='Create clean /private/var/jb rootless scaffold, /var/jb resolution, opt-in jb-boot plist, and optionally import a local open-source ARM64 bootstrap directory or tar archive')
     parser.add_argument('--target-partition', default='userdata', choices=('userdata', 'ios_root'), help='Target UFS LUN 0 GPT partition name recorded in root.json')
     parser.add_argument('--skip-setup', action=argparse.BooleanOptionalAction, default=False,
                         help='Skip the first-boot Setup UI in the new userdata image (default: disabled)')
@@ -111,6 +125,11 @@ def main():
         from ios16_modem_apple import require_managed_contract
         require_managed_contract(modem_runtime, modem_adt)
     if args.full_boot_log and not args.migration_baseline:parser.error('--full-boot-log requires --migration-baseline')
+    jb_enabled = args.jb_rootless is not None
+    jb_bootstrap = Path(args.jb_rootless) if args.jb_rootless else None
+    if jb_bootstrap is not None:
+        from ios16_jb_rootfs import inspect_jb_bootstrap
+        inspect_jb_bootstrap(jb_bootstrap)
     source = args.source.resolve(strict=True)
     baseline = json.loads(args.report.read_text())
     if (baseline['build'] != '20H392' or baseline['route'] != 'ios-sweet base root'
@@ -143,7 +162,8 @@ def main():
                               full_boot_log=args.full_boot_log, skip_setup=args.skip_setup,
                               cellular_policy=args.cellular_policy, modem_runtime=modem_runtime,
                               modem_adt=modem_adt, perf_compat=args.perf_compat,
-                              zh_cn=args.zh_cn)
+                              zh_cn=args.zh_cn, files_compat=args.files_compat,
+                              jb_rootless=jb_enabled, jb_bootstrap=jb_bootstrap)
         for name, uid in DIRECTORIES:
             st = guest.statns(name)
             if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (uid, uid, 0o755):
@@ -168,6 +188,38 @@ def main():
             st = guest.statns(GLOBAL_PREFERENCES)
             if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (501, 501, 0o600):
                 raise ValueError('.GlobalPreferences.plist ownership mismatch')
+        if args.files_compat:
+            from ios16_jb_rootfs import FILES_FEATUREFLAG_OVERRIDES, FILES_PREFERENCES
+            for dpath in (
+                '/private/var/mobile/Documents',
+                '/private/var/mobile/Library/Mobile Documents',
+                '/private/var/mobile/Library/Application Support/FileProvider',
+                '/private/var/mobile/Library/CloudStorage',
+                '/private/var/mobile/Library/LiveFiles',
+                '/private/var/mobile/Containers',
+            ):
+                st = guest.statns(dpath)
+                if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (501, 501, 0o755):
+                    raise ValueError(f'Files-compat directory ownership mismatch: {dpath}')
+            for ppath in FILES_PREFERENCES:
+                st = guest.statns(ppath)
+                if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (501, 501, 0o600):
+                    raise ValueError(f'Files-compat preference ownership mismatch: {ppath}')
+            for fpath in FILES_FEATUREFLAG_OVERRIDES:
+                st = guest.statns(fpath)
+                if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o777) != (0, 0, 0o644):
+                    raise ValueError(f'Files-compat FeatureFlag ownership mismatch: {fpath}')
+        if jb_enabled:
+            from ios16_jb_rootfs import JB_BOOT_PLIST, JB_MANIFEST_PATH, JB_ROOT
+            for check_path, expected_mode in (
+                (JB_ROOT, 0o755),
+                (JB_ROOT + '/var/tmp', 0o1777),
+                (JB_BOOT_PLIST, 0o644),
+                (JB_MANIFEST_PATH, 0o644),
+            ):
+                st = guest.statns(check_path)
+                if (st['st_uid'], st['st_gid'], st['st_mode'] & 0o7777) != (0, 0, expected_mode):
+                    raise ValueError(f'Rootless /var/jb ownership/mode mismatch: {check_path}')
         guest.sync()
         guest.umount_all()
         guest.shutdown()
@@ -199,6 +251,9 @@ def main():
                   filesystem_check_mode='full fsck with stable verification SHA256',
                   numeric_ownership_verified=True, target_partition=args.target_partition,
                   flashed=False)
+    if jb_enabled and 'jb_trust_manifest' in result:
+        (out/'jb-trust-manifest.json').write_text(json.dumps(result['jb_trust_manifest'], indent=2)+'\n')
+        result['jb_trust_manifest_file'] = 'jb-trust-manifest.json'
     (out/'root.json').write_text(json.dumps(result, indent=2)+'\n')
     overlay.unlink()
     print(json.dumps(result, indent=2), flush=True)

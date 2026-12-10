@@ -438,4 +438,369 @@ int GiuliaGPU::gmuProbeCommand()
         (unsigned)report.gmu_rcg_625,(unsigned)report.aon_ticking);
     return report.stage==(uint32_t)GG_G3_STAGE_PROBED?0:1;
 }
+
+static __attribute__((noinline)) void a750MmioWrite32(uintptr_t address,uint32_t value)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(address) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    *(volatile uint32_t *)address=value;
+    __sync_synchronize();
+#endif
+}
+
+static __attribute__((noinline)) uint64_t a750MmioRead64(uintptr_t address)
+{
+    uint64_t value;
+#if defined(__aarch64__)
+    __asm__ volatile("ldr %0, [%1]" : "=r"(value) : "r"(address) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    value=*(volatile uint64_t *)address;
+    __sync_synchronize();
+#endif
+    return value;
+}
+
+static __attribute__((noinline)) void a750MmioWrite64(uintptr_t address,uint64_t value)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("str %0, [%1]" : : "r"(value), "r"(address) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    *(volatile uint64_t *)address=value;
+    __sync_synchronize();
+#endif
+}
+
+struct gg_a750_io_ctx {
+    GiuliaGPU *self;
+    IOMemoryDescriptor *mem[GG_A750_WINDOWS];
+    IOMemoryMap *map[GG_A750_WINDOWS];
+    struct gg_a750_ops ops;
+};
+
+static bool a750WindowBounds(unsigned window,uint64_t *base,uint32_t *bytes)
+{
+    static const uint32_t bases[GG_A750_WINDOWS]={
+        GG_A750_GCC_BASE,GG_A750_GPUCC_BASE,GG_A750_SMMU_BASE,
+        GG_A750_GMU_BASE,GG_A750_RSCC_BASE,GG_A750_PDC_BASE,GG_A750_GPU_BASE
+    };
+    static const uint32_t sizes[GG_A750_WINDOWS]={
+        GG_A750_GCC_BYTES,GG_A750_GPUCC_BYTES,GG_A750_SMMU_BYTES,
+        GG_A750_GMU_BYTES,GG_A750_RSCC_BYTES,GG_A750_PDC_BYTES,GG_A750_GPU_BYTES
+    };
+    if(window>=(unsigned)GG_A750_WINDOWS)return false;
+    *base=(uint64_t)bases[window];
+    *bytes=sizes[window];
+    return true;
+}
+
+static uintptr_t a750EnsureWindow(struct gg_a750_io_ctx *ctx,unsigned window,uint32_t offset,uint32_t width)
+{
+    uint64_t phys=0;
+    uint32_t bytes=0;
+    if(!ctx || !a750WindowBounds(window,&phys,&bytes))return 0;
+    if((offset&(width-1u)) || offset>bytes-width)return 0;
+    if(!ctx->map[window]) {
+        if(!ctx->mem[window])
+            ctx->mem[window]=IOMemoryDescriptor::withPhysicalAddress(phys,(IOByteCount)bytes,kIODirectionInOut);
+        if(!ctx->mem[window])return 0;
+        ctx->map[window]=ctx->mem[window]->map(kIOMapInhibitCache);
+        if(!ctx->map[window])return 0;
+    }
+    uintptr_t va=(uintptr_t)ctx->map[window]->getVirtualAddress();
+    return va?(va+(size_t)offset):0;
+}
+
+int GiuliaGPU::a750Read32(void *cookie,unsigned window,uint32_t offset,uint32_t *value)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    uintptr_t addr;
+    if(!ctx || !value)return 1;
+    addr=a750EnsureWindow(ctx,window,offset,4u);
+    if(!addr)return 1;
+    *value=gmuProbeMmioRead32(addr);
+    return 0;
+}
+
+int GiuliaGPU::a750Write32(void *cookie,unsigned window,uint32_t offset,uint32_t value)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    uintptr_t addr;
+    if(!ctx)return 1;
+    addr=a750EnsureWindow(ctx,window,offset,4u);
+    if(!addr)return 1;
+    a750MmioWrite32(addr,value);
+    return 0;
+}
+
+int GiuliaGPU::a750Read64(void *cookie,unsigned window,uint32_t offset,uint64_t *value)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    uintptr_t addr;
+    if(!ctx || !value)return 1;
+    addr=a750EnsureWindow(ctx,window,offset,8u);
+    if(!addr)return 1;
+    *value=a750MmioRead64(addr);
+    return 0;
+}
+
+int GiuliaGPU::a750Write64(void *cookie,unsigned window,uint32_t offset,uint64_t value)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    uintptr_t addr;
+    if(!ctx)return 1;
+    addr=a750EnsureWindow(ctx,window,offset,8u);
+    if(!addr)return 1;
+    a750MmioWrite64(addr,value);
+    return 0;
+}
+
+int GiuliaGPU::a750Barrier(void *cookie)
+{
+    (void)cookie;
+    gmuProbeBarrier();
+    return 0;
+}
+
+int GiuliaGPU::a750DelayUs(void *cookie,unsigned us)
+{
+    (void)cookie;
+    if(!us || us>1000u)return 1;
+    IODelay(us);
+    return 0;
+}
+
+int GiuliaGPU::a750ScmCall(void *cookie,struct ggs_regs *r)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    return (ctx && ctx->self)?GiuliaGPU::platformScmCall(ctx->self,r):1;
+}
+
+int GiuliaGPU::a750ScmDelay(void *cookie,unsigned ms)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    return (ctx && ctx->self)?GiuliaGPU::platformScmDelay(ctx->self,ms):1;
+}
+
+int GiuliaGPU::a750ScmPrereq(void *cookie,unsigned)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    uint32_t rst=0u,gfsr=0u;
+    if(!ctx || !ctx->self || ctx->self->gmuFaulted)return 0;
+    if(a750Read32(ctx,GG_A750_WIN_SMMU,GG_A750_SMMU_GFSR,&gfsr) || gfsr!=0u)return 0;
+    if(gg_a750_gmu_rd(&ctx->ops,GG_A750_W_CM3_SYSRESET,&rst) || rst!=1u)return 0;
+    return 1;
+}
+
+int GiuliaGPU::a750ScmGpuInit(void *cookie,int *scm_rc)
+{
+    struct gg_a750_io_ctx *ctx=(struct gg_a750_io_ctx *)cookie;
+    if(!ctx || !ctx->self || !scm_rc)return 1;
+    const struct ggs_ops sops={ctx,a750ScmCall,a750ScmDelay,a750ScmPrereq};
+    int code=ggs_run(&sops,&ctx->self->scmState,GGS_INIT);
+    *scm_rc=code;
+    return (code==GGS_OK || code==GGS_ALREADY_INITIALIZED)?0:code;
+}
+
+int GiuliaGPU::a750CachePublish(void *cookie,const void *ptr,size_t bytes)
+{
+    (void)cookie;
+    return giulia_gpu_cache_publish(ptr,bytes);
+}
+
+/* Explicit opt-in COM7 command `gpu.a750.start`: gated on giulia_debug=1,
+ * mode>=3, firmware_power_prepared==1, and prepared host RAM/firmware.
+ * Runs the SM8650 Adreno 750v2 G3-LIVE sequence: PLL1/GMU RCG 625 MHz ->
+ * SMMU CB2/CB0 -> TCM load + 3-queue legacy HFI -> SCM GPU_INIT_REGS ->
+ * PDC/RSCC/GMU CX config -> CM3_SYSRESET=0 -> FW/HFI ready -> 5 HFI ACKs ->
+ * OOB_GPU wake & GX_ON proof. Zero automatic boot writes. */
+int GiuliaGPU::a750StartCommand()
+{
+    int debug=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!hostPrepared || !firmwareVerified || !firmwareMap || !tableMemory || !gpuTableMemory ||
+       mode<3 || firmwarePowerState!=GGPH_PREPARED ||
+       hfiIndex+2u>=GG_FW_MAX_BLOCKS || !allocations[hfiIndex] ||
+       !allocations[hfiIndex+1u] || !allocations[hfiIndex+2u]) {
+        IOLog("GIULIA GPU A750: rejected reason=power-or-host-not-prepared mode=%u prepared=%u host=%u fw=%u\n",
+            mode,(unsigned)(firmwarePowerState==GGPH_PREPARED),(unsigned)hostPrepared,(unsigned)firmwareVerified);
+        return 1;
+    }
+    if(gmuActive || gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750: rejected reason=already-started-or-quarantined started=%u faulted=%u poisoned=%u\n",
+            (unsigned)gmuActive,(unsigned)gmuFaulted,(unsigned)platformPoisoned);
+        return 1;
+    }
+
+    struct gg_pack pack;
+    if(!gg_pack_open((const void *)(uintptr_t)firmwareMap->getVirtualAddress(),GG_FIRMWARE_PACK_BYTES,&pack)) {
+        IOLog("GIULIA GPU A750: result=fail phase=preflight err=4 sub=0 rolled_back=0 smmu_active=0 gmu_started=0 gx_on=0 acceleration=0\n");
+        return 1;
+    }
+
+    IOMemoryDescriptor *cdbMem=IOMemoryDescriptor::withPhysicalAddress(
+        (uint64_t)GG_CMD_DB_PHYS_ADDR,(uint64_t)GG_CMD_DB_MAX_BYTES,kIODirectionIn);
+    IOMemoryMap *cdbMap=cdbMem?cdbMem->map(kIOMapReadOnly|kIOMapWriteCombineCache):NULL;
+    if(!cdbMem || !cdbMap || !(uintptr_t)cdbMap->getVirtualAddress()) {
+        IOLog("GIULIA GPU A750: result=fail phase=preflight err=3 sub=0 rolled_back=0 smmu_active=0 gmu_started=0 gx_on=0 acceleration=0\n");
+        OSSafeReleaseNULL(cdbMap);
+        OSSafeReleaseNULL(cdbMem);
+        return 1;
+    }
+
+    /* Allocate one 16 KiB Normal-NC zeroed page for SMMU global PRR marker */
+    IOBufferMemoryDescriptor *prrMem=gpuAllocateHostMemory(0x4000,true);
+    IOByteCount prrSpan=0;
+    uint64_t prrPA=prrMem?prrMem->getPhysicalSegment(0,&prrSpan,kIOMemoryMapperNone):0;
+    void *prrCpu=prrMem?prrMem->getBytesNoCopy():NULL;
+    if(!prrMem || !gpuHostRangeValid(prrCpu,prrPA,prrSpan,0x4000)) {
+        IOLog("GIULIA GPU A750: result=fail phase=preflight err=7 sub=0 rolled_back=0 smmu_active=0 gmu_started=0 gx_on=0 acceleration=0\n");
+        OSSafeReleaseNULL(prrMem);
+        OSSafeReleaseNULL(cdbMap);
+        OSSafeReleaseNULL(cdbMem);
+        return 1;
+    }
+    memset(prrCpu,0,0x4000);
+    if(!giulia_gpu_cache_publish(prrCpu,0x4000) ||
+       !giulia_gpu_cache_publish(tableMemory->getBytesNoCopy(),(size_t)tableMemory->getLength()) ||
+       !giulia_gpu_cache_publish(gpuTableMemory->getBytesNoCopy(),(size_t)gpuTableMemory->getLength())) {
+        IOLog("GIULIA GPU A750: result=fail phase=preflight err=5 sub=0 rolled_back=0 smmu_active=0 gmu_started=0 gx_on=0 acceleration=0\n");
+        OSSafeReleaseNULL(prrMem);
+        OSSafeReleaseNULL(cdbMap);
+        OSSafeReleaseNULL(cdbMem);
+        return 1;
+    }
+
+    struct gg_a750_result *res=(struct gg_a750_result *)IOMalloc(sizeof(*res));
+    struct gg_fw_block *scratch=(struct gg_fw_block *)IOMalloc(sizeof(*scratch)*GG_FW_MAX_BLOCKS);
+    struct ggl_hfi_msg_perf_table *perfV1=(struct ggl_hfi_msg_perf_table *)IOMalloc(sizeof(*perfV1));
+    struct ggl_hfi_msg_perf_table_v2 *perfV2=(struct ggl_hfi_msg_perf_table_v2 *)IOMalloc(sizeof(*perfV2));
+    struct ggl_hfi_msg_bw_table *bw=(struct ggl_hfi_msg_bw_table *)IOMalloc(sizeof(*bw));
+    if(!res || !scratch || !perfV1 || !perfV2 || !bw) {
+        IOLog("GIULIA GPU A750: result=fail phase=preflight err=1 sub=0 rolled_back=0 smmu_active=0 gmu_started=0 gx_on=0 acceleration=0\n");
+        if(bw)IOFree(bw,sizeof(*bw));
+        if(perfV2)IOFree(perfV2,sizeof(*perfV2));
+        if(perfV1)IOFree(perfV1,sizeof(*perfV1));
+        if(scratch)IOFree(scratch,sizeof(*scratch)*GG_FW_MAX_BLOCKS);
+        if(res)IOFree(res,sizeof(*res));
+        OSSafeReleaseNULL(prrMem);
+        OSSafeReleaseNULL(cdbMap);
+        OSSafeReleaseNULL(cdbMem);
+        return 1;
+    }
+
+    /* Pin service & all owned DMA tables/buffers until reboot before device writes */
+    if(!manualMemoryPinned) {
+        manualMemoryPinned=true;
+        retain();
+    }
+
+    /* Zero and publish GMU LOG & VRB buffers prior to GMU cold boot */
+    void *logCpu=allocations[hfiIndex+1u]->getBytesNoCopy();
+    void *vrbCpu=allocations[hfiIndex+2u]->getBytesNoCopy();
+    if(logCpu) {
+        memset(logCpu,0,GGH_LOG_BYTES);
+        (void)giulia_gpu_cache_publish(logCpu,GGH_LOG_BYTES);
+    }
+    if(vrbCpu) {
+        memset(vrbCpu,0,GGH_VRB_BYTES);
+        (void)giulia_gpu_cache_publish(vrbCpu,GGH_VRB_BYTES);
+    }
+
+    struct gg_a750_io_ctx ctx;
+    memset(&ctx,0,sizeof(ctx));
+    ctx.self=this;
+    ctx.ops.cookie=&ctx;
+    ctx.ops.read32=a750Read32;
+    ctx.ops.write32=a750Write32;
+    ctx.ops.read64=a750Read64;
+    ctx.ops.write64=a750Write64;
+    ctx.ops.barrier=a750Barrier;
+    ctx.ops.delay_us=a750DelayUs;
+    ctx.ops.scm_gpu_init=a750ScmGpuInit;
+    ctx.ops.cache_publish=a750CachePublish;
+
+    struct gg_a750_config cfg;
+    memset(&cfg,0,sizeof(cfg));
+    cfg.gmu_root_pa=gmuRoot;
+    cfg.gpu_root_pa=gpuRoot;
+    cfg.prr_page_pa=prrPA;
+    cfg.hfi_cpu=allocations[hfiIndex]->getBytesNoCopy();
+    cfg.hfi_bytes=GGH_BYTES;
+    cfg.hfi_iova=GGH_IOVA;
+    cfg.log_iova=GGH_LOG_IOVA;
+    cfg.log_bytes=GGH_LOG_BYTES;
+    cfg.vrb_iova=GGH_VRB_IOVA;
+    cfg.gmu_fw=pack.asset[0].data;
+    cfg.gmu_fw_bytes=(size_t)pack.asset[0].size;
+    cfg.cmd_db=(const void *)(uintptr_t)cdbMap->getVirtualAddress();
+    cfg.cmd_db_bytes=(size_t)GG_CMD_DB_MAX_BYTES;
+
+    gmuProbeBarrier();
+    int rc=gg_a750_start(&ctx.ops,&cfg,res,scratch,GG_FW_MAX_BLOCKS,perfV1,perfV2,bw);
+
+    for(unsigned w=0;w<(unsigned)GG_A750_WINDOWS;++w) {
+        OSSafeReleaseNULL(ctx.map[w]);
+        OSSafeReleaseNULL(ctx.mem[w]);
+    }
+    OSSafeReleaseNULL(cdbMap);
+    OSSafeReleaseNULL(cdbMem);
+    /* Only release PRR page if we failed before SMMU PRR registers were written */
+    if(!res->prr_written)
+        OSSafeReleaseNULL(prrMem);
+
+    if(res->smmu_active)smmuActive=true;
+    if(rc==GG_A750_OK) {
+        gmuActive=true;
+        gmuState.loaded=1;
+        gmuState.reset_released=1;
+        gmuState.fw_ready=1;
+        gmuState.hfi_ready=1;
+        gmuLoadCalls++;
+        gmuStartCalls++;
+    } else if(res->rolled_back || res->phase>=(uint32_t)GG_A750_PH_CM3_START) {
+        gmuFaulted=true;
+    }
+
+    IOLog("GIULIA GPU A750: clock switched=%u pll1=%#x->%#x rcg_cfg=%#x->%#x\n",
+        (unsigned)res->clock_switched,(unsigned)res->pll1_mode_before,(unsigned)res->pll1_mode_after,
+        (unsigned)res->gmu_rcg_cfg_before,(unsigned)res->gmu_rcg_cfg_after);
+    IOLog("GIULIA GPU A750: smmu active=%u gmu_root=%#llx gpu_root=%#llx prr=%#llx gfsr=%#x cb2=%#x cb0=%#x\n",
+        (unsigned)res->smmu_active,(unsigned long long)gmuRoot,(unsigned long long)gpuRoot,
+        (unsigned long long)prrPA,(unsigned)res->smmu_gfsr,(unsigned)res->cb2_fsr,(unsigned)res->cb0_fsr);
+    IOLog("GIULIA GPU A750: tcm dwords=%u ver_core=%#x ver_pwr=%#x ver_hfi=%#x scm_rc=%d\n",
+        (unsigned)res->tcm_dwords,(unsigned)res->ver_core,(unsigned)res->ver_power,
+        (unsigned)res->ver_hfi,res->scm_rc);
+    IOLog("GIULIA GPU A750: cm3 fw_init=%#x hfi_status=%#x irq=%#x ao_irq=%#x\n",
+        (unsigned)res->fw_init_result,(unsigned)res->hfi_ctrl_status,
+        (unsigned)res->gmu_irq_info,(unsigned)res->ao_irq_status);
+    IOLog("GIULIA GPU A750: hfi perf_id=%u acks=%#x err=%#x/%#x/%#x/%#x/%#x dbg=%u\n",
+        (unsigned)res->perf_msg_id,(unsigned)res->acks_ok,
+        (unsigned)res->perf_ack_err,(unsigned)res->bw_ack_err,
+        (unsigned)res->core_start_ack_err,(unsigned)res->start_ack_err,
+        (unsigned)res->vote_ack_err,(unsigned)res->dbg_drained);
+    IOLog("GIULIA GPU A750: gx oob=%u gx_on=%u gdsc=%#x->%#x pwr_clk=%#x->%#x fence=%#x rbbm=%#x(valid=%u)\n",
+        (unsigned)res->oob_ack_ok,(unsigned)res->gx_on,
+        (unsigned)res->gx_gdsc_before,(unsigned)res->gx_gdsc_after,
+        (unsigned)res->gx_pwr_clk_before,(unsigned)res->gx_pwr_clk_after,
+        (unsigned)res->ahb_fence_ctrl,(unsigned)res->rbbm_status,(unsigned)res->rbbm_status_valid);
+    IOLog("GIULIA GPU A750: result=%s phase=%s err=%d sub=%d rolled_back=%u smmu_active=%u gmu_started=%u gx_on=%u acceleration=0\n",
+        rc==GG_A750_OK?"ok":"fail",gg_a750_phase_name(res->phase),
+        res->error,res->sub_error,(unsigned)res->rolled_back,
+        (unsigned)smmuActive,(unsigned)gmuActive,(unsigned)res->gx_on);
+
+    IOFree(bw,sizeof(*bw));
+    IOFree(perfV2,sizeof(*perfV2));
+    IOFree(perfV1,sizeof(*perfV1));
+    IOFree(scratch,sizeof(*scratch)*GG_FW_MAX_BLOCKS);
+    IOFree(res,sizeof(*res));
+    return rc==GG_A750_OK?0:1;
+}
 #endif

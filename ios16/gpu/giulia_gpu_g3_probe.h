@@ -65,11 +65,12 @@ enum {
     GG_G3_OFF_GMU_GX_PWR_CLK    = 0x2340u,  /* 0x03d7e340 word 0x1f8d0 GFX_PWR_CLK_STATUS */
     GG_G3_OFF_GMU_HFI_STATUS    = 0x2600u,  /* 0x03d7e600 word 0x1f980 HFI_CTRL_STATUS */
 
-    /* Expected SM8650 reference encodings */
+    /* Expected SM8650 reference encodings (verified from gpucc-pineapple.c:
+     * gpu_cc_parent_map_1 maps P_GPU_CC_PLL1_OUT_MAIN -> 3; div=2 -> hid=3). */
     GG_G3_AON_DELAY_US          = 1000u,        /* 1 ms ticking sample window */
     GG_G3_SMMU_ID0_EXPECTED     = 0x4c017e18u,  /* SM8650 GPU SMMU ID0 */
     GG_G3_GMU_RCG_CFG_MASK      = 0x0000071fu,  /* SRC_SEL[10:8] | SRC_DIV[4:0] */
-    GG_G3_GMU_RCG_CFG_625MHZ    = 0x00000403u,  /* gpu_cc_pll1_out_main / 2 = 625 MHz */
+    GG_G3_GMU_RCG_CFG_625MHZ    = 0x00000303u,  /* gpu_cc_pll1_out_main / 2 = 625 MHz */
 
     /* Probe outcome stages */
     GG_G3_STAGE_START           = 0u,
