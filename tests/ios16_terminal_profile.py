@@ -39,6 +39,9 @@ with tempfile.TemporaryDirectory() as folder:
     assert '#define RX_SIZE 4096' in source
     assert '#define DMA_SIZE 0x8000' in source
     assert 'void giulia_usb_ncm_status(void)' in source
+    assert 'int giulia_usb_ncm_command(const char *cmd)' in source
+    assert 'giulia_usb_ncm_command(u.command)' in source
+    assert 'speed_notified=%u' in source
     assert 'PE_parse_boot_argn("giulia_usb_ncm"' in source
     assert 'if (gncm_handle_setup(s,data)) return;' in source
     assert 'if (gncm_handle_ep_event(ep,type,status)) return;' in source

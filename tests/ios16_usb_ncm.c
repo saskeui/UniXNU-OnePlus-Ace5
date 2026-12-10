@@ -539,6 +539,119 @@ static void test_spsc_frame_ring(void)
     assert(gusbncm_ring_drain(&ring) == 0u);
 }
 
+static void test_ipv4_arp_and_icmp_helpers(void)
+{
+    uint32_t ip = 0u;
+    assert(gusbncm_parse_ipv4("10.77.0.2", &ip) == GUSBNCM_OK && ip == GUSBNCM_DEFAULT_IPV4);
+    assert(gusbncm_parse_ipv4("169.254.77.2", &ip) == GUSBNCM_OK && ip == 0xa9fe4d02u);
+    assert(gusbncm_parse_ipv4("192.168.1.100", &ip) == GUSBNCM_OK && ip == 0xc0a80164u);
+    assert(gusbncm_parse_ipv4("0.0.0.0", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("127.0.0.1", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("224.0.0.1", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("255.255.255.255", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("10.077.0.2", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("10.77.0.256", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("10.77.0.2 ", &ip) == GUSBNCM_EINVAL);
+    assert(gusbncm_parse_ipv4("10.77.0", &ip) == GUSBNCM_EINVAL);
+
+    /* RFC 1071 standard checksum vector */
+    static const uint8_t rfc_hdr[20] = {
+        0x45u, 0x00u, 0x00u, 0x73u, 0x00u, 0x00u, 0x40u, 0x00u,
+        0x40u, 0x11u, 0xb8u, 0x61u, 0xc0u, 0xa8u, 0x00u, 0x01u,
+        0xc0u, 0xa8u, 0x00u, 0xc7u
+    };
+    assert(gusbncm_inet_cksum(rfc_hdr, sizeof(rfc_hdr)) == 0u);
+
+    static const uint8_t dev_mac[6] = GUSBNCM_DEFAULT_DEV_MAC_INIT;
+    static const uint8_t host_mac[6] = GUSBNCM_DEFAULT_HOST_MAC_INIT;
+    uint8_t garp[64], req[64], rep[GUSBNCM_ETH_MAX_LEN];
+    size_t glen = 0u, rlen = 0u;
+
+    /* Gratuitous ARP Announcement */
+    assert(gusbncm_build_gratuitous_arp(dev_mac, GUSBNCM_DEFAULT_IPV4, garp, sizeof(garp), &glen) == GUSBNCM_OK);
+    assert(glen == GUSBNCM_ETH_MIN_WIRE_LEN);
+    for (unsigned i = 0u; i < 6u; i++) assert(garp[i] == 0xffu);
+    assert(memcmp(garp + 6, dev_mac, 6u) == 0);
+    assert(gusbncm_get_be16(garp + 12) == GUSBNCM_ETHERTYPE_ARP);
+    assert(gusbncm_get_be32(garp + 28) == GUSBNCM_DEFAULT_IPV4);
+    assert(gusbncm_get_be32(garp + 38) == GUSBNCM_DEFAULT_IPV4);
+
+    /* ARP Request -> Reply */
+    memset(req, 0, sizeof(req));
+    memset(req, 0xff, 6u);
+    memcpy(req + 6, host_mac, 6u);
+    gusbncm_put_be16(req + 12, GUSBNCM_ETHERTYPE_ARP);
+    gusbncm_put_be16(req + 14, 1u);
+    gusbncm_put_be16(req + 16, GUSBNCM_ETHERTYPE_IPV4);
+    req[18] = 6u; req[19] = 4u;
+    gusbncm_put_be16(req + 20, 1u);
+    memcpy(req + 22, host_mac, 6u);
+    gusbncm_put_be32(req + 28, 0x0a4d0001u); /* 10.77.0.1 */
+    gusbncm_put_be32(req + 38, GUSBNCM_DEFAULT_IPV4);
+
+    assert(gusbncm_handle_arp_request(dev_mac, GUSBNCM_DEFAULT_IPV4, req, 60u, rep, sizeof(rep), &rlen) == 1);
+    assert(rlen == 60u);
+    assert(memcmp(rep + 0, host_mac, 6u) == 0 && memcmp(rep + 6, dev_mac, 6u) == 0);
+    assert(gusbncm_get_be16(rep + 20) == 2u);
+    assert(memcmp(rep + 22, dev_mac, 6u) == 0 && gusbncm_get_be32(rep + 28) == GUSBNCM_DEFAULT_IPV4);
+    assert(memcmp(rep + 32, host_mac, 6u) == 0 && gusbncm_get_be32(rep + 38) == 0x0a4d0001u);
+
+    /* Wrong target IP or multicast SHA rejected */
+    gusbncm_put_be32(req + 38, 0x0a4d0099u);
+    assert(gusbncm_handle_arp_request(dev_mac, GUSBNCM_DEFAULT_IPV4, req, 60u, rep, sizeof(rep), &rlen) == 0);
+    gusbncm_put_be32(req + 38, GUSBNCM_DEFAULT_IPV4);
+    req[22] = 0x01u;
+    assert(gusbncm_handle_arp_request(dev_mac, GUSBNCM_DEFAULT_IPV4, req, 60u, rep, sizeof(rep), &rlen) == 0);
+
+    /* ICMPv4 Echo Request (both 17 B odd-length short frame and 1400 B MTU payload) */
+    const size_t payloads[2] = { 17u, 1400u };
+    static uint8_t pkt[GUSBNCM_ETH_MAX_LEN];
+    for (unsigned pi = 0u; pi < 2u; pi++) {
+        size_t plen = payloads[pi];
+        size_t icmp_len = 8u + plen;
+        size_t ip_tot = 20u + icmp_len;
+        size_t eth_len = 14u + ip_tot;
+        memset(pkt, 0, eth_len);
+        memcpy(pkt + 0, dev_mac, 6u);
+        memcpy(pkt + 6, host_mac, 6u);
+        gusbncm_put_be16(pkt + 12, GUSBNCM_ETHERTYPE_IPV4);
+        uint8_t *iph = pkt + 14;
+        iph[0] = 0x45u; iph[1] = 0u;
+        gusbncm_put_be16(iph + 2, (uint16_t)ip_tot);
+        gusbncm_put_be16(iph + 4, (uint16_t)(0x1234u + pi));
+        gusbncm_put_be16(iph + 6, 0x4000u);
+        iph[8] = 128u; iph[9] = 1u;
+        gusbncm_put_be32(iph + 12, 0x0a4d0001u);
+        gusbncm_put_be32(iph + 16, GUSBNCM_DEFAULT_IPV4);
+        gusbncm_put_be16(iph + 10, gusbncm_inet_cksum(iph, 20u));
+        uint8_t *icmp = iph + 20;
+        icmp[0] = 8u; icmp[1] = 0u;
+        gusbncm_put_be16(icmp + 4, 0x4242u);
+        gusbncm_put_be16(icmp + 6, (uint16_t)(pi + 1u));
+        for (size_t k = 0u; k < plen; k++) icmp[8u + k] = (uint8_t)((k * 13u + pi + 3u) & 0xffu);
+        gusbncm_put_be16(icmp + 2, gusbncm_inet_cksum(icmp, icmp_len));
+
+        assert(gusbncm_handle_icmp_echo(dev_mac, GUSBNCM_DEFAULT_IPV4, pkt, eth_len, rep, sizeof(rep), &rlen) == 1);
+        assert(rlen == (eth_len < 60u ? 60u : eth_len));
+        assert(memcmp(rep + 0, host_mac, 6u) == 0 && memcmp(rep + 6, dev_mac, 6u) == 0);
+        assert(gusbncm_inet_cksum(rep + 14, 20u) == 0u);
+        assert(gusbncm_get_be32(rep + 14 + 12) == GUSBNCM_DEFAULT_IPV4);
+        assert(gusbncm_get_be32(rep + 14 + 16) == 0x0a4d0001u);
+        assert(rep[14 + 20] == 0u && rep[14 + 21] == 0u);
+        assert(gusbncm_inet_cksum(rep + 14 + 20, icmp_len) == 0u);
+        assert(memcmp(rep + 14 + 20 + 8, icmp + 8, plen) == 0);
+
+        /* Bad ICMP checksum or fragmented IP must be ignored */
+        pkt[eth_len - 1u] ^= 0x01u;
+        assert(gusbncm_handle_icmp_echo(dev_mac, GUSBNCM_DEFAULT_IPV4, pkt, eth_len, rep, sizeof(rep), &rlen) == 0);
+        pkt[eth_len - 1u] ^= 0x01u;
+        gusbncm_put_be16(iph + 6, 0x2000u); /* MF flag */
+        gusbncm_put_be16(iph + 10, 0u);
+        gusbncm_put_be16(iph + 10, gusbncm_inet_cksum(iph, 20u));
+        assert(gusbncm_handle_icmp_echo(dev_mac, GUSBNCM_DEFAULT_IPV4, pkt, eth_len, rep, sizeof(rep), &rlen) == 0);
+    }
+}
+
 int main(void)
 {
     test_crc32_and_alignment();
@@ -548,6 +661,7 @@ int main(void)
     test_ep0_control_and_notifications();
     test_composite_descriptors_and_mac();
     test_spsc_frame_ring();
-    puts("USB CDC-NCM 1.0: NTH16/NDP16 framing, CRC32, ZLP, EP0 control, SPSC ring, and Composite IAD descriptors passed");
+    test_ipv4_arp_and_icmp_helpers();
+    puts("USB CDC-NCM 1.0: NTH16/NDP16 framing, CRC32, ZLP, EP0 control, SPSC ring, ARP/ICMPv4, and Composite IAD descriptors passed");
     return 0;
 }

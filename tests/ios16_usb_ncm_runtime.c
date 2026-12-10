@@ -181,6 +181,7 @@ static struct {
 
 /* Mock DWC3 hardware state & trace counters */
 static int mock_bootarg_ncm = 0;
+static int mock_bootarg_debug = 0;
 static uint32_t mock_hwparams3 = (32u << 12) | (16u << 18); /* SM8650: 32 EPs, 16 IN EPs */
 static uint32_t mock_dalepena = 0u;
 static unsigned mock_ep_set_cfg_calls[16];
@@ -301,6 +302,7 @@ static void stall(void)
 }
 
 static int gncm_bootarg_enabled(void) { return mock_bootarg_ncm == 1; }
+static int gncm_debug_enabled(void) { return mock_bootarg_debug == 1; }
 static void gncm_sync_pa(uint64_t pa, unsigned len) { (void)pa; (void)len; mock_sync_calls++; }
 static void gncm_tx_prod_acquire(void)
 {
@@ -495,6 +497,7 @@ static void reset_mocks(int bootarg_ncm)
     u.dma = (vm_offset_t)mock_acm_dma;
     u.mps = 512u;
     mock_bootarg_ncm = bootarg_ncm;
+    mock_bootarg_debug = 0;
     mock_hwparams3 = (32u << 12) | (16u << 18);
     mock_dalepena = 3u | (1u << 2) | (1u << 3) | (1u << 5);
     memset(mock_ep_set_cfg_calls, 0, sizeof(mock_ep_set_cfg_calls));
@@ -713,21 +716,26 @@ static void test_composite_ep0_and_set_interface_lifecycle(void)
 
     assert(gncm_handle_setup(s_get_if3, data) == 1 && mock_ep0_tx_len == 1u && data[0] == 1u);
 
-    /* Drain INT IN notifications: NETWORK_CONNECTION(1) then CONNECTION_SPEED_CHANGE(480Mbps) */
-    assert(gncm_poll() == 1u);
-    assert(gncm.busy[GNCM_SLOT_INT] == 1u && get_trb_requested_len(GNCM_EP_INT) == 8u);
-    const uint8_t *int_buf = (const uint8_t *)(gncm.ctl_dma + GNCM_INT_BUF_OFF);
-    assert(int_buf[0] == 0xa1u && int_buf[1] == GUSBNCM_NOTIFY_NET_CONN &&
-           gusbncm_get_le16(int_buf + 2) == 1u && gusbncm_get_le16(int_buf + 4) == 2u);
-    complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
-
+    /* Drain INT IN notifications in Windows UsbNcm.sys-required order:
+     * 1st: CONNECTION_SPEED_CHANGE(480000000, 480000000) (16 B) -> speed_notified=1
+     * 2nd: NETWORK_CONNECTION(1) (8 B) -> Windows calls NetAdapterSetLinkState(480 Mbps)! */
+    assert(gncm.speed_notified == 0u && gncm.notify_cnt == 0u);
     assert(gncm_poll() == 1u);
     assert(gncm.busy[GNCM_SLOT_INT] == 1u && get_trb_requested_len(GNCM_EP_INT) == 16u);
+    const uint8_t *int_buf = (const uint8_t *)(gncm.ctl_dma + GNCM_INT_BUF_OFF);
     assert(int_buf[0] == 0xa1u && int_buf[1] == GUSBNCM_NOTIFY_SPEED_CHANGE &&
+           gusbncm_get_le16(int_buf + 4) == 2u && gusbncm_get_le16(int_buf + 6) == 8u &&
            gusbncm_get_le32(int_buf + 8) == 480000000u &&
            gusbncm_get_le32(int_buf + 12) == 480000000u);
     complete_dwc3_trb(GNCM_EP_INT, 16u, 0u);
-    assert(gncm.notify_mask == 0u);
+    assert(gncm.speed_notified == 1u && gncm.notify_cnt == 1u);
+
+    assert(gncm_poll() == 1u);
+    assert(gncm.busy[GNCM_SLOT_INT] == 1u && get_trb_requested_len(GNCM_EP_INT) == 8u);
+    assert(int_buf[0] == 0xa1u && int_buf[1] == GUSBNCM_NOTIFY_NET_CONN &&
+           gusbncm_get_le16(int_buf + 2) == 1u && gusbncm_get_le16(int_buf + 4) == 2u);
+    complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
+    assert(gncm.notify_mask == 0u && gncm.speed_notified == 1u && gncm.notify_cnt == 2u);
 
     /* Net worker attaches en1 with IFF_UP|IFF_RUNNING|IFF_BROADCAST|IFF_SIMPLEX|IFF_MULTICAST */
     (void)gncm_net_deliver_step();
@@ -745,10 +753,11 @@ static void test_composite_ep0_and_set_interface_lifecycle(void)
     assert((mock_dalepena & GNCM_EP_MASK_DATA) == 0u);
     assert((mock_dalepena & (3u | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 9))) ==
            (3u | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 9)));
-    assert(gncm.altsetting == 0u && gncm.link_up == 0u);
+    assert(gncm.altsetting == 0u && gncm.link_up == 0u && gncm.speed_notified == 0u);
     assert(gncm_poll() == 1u && get_trb_requested_len(GNCM_EP_INT) == 8u);
     assert(int_buf[1] == GUSBNCM_NOTIFY_NET_CONN && gusbncm_get_le16(int_buf + 2) == 0u);
     complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
+    assert(gncm.notify_cnt == 3u && gncm.speed_notified == 0u);
 
     (void)gncm_net_deliver_step();
     assert((ifnet_flags(gncm.ifp) & IFF_RUNNING) == 0u);
@@ -786,9 +795,10 @@ static void test_tx_rx_ntb_aggregation_zlp_and_reentrant_input(void)
         /* Bring up Interface 3 alt 1 & attach en1 */
         uint8_t s_alt1[8] = { 0x01u, 0x0bu, 1u, 0u, 3u, 0u, 0u, 0u };
         assert(gncm_handle_setup(s_alt1, data) == 1);
-        /* Drain LINK_UP + SPEED INT notifications */
-        assert(gncm_poll() == 1u); complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
+        /* Drain SPEED (16 B) then LINK_UP (8 B) INT notifications */
         assert(gncm_poll() == 1u); complete_dwc3_trb(GNCM_EP_INT, 16u, 0u);
+        assert(gncm_poll() == 1u); complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
+        assert(gncm.speed_notified == 1u);
         (void)gncm_net_deliver_step();
         assert(gncm.ifp != NULL && (ifnet_flags(gncm.ifp) & IFF_RUNNING));
 
@@ -986,6 +996,174 @@ static void test_backpressure_errors_ioctls_and_en2_fallback(void)
     assert(gncm.ifp == NULL && mock_mbuf_live == 0u);
 }
 
+static void test_txtest_ipv4_arp_icmp_and_renotify(void)
+{
+    reset_mocks(1);
+    gncm_init_dma(40u);
+    mock_dalepena |= gncm_configure(512u);
+    uint8_t *data = mock_acm_dma + DATA;
+    uint8_t s_alt1[8] = { 0x01u, 0x0bu, 1u, 0u, 3u, 0u, 0u, 0u };
+    assert(gncm_handle_setup(s_alt1, data) == 1);
+    assert(gncm_poll() == 1u); complete_dwc3_trb(GNCM_EP_INT, 16u, 0u);
+    assert(gncm_poll() == 1u); complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
+    (void)gncm_net_deliver_step();
+    assert(gncm.ifp != NULL && gncm.speed_notified == 1u);
+
+    /* Non-NCM command returns 0; read-only status/ipv4 allowed without giulia_debug=1 */
+    assert(giulia_usb_ncm_command("ping") == 0);
+    assert(giulia_usb_ncm_command("usb.ncm.status") == 1);
+    assert(giulia_usb_ncm_command("usb.ncm.ipv4") == 1);
+
+    /* Mutating commands rejected when giulia_debug=0 */
+    mock_bootarg_debug = 0;
+    assert(giulia_usb_ncm_command("usb.ncm.txtest") == 1);
+    assert(giulia_usb_ncm_command("usb.ncm.ipv4 10.77.0.2") == 1);
+    assert(giulia_usb_ncm_command("usb.ncm.renotify") == 1);
+    assert(gusbncm_ring_count(&gncm.tx_ring) == 0u && gncm.responder_enabled == 0u);
+
+    /* Enable giulia_debug=1 -> usb.ncm.txtest queues 4 Gratuitous ARP frames -> 1 NTB16 */
+    mock_bootarg_debug = 1;
+    assert(giulia_usb_ncm_command("usb.ncm.txtest") == 1);
+    assert(gusbncm_ring_count(&gncm.tx_ring) == 4u);
+    assert(gncm_poll() == 1u);
+    unsigned wire_len = get_trb_requested_len(GNCM_EP_IN);
+    struct gusbncm_rx_frame rx_out[16];
+    size_t rx_n = 0u;
+    assert(gusbncm_rx_unpack(&gncm.cfg, NULL, (const uint8_t *)gncm.tx_dma,
+        wire_len, rx_out, 16u, &rx_n, NULL) == GUSBNCM_OK);
+    assert(rx_n == 4u);
+    for (size_t i = 0u; i < 4u; i++) {
+        assert(rx_out[i].length == GUSBNCM_ETH_MIN_WIRE_LEN);
+        assert(gusbncm_get_be16(rx_out[i].data + 12) == GUSBNCM_ETHERTYPE_ARP);
+        assert(gusbncm_get_be32(rx_out[i].data + 28) == GUSBNCM_DEFAULT_IPV4);
+        assert(gusbncm_get_be32(rx_out[i].data + 38) == GUSBNCM_DEFAULT_IPV4);
+    }
+    complete_dwc3_trb(GNCM_EP_IN, wire_len, 0u);
+    assert(gncm.tx_pkts == 4u && gncm.tx_ntb_ok == 1u && gncm.tx_drops == 0u);
+
+    /* Reject out-of-range burst counts and invalid IPv4 addresses */
+    assert(giulia_usb_ncm_command("usb.ncm.ping 99") == 1);
+    assert(giulia_usb_ncm_command("usb.ncm.ipv4 127.0.0.1") == 1);
+    assert(gusbncm_ring_count(&gncm.tx_ring) == 0u && gncm.responder_enabled == 0u);
+
+    /* Enable in-kernel ARP + ICMP responder on 10.77.0.2 (also emits 1 gratuitous ARP) */
+    assert(giulia_usb_ncm_command("usb.ncm.ipv4 10.77.0.2") == 1);
+    assert(gncm.responder_enabled == 1u && gncm.local_ipv4 == GUSBNCM_DEFAULT_IPV4);
+    assert(gusbncm_ring_count(&gncm.tx_ring) == 1u);
+    assert(gncm_poll() == 1u);
+    complete_dwc3_trb(GNCM_EP_IN, get_trb_requested_len(GNCM_EP_IN), 0u);
+
+    /* Host sends aggregated NTB16 containing:
+     *   [0] ARP Request for 10.77.0.2 (handled -> ARP Reply)
+     *   [1] ICMP Echo Request 64 B payload to 10.77.0.2 (handled -> ICMP Reply)
+     *   [2] ICMP Echo Request 1400 B MTU payload to 10.77.0.2 (handled -> ICMP Reply)
+     *   [3] Unrelated IPv4 TCP packet (passed through to BSD ifnet_input!)
+     */
+    static const uint8_t dev_mac[6] = GUSBNCM_DEFAULT_DEV_MAC_INIT;
+    static const uint8_t host_mac[6] = GUSBNCM_DEFAULT_HOST_MAC_INIT;
+    uint8_t arp_req[60];
+    memset(arp_req, 0, sizeof(arp_req));
+    memset(arp_req, 0xff, 6u);
+    memcpy(arp_req + 6, host_mac, 6u);
+    gusbncm_put_be16(arp_req + 12, GUSBNCM_ETHERTYPE_ARP);
+    gusbncm_put_be16(arp_req + 14, 1u);
+    gusbncm_put_be16(arp_req + 16, GUSBNCM_ETHERTYPE_IPV4);
+    arp_req[18] = 6u; arp_req[19] = 4u;
+    gusbncm_put_be16(arp_req + 20, 1u);
+    memcpy(arp_req + 22, host_mac, 6u);
+    gusbncm_put_be32(arp_req + 28, 0x0a4d0001u);
+    gusbncm_put_be32(arp_req + 38, GUSBNCM_DEFAULT_IPV4);
+
+    static uint8_t icmp_small[14 + 20 + 8 + 32];
+    static uint8_t icmp_mtu[14 + 20 + 8 + 1400];
+    uint8_t *icmp_pkts[2] = { icmp_small, icmp_mtu };
+    const size_t icmp_plens[2] = { 32u, 1400u };
+    for (unsigned k = 0u; k < 2u; k++) {
+        size_t plen = icmp_plens[k];
+        size_t ilen = 8u + plen;
+        size_t itot = 20u + ilen;
+        uint8_t *p = icmp_pkts[k];
+        memset(p, 0, 14u + itot);
+        memcpy(p + 0, dev_mac, 6u);
+        memcpy(p + 6, host_mac, 6u);
+        gusbncm_put_be16(p + 12, GUSBNCM_ETHERTYPE_IPV4);
+        uint8_t *iph = p + 14;
+        iph[0] = 0x45u;
+        gusbncm_put_be16(iph + 2, (uint16_t)itot);
+        gusbncm_put_be16(iph + 4, (uint16_t)(0x2000u + k));
+        gusbncm_put_be16(iph + 6, 0x4000u);
+        iph[8] = 64u; iph[9] = 1u;
+        gusbncm_put_be32(iph + 12, 0x0a4d0001u);
+        gusbncm_put_be32(iph + 16, GUSBNCM_DEFAULT_IPV4);
+        gusbncm_put_be16(iph + 10, gusbncm_inet_cksum(iph, 20u));
+        uint8_t *ic = iph + 20;
+        ic[0] = 8u; ic[1] = 0u;
+        gusbncm_put_be16(ic + 4, 0x7777u);
+        gusbncm_put_be16(ic + 6, (uint16_t)(k + 1u));
+        for (size_t j = 0u; j < plen; j++) ic[8u + j] = (uint8_t)((j * 7u + k + 1u) & 0xffu);
+        gusbncm_put_be16(ic + 2, gusbncm_inet_cksum(ic, ilen));
+    }
+
+    uint8_t tcp_pkt[64];
+    fill_eth(tcp_pkt, sizeof(tcp_pkt), 0x02u, 0xaa);
+    tcp_pkt[14] = 0x45u;
+    tcp_pkt[23] = 6u; /* TCP, not ICMP -> must forward to BSD ifnet_input */
+
+    struct gusbncm_tx htx;
+    assert(gusbncm_tx_begin(&htx, &gncm.cfg, (uint8_t *)gncm.rx_dma, GNCM_DMA_PAGE, 0u) == GUSBNCM_OK);
+    assert(gusbncm_tx_append(&htx, arp_req, sizeof(arp_req)) == GUSBNCM_OK);
+    assert(gusbncm_tx_append(&htx, icmp_small, sizeof(icmp_small)) == GUSBNCM_OK);
+    assert(gusbncm_tx_append(&htx, icmp_mtu, sizeof(icmp_mtu)) == GUSBNCM_OK);
+    assert(gusbncm_tx_append(&htx, tcp_pkt, sizeof(tcp_pkt)) == GUSBNCM_OK);
+    size_t rx_wire = 0u; unsigned hzlp = 0u;
+    assert(gusbncm_tx_finish(&htx, NULL, &rx_wire, &hzlp) == GUSBNCM_OK);
+
+    complete_dwc3_trb(GNCM_EP_OUT, (unsigned)rx_wire, 0u);
+    assert(gncm_net_deliver_step() == 4u);
+    assert(gncm.arp_replies == 1u && gncm.icmp_replies == 2u);
+    assert(mock_ifnet_input_calls == 1u && mock_rx_captured == 1u);
+    assert(memcmp(mock_rx_frames[0], tcp_pkt, sizeof(tcp_pkt)) == 0);
+
+    /* Coalesced TX NTB16 carries ARP Reply + 2 ICMP Echo Replies back to host! */
+    assert(gusbncm_ring_count(&gncm.tx_ring) == 3u);
+    assert(gncm_poll() == 1u);
+    unsigned rep_wire = get_trb_requested_len(GNCM_EP_IN);
+    assert(gusbncm_rx_unpack(&gncm.cfg, NULL, (const uint8_t *)gncm.tx_dma,
+        rep_wire, rx_out, 16u, &rx_n, NULL) == GUSBNCM_OK && rx_n == 3u);
+    assert(gusbncm_get_be16(rx_out[0].data + 12) == GUSBNCM_ETHERTYPE_ARP &&
+           gusbncm_get_be16(rx_out[0].data + 20) == 2u);
+    assert(rx_out[1].length == sizeof(icmp_small) && rx_out[1].data[34] == 0u &&
+           gusbncm_inet_cksum(rx_out[1].data + 14, 20u) == 0u &&
+           gusbncm_inet_cksum(rx_out[1].data + 34, 8u + 32u) == 0u);
+    assert(rx_out[2].length == sizeof(icmp_mtu) && rx_out[2].data[34] == 0u &&
+           gusbncm_inet_cksum(rx_out[2].data + 14, 20u) == 0u &&
+           gusbncm_inet_cksum(rx_out[2].data + 34, 8u + 1400u) == 0u &&
+           memcmp(rx_out[2].data + 42, icmp_mtu + 42, 1400u) == 0);
+    complete_dwc3_trb(GNCM_EP_IN, rep_wire, 0u);
+
+    /* Turning responder off restores 100% pass-through to BSD ifnet_input */
+    assert(giulia_usb_ncm_command("usb.ncm.ipv4 off") == 1 && gncm.responder_enabled == 0u);
+    assert(gusbncm_tx_begin(&htx, &gncm.cfg, (uint8_t *)gncm.rx_dma, GNCM_DMA_PAGE, 1u) == GUSBNCM_OK);
+    assert(gusbncm_tx_append(&htx, arp_req, sizeof(arp_req)) == GUSBNCM_OK);
+    assert(gusbncm_tx_finish(&htx, NULL, &rx_wire, &hzlp) == GUSBNCM_OK);
+    complete_dwc3_trb(GNCM_EP_OUT, (unsigned)rx_wire, 0u);
+    assert(gncm_net_deliver_step() == 1u);
+    assert(gncm.arp_replies == 1u && mock_ifnet_input_calls == 2u);
+
+    /* usb.ncm.renotify re-emits CONNECTION_SPEED_CHANGE (16 B) then NETWORK_CONNECTION (8 B) */
+    assert(giulia_usb_ncm_command("usb.ncm.renotify") == 1 && gncm.speed_notified == 0u);
+    assert(gncm_poll() == 1u && get_trb_requested_len(GNCM_EP_INT) == 16u);
+    complete_dwc3_trb(GNCM_EP_INT, 16u, 0u);
+    assert(gncm.speed_notified == 1u);
+    assert(gncm_poll() == 1u && get_trb_requested_len(GNCM_EP_INT) == 8u);
+    complete_dwc3_trb(GNCM_EP_INT, 8u, 0u);
+
+    giulia_usb_ncm_status();
+    gncm_shutdown();
+    gncm_if_detached(gncm.ifp);
+    assert(mock_mbuf_live == 0u);
+}
+
 int main(void)
 {
     test_zero_footprint_when_disabled();
@@ -993,6 +1171,7 @@ int main(void)
     test_composite_ep0_and_set_interface_lifecycle();
     test_tx_rx_ntb_aggregation_zlp_and_reentrant_input();
     test_backpressure_errors_ioctls_and_en2_fallback();
-    puts("USB CDC-NCM runtime: opt-in zero-footprint, Composite IAD EP0, SET_INTERFACE 0<->1, SPSC rings, NTB16+ZLP, and BSD ifnet passed");
+    test_txtest_ipv4_arp_icmp_and_renotify();
+    puts("USB CDC-NCM runtime: opt-in zero-footprint, 480Mbps SPEED->LINK notify, txtest/ARP/ICMP responder, SPSC rings, NTB16+ZLP, and BSD ifnet passed");
     return 0;
 }

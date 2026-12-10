@@ -183,11 +183,12 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
     # Keep ping/sample/status adjacent: the complete-boot-log patch uses them
     # as context when it extends the status response later in the GUI profile.
     edit(usb, '    else if (!strcmp(u.command,"ping"))',
+         '    else if (giulia_usb_ncm_command(u.command)) {}\n'
          '    else if (giulia_terminal_command(u.command)) {}\n'
          '    else if (!strcmp(u.command,"ping"))')
     edit(usb, 'commands help status ping replay',
          'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
-         + ' keys.status power.status battery.status idle.status slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip'
+         + ' keys.status power.status battery.status idle.status slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip usb.ncm.status usb.ncm.txtest usb.ncm.ping usb.ncm.ipv4'
          + (' audio.preflight audio.start audio.stop audio.test' if audio else ''))
     if modem:
         edit(usb, 'audio.status audio.map',
