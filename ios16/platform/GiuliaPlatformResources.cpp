@@ -15,7 +15,9 @@
 #define UINT64_MAX (~(uint64_t)0)
 #endif
 #include "giulia_platform_resources.h"
+#if defined(KERNEL) || defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
 #include "giulia_scm_pas_probe.h"
+#endif
 
 static struct gpr_broker platformResources;
 static IOSimpleLock *platformResourcesLock;
@@ -154,6 +156,7 @@ extern "C" int gpr_global_legacy_ipcc_release(unsigned client,const void *owner)
     IOSimpleLockUnlockEnableInterrupt(lock,irqState);return result;
 }
 
+#if defined(KERNEL) || defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
 static unsigned platformTerminalBusy;
 
 struct GiuliaSmemRoCtx {
@@ -367,4 +370,5 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     __atomic_store_n(&platformTerminalBusy, 0u, __ATOMIC_RELEASE);
     return 1;
 }
+#endif /* KERNEL || GIULIA_PLATFORM_TERMINAL_HOST_TEST */
 #endif
