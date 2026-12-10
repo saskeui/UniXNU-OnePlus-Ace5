@@ -203,12 +203,14 @@ public:
     void gunyahPeriodic(){}
     void stopGunyah(){}
     void hfiCommand(unsigned);
+    bool smmuActive=false,gmuActive=false,hardwareReady=false;
     int gmuCommand(unsigned){return 1;} /* IOKit + SID5 prerequisites absent */
-    std::atomic<unsigned> cmdDbCalls{0},gmuProbeCalls{0},a750StartCalls{0},a750RingCalls{0};
+    std::atomic<unsigned> cmdDbCalls{0},gmuProbeCalls{0},a750StartCalls{0},a750RingCalls{0},a750Ib1Calls{0};
     int cmdDbCommand(){++cmdDbCalls;return 0;}
     int gmuProbeCommand(){++gmuProbeCalls;return 0;}
     int a750StartCommand(){++a750StartCalls;return 0;}
     int a750RingCommand(){++a750RingCalls;return 0;}
+    int a750Ib1Command(){++a750Ib1Calls;return 0;}
     void reportStatus();void closeTerminal(unsigned);void stop(IOService *);
     static void worker(void *,wait_result_t);
 };
@@ -245,7 +247,8 @@ int main() {
     assert(giulia_gpu_terminal("gpu.gmu.probe")==1);
     assert(giulia_gpu_terminal("gpu.a750.start")==1);
     assert(giulia_gpu_terminal("gpu.a750.ring")==1);
-    until([&]{return first.cmdDbCalls.load()==1 && first.gmuProbeCalls.load()==1 && first.a750StartCalls.load()==1 && first.a750RingCalls.load()==1;});
+    assert(giulia_gpu_terminal("gpu.a750.ib1")==1);
+    until([&]{return first.cmdDbCalls.load()==1 && first.gmuProbeCalls.load()==1 && first.a750StartCalls.load()==1 && first.a750RingCalls.load()==1 && first.a750Ib1Calls.load()==1;});
     assert(!first.entered); /* G3 commands stay isolated from observe/HFI. */
     assert(giulia_gpu_terminal("gpu.observe")==1);
     until([&]{return first.entered.load();});

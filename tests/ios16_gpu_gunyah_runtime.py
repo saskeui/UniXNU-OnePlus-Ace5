@@ -129,6 +129,7 @@ public:
     int gmuProbeCommand(){return 1;}
     int a750StartCommand(){return 1;}
     int a750RingCommand(){return 1;}
+    int a750Ib1Command(){return 1;}
     /* HFI allocation glue compiled in the worker/stop methods: this fixture has
      * no pool or mappings, so the pump stays unavailable. */
     struct gga_pool hfiAllocPool{};

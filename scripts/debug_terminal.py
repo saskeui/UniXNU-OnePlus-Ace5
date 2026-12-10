@@ -28,7 +28,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.status','modem.mpss.start','modem.mpss.stop',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.cmddb','gpu.stack','gpu.share',
                    'usb.ncm.status','usb.ncm.txtest','usb.ncm.ping','usb.ncm.ipv4','usb.ncm.renotify',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
@@ -64,6 +64,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.gmu.probe           read-only GMU/GPUCC/SMMU pre-TCM status probe (mode 3)
   gpu.a750.start          opt-in Adreno 750v2 G3 GMU+SMMU+3-queue HFI+GX start (giulia_debug=1, mode 3)
   gpu.a750.ring           opt-in Adreno 750v2 G4 CP/SQE/ZAP + RB0 CP_MEM_WRITE fence proof (after gpu.a750.start)
+  gpu.a750.ib1            opt-in Adreno 750v2 G5A CP_INDIRECT_BUFFER IB1 + scratch BO proof (after gpu.a750.start)
   usb.ncm.status          USB CDC-NCM en1 480 Mbps Ethernet link/ring/counter status (giulia_usb_ncm=1)
   audio.status           audio stage + read-only SIA9177 I2C4 GCC/TLMM pinmux probe (writes=0)
   audio.map              firmware/source board metadata; does not map MMIO
@@ -403,7 +404,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

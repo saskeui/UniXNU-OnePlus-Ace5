@@ -56,14 +56,23 @@
 #include "giulia_gpu_pack.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_a750_start.h"
+#include "giulia_gpu_submit.h"
 #include "../vendor/ArmSmmu4K/ArmSmmu4K.h"
 
 /* Hardware proof sentinel & magic values (> INT_MAX, kept out of C11 enum) */
-#define GG_A750_RING_FENCE_INIT     0xdead0000u
-#define GG_A750_RING_EVENT_TS_INIT  0xdead0001u
-#define GG_A750_RING_FENCE_MAGIC    0xa750beefu
-#define GG_A750_RING_EVENT_TS_MAGIC 0xa7500001u
-#define GG_A750_RING_PWRUP_LEN_FLAG 0x80000000u
+#define GG_A750_RING_FENCE_INIT      0xdead0000u
+#define GG_A750_RING_EVENT_TS_INIT   0xdead0001u
+#define GG_A750_RING_FENCE_MAGIC     0xa750beefu
+#define GG_A750_RING_EVENT_TS_MAGIC  0xa7500001u
+#define GG_A750_RING_PWRUP_LEN_FLAG  0x80000000u
+#define GG_A750_RING_IB1_FENCE_MAGIC 0xa7501b01u
+#define GG_A750_RING_IB1_MAGIC0      0xcafebabeu
+#define GG_A750_RING_IB1_MAGIC1      0x12345678u
+#define GG_A750_RING_IB1_MAGIC2      0x750a750au
+#define GG_A750_RING_IB1_INIT0       0xdead1b00u
+#define GG_A750_RING_IB1_INIT1       0xdead1b01u
+#define GG_A750_RING_IB1_INIT2       0xdead1b02u
+#define GG_A750_RING_FENCE64_INIT    UINT64_C(0xdead0000dead0000)
 
 enum {
     /* MMIO window identifiers */
@@ -86,18 +95,26 @@ enum {
     GG_A750_RING_IOVA_RB0       = 0x40080000u, /* 32 KiB RW+XN */
     GG_A750_RING_IOVA_FENCE     = 0x40090000u, /* 8 KiB RW+XN (page0=RPTR/fence, page1=pwrup_reglist) */
     GG_A750_RING_IOVA_PWRUP     = 0x40091000u, /* populated 17-entry cpu_gpu_lock */
+    GG_A750_RING_IOVA_IB1       = 0x400a0000u, /* 16 KiB RW+XN G5A IB1 command buffer */
+    GG_A750_RING_IOVA_SCRATCH   = 0x400b0000u, /* 16 KiB RW+XN G5A IB1 target scratch BO */
     GG_A750_RING_MAX_UCODE_BYTES = 0x00040000u,
 
-    /* RB0 geometry & fence/pwrup layout */
+    /* RB0 geometry & fence/pwrup/IB1 layout */
     GG_A750_RING_RB0_BYTES      = 0x00008000u, /* 32 KiB (MSM_GPU_RINGBUFFER_SZ) */
     GG_A750_RING_RB0_DWORDS     = 0x00002000u, /* 8192 dwords */
     GG_A750_RING_FENCE_BYTES    = 0x00002000u, /* 8 KiB mapped (RPTR/fence + pwrup_reglist) */
+    GG_A750_RING_IB1_BYTES      = 0x00004000u, /* 16 KiB mapped IB1 command buffer */
+    GG_A750_RING_SCRATCH_BYTES  = 0x00004000u, /* 16 KiB mapped IB1 scratch target */
     GG_A750_RING_TABLE_MIN_BYTES = 0x00004000u, /* 4 pages (3 required + headroom) */
     GG_A750_RING_OFF_RPTR       = 0x00000000u, /* BR RPTR shadow (written by HW) */
     GG_A750_RING_OFF_BV_RPTR    = 0x00000040u, /* BV RPTR shadow (written by HW) */
-    GG_A750_RING_OFF_FENCE      = 0x00000100u, /* CP_MEM_WRITE target */
+    GG_A750_RING_OFF_FENCE      = 0x00000100u, /* CP_MEM_WRITE 32-bit target */
+    GG_A750_RING_OFF_FENCE64    = 0x00000108u, /* CP_MEM_WRITE 64-bit target (8B aligned) */
     GG_A750_RING_OFF_EVENT_TS   = 0x00000140u, /* CP_EVENT_WRITE7 CACHE_CLEAN target */
     GG_A750_RING_OFF_PWRUP      = 0x00001000u, /* cpu_gpu_lock + 17-entry gen7_pwrup_reglist */
+    GG_A750_RING_IB1_OFF0       = 0x00000000u, /* Scratch target offset 0 (0xCAFEBABE) */
+    GG_A750_RING_IB1_OFF1       = 0x00000040u, /* Scratch target offset 1 (0x12345678) */
+    GG_A750_RING_IB1_OFF2       = 0x00000100u, /* Scratch target offset 2 (0x750A750A) */
 
     /* CB0 SMMU ASID & optional LPAC SID 1 slot used during G4 ring proof */
     GG_A750_RING_CB0_ASID       = 0x00000754u,
@@ -272,7 +289,9 @@ enum {
     GG_A750_RING_ERR_ZAP                = 10,
     GG_A750_RING_ERR_SECVID             = 11,
     GG_A750_RING_ERR_FENCE_TIMEOUT      = 12,
-    GG_A750_RING_ERR_FAULT              = 13
+    GG_A750_RING_ERR_FAULT              = 13,
+    GG_A750_RING_ERR_IB1_SUBMIT         = 14,
+    GG_A750_RING_ERR_IB1_MISMATCH       = 15
 };
 
 struct gg_a750_ring_ops {
@@ -316,6 +335,14 @@ struct gg_a750_ring_config {
     const void *zap_fw;           /* optional: read-only ELF32 metadata validation */
     size_t      zap_fw_bytes;
     uint32_t    allow_direct_secvid_write; /* 0 on retail fused SM8650 */
+    uint32_t    ib1_enable;       /* 0 = G4 RB0 fence only; 1 = G5A CP_INDIRECT_BUFFER proof */
+    void       *ib1_cpu;          /* optional: 16 KiB IB1 command buffer */
+    uint64_t    ib1_pa;
+    size_t      ib1_bytes;
+    void       *scratch_cpu;      /* optional: 16 KiB IB1 target scratch BO */
+    uint64_t    scratch_pa;
+    size_t      scratch_bytes;
+    struct ggu_context *uabi_ctx; /* optional: caller heap-allocated UABI ctx (keeps stack small) */
 };
 
 struct gg_a750_ring_result {
@@ -382,6 +409,15 @@ struct gg_a750_ring_result {
     uint32_t gmu_irq_info;
     uint32_t cp_halted;
     uint32_t rolled_back;
+    uint32_t ib1_enabled;
+    uint32_t ib1_dwords;
+    uint32_t ib1_ring_dwords;
+    uint32_t ib1_w0;
+    uint32_t ib1_w1;
+    uint32_t ib1_w2;
+    uint32_t ib1_ok;
+    uint32_t ib1_fence64_ok;
+    uint64_t ib1_fence64_val;
 };
 
 static inline const char *gg_a750_ring_phase_name(unsigned phase)
@@ -1030,6 +1066,83 @@ static inline int gg_a750_ring_program_protect(const struct gg_a750_ring_ops *op
     return 0;
 }
 
+struct gg_a750_ib1_ring_bridge {
+    const struct gg_a750_ring_ops *ops;
+    struct gg_a750_ring_result    *res;
+};
+
+static inline int gg_a750_ib1_read_rptr(void *cookie, uint32_t *rptr_out)
+{
+    struct gg_a750_ib1_ring_bridge *b = GGU_CAST(struct gg_a750_ib1_ring_bridge *, cookie);
+    if (!b || !b->ops || !b->res || !rptr_out)
+        return 1;
+    if (gg_a750_ring_capture_ao(b->ops, b->res) || !gg_a750_ring_gx_safe(b->res))
+        return 1;
+    return gg_a750_ring_gpu_rd(b->ops, GG_A750_W_CP_RB_RPTR, rptr_out);
+}
+
+static inline int gg_a750_ib1_write_wptr(void *cookie, uint32_t wptr)
+{
+    struct gg_a750_ib1_ring_bridge *b = GGU_CAST(struct gg_a750_ib1_ring_bridge *, cookie);
+    if (!b || !b->ops)
+        return 1;
+    return gg_a750_ring_gpu_wr(b->ops, GG_A750_W_CP_RB_WPTR, wptr);
+}
+
+static inline int gg_a750_ib1_cache_publish(void *cookie, const void *ptr, size_t bytes)
+{
+    struct gg_a750_ib1_ring_bridge *b = GGU_CAST(struct gg_a750_ib1_ring_bridge *, cookie);
+    if (!b || !b->ops || !b->ops->cache_publish)
+        return 0;
+    return b->ops->cache_publish(b->ops->cookie, ptr, bytes);
+}
+
+static inline int gg_a750_ib1_barrier(void *cookie)
+{
+    struct gg_a750_ib1_ring_bridge *b = GGU_CAST(struct gg_a750_ib1_ring_bridge *, cookie);
+    if (!b || !b->ops || !b->ops->barrier)
+        return 1;
+    return b->ops->barrier(b->ops->cookie);
+}
+
+static inline int gg_a750_ib1_delay_us(void *cookie, unsigned us)
+{
+    struct gg_a750_ib1_ring_bridge *b = GGU_CAST(struct gg_a750_ib1_ring_bridge *, cookie);
+    if (!b || !b->ops || !b->ops->delay_us)
+        return 1;
+    return b->ops->delay_us(b->ops->cookie, us);
+}
+
+static inline int gg_a750_ib1_check_fault(void *cookie)
+{
+    struct gg_a750_ib1_ring_bridge *b = GGU_CAST(struct gg_a750_ib1_ring_bridge *, cookie);
+    if (!b || !b->ops || !b->res)
+        return 1;
+    return gg_a750_ring_capture_ao(b->ops, b->res);
+}
+
+static inline int gg_a750_ring_build_ib1_stream(uint32_t *ib1_words, uint32_t cap_dwords,
+                                                uint32_t *dwords_out)
+{
+    uint32_t pos = 0u;
+    if (!ib1_words || !dwords_out || cap_dwords < 16u)
+        return GGU_ERR_INVAL;
+    if (ggu_pm4_emit_nop(ib1_words, cap_dwords, &pos, 1u) != GGU_OK ||
+        ggu_pm4_emit_mem_write32(ib1_words, cap_dwords, &pos,
+                                 (uint64_t)GG_A750_RING_IOVA_SCRATCH + GG_A750_RING_IB1_OFF0,
+                                 GG_A750_RING_IB1_MAGIC0) != GGU_OK ||
+        ggu_pm4_emit_mem_write32(ib1_words, cap_dwords, &pos,
+                                 (uint64_t)GG_A750_RING_IOVA_SCRATCH + GG_A750_RING_IB1_OFF1,
+                                 GG_A750_RING_IB1_MAGIC1) != GGU_OK ||
+        ggu_pm4_emit_mem_write32(ib1_words, cap_dwords, &pos,
+                                 (uint64_t)GG_A750_RING_IOVA_SCRATCH + GG_A750_RING_IB1_OFF2,
+                                 GG_A750_RING_IB1_MAGIC2) != GGU_OK ||
+        ggu_pm4_emit_wait_mem_writes(ib1_words, cap_dwords, &pos) != GGU_OK)
+        return GGU_ERR_NOSPC;
+    *dwords_out = pos;
+    return GGU_OK;
+}
+
 static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
                                    const struct gg_a750_ring_config *cfg,
                                    struct gg_a750_ring_result *res)
@@ -1068,6 +1181,20 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         !cfg->sqe_fw) {
         res->error = GG_A750_RING_ERR_ARG;
         return GG_A750_RING_ERR_ARG;
+    }
+
+    if (cfg->ib1_enable != 0u) {
+        if (!cfg->ib1_cpu || ((uintptr_t)cfg->ib1_cpu & 7u) ||
+            !gg_a750_pa_valid(cfg->ib1_pa) ||
+            cfg->ib1_bytes < (size_t)GG_A750_RING_IB1_BYTES || (cfg->ib1_bytes & 4095u) ||
+            !cfg->scratch_cpu || ((uintptr_t)cfg->scratch_cpu & 7u) ||
+            !gg_a750_pa_valid(cfg->scratch_pa) ||
+            cfg->scratch_bytes < (size_t)GG_A750_RING_SCRATCH_BYTES || (cfg->scratch_bytes & 4095u) ||
+            !cfg->uabi_ctx) {
+            res->error = GG_A750_RING_ERR_ARG;
+            return GG_A750_RING_ERR_ARG;
+        }
+        res->ib1_enabled = 1u;
     }
 
     if (cfg->sqe_fw_bytes <= 4u || ((cfg->sqe_fw_bytes - 4u) & 3u) != 0u) {
@@ -1162,7 +1289,7 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         uint8_t *rb_dst = (uint8_t *)cfg->rb0_cpu;
         uint8_t *fence_dst = (uint8_t *)cfg->fence_cpu;
         ArmSmmu4KConfig sconf;
-        ArmSmmu4KRange ranges[4];
+        ArmSmmu4KRange ranges[6];
         ArmSmmu4KResult sres;
         size_t nranges = 0u;
         ArmSmmu4KStatus st;
@@ -1247,6 +1374,53 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         ranges[nranges].writeback = 0u;
         ranges[nranges].shareability = 2u;
         nranges++;
+
+        if (cfg->ib1_enable != 0u) {
+            uint8_t *ib1_dst = (uint8_t *)cfg->ib1_cpu;
+            uint8_t *scr_dst = (uint8_t *)cfg->scratch_cpu;
+            volatile uint32_t *scr_words = (volatile uint32_t *)cfg->scratch_cpu;
+            uint32_t ib_dw = 0u;
+
+            for (i = 0u; i < (size_t)GG_A750_RING_IB1_BYTES; ++i)
+                ib1_dst[i] = 0u;
+            if (gg_a750_ring_build_ib1_stream((uint32_t *)cfg->ib1_cpu,
+                                              (uint32_t)(GG_A750_RING_IB1_BYTES / 4u),
+                                              &ib_dw) != GGU_OK) {
+                res->error = GG_A750_RING_ERR_IB1_SUBMIT;
+                return GG_A750_RING_ERR_IB1_SUBMIT;
+            }
+            res->ib1_dwords = ib_dw;
+            if (!ops->cache_publish(ops->cookie, cfg->ib1_cpu, GG_A750_RING_IB1_BYTES)) {
+                res->error = GG_A750_RING_ERR_IO;
+                return GG_A750_RING_ERR_IO;
+            }
+
+            for (i = 0u; i < (size_t)GG_A750_RING_SCRATCH_BYTES; ++i)
+                scr_dst[i] = 0u;
+            scr_words[GG_A750_RING_IB1_OFF0 / 4u] = GG_A750_RING_IB1_INIT0;
+            scr_words[GG_A750_RING_IB1_OFF1 / 4u] = GG_A750_RING_IB1_INIT1;
+            scr_words[GG_A750_RING_IB1_OFF2 / 4u] = GG_A750_RING_IB1_INIT2;
+            if (!ops->cache_publish(ops->cookie, cfg->scratch_cpu, GG_A750_RING_SCRATCH_BYTES)) {
+                res->error = GG_A750_RING_ERR_IO;
+                return GG_A750_RING_ERR_IO;
+            }
+
+            ranges[nranges].iova = GG_A750_RING_IOVA_IB1;
+            ranges[nranges].physical = cfg->ib1_pa;
+            ranges[nranges].bytes = GG_A750_RING_IB1_BYTES;
+            ranges[nranges].permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
+            ranges[nranges].writeback = 0u;
+            ranges[nranges].shareability = 2u;
+            nranges++;
+
+            ranges[nranges].iova = GG_A750_RING_IOVA_SCRATCH;
+            ranges[nranges].physical = cfg->scratch_pa;
+            ranges[nranges].bytes = GG_A750_RING_SCRATCH_BYTES;
+            ranges[nranges].permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
+            ranges[nranges].writeback = 0u;
+            ranges[nranges].shareability = 2u;
+            nranges++;
+        }
 
         for (i = 0u; i < cfg->table_bytes; ++i)
             ((uint8_t *)cfg->table_cpu)[i] = 0u;
@@ -1568,12 +1742,112 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         res->zap_mode = GG_A750_RING_ZAP_SKIPPED;
     }
 
-    /* Phase 7: Submit PM4 Type-7 hardware fence proof stream on RB0
-     *   CP_NOP(1) -> CP_MEM_WRITE(fence_iova, 0xA750BEEF) -> CP_WAIT_MEM_WRITES ->
-     *   CP_THREAD_CONTROL(BR) -> CP_EVENT_WRITE7(CACHE_CLEAN|WRITE_EN, ts_iova, 0xA7500001) ->
-     *   CP_WAIT_MEM_WRITES */
+    /* Phase 7: Submit PM4 Type-7 hardware proof stream on RB0.
+     *   G4 (ib1_enable==0): direct RB0 CP_MEM_WRITE(0xA750BEEF) + CP_EVENT_WRITE7(0xA7500001).
+     *   G5A (ib1_enable!=0): Wave 9C ggu_submit_ib() emitting CP_INDIRECT_BUFFER(0x400a0000) +
+     *     CP_WAIT_FOR_IDLE + CP_MEM_WRITE32/64(0xA7501B01) + CP_WAIT_MEM_WRITES. */
     res->phase = GG_A750_RING_PH_FENCE_SUBMIT;
-    {
+    if (cfg->ib1_enable != 0u) {
+        uint32_t br_cmds[2];
+        struct ggu_gem_new_req nreq;
+        struct ggu_gem_new_rsp ib_bo, scr_bo;
+        struct ggu_ring_state ggu_ring;
+        struct ggu_ring_ops ggu_rops;
+        struct gg_a750_ib1_ring_bridge bridge;
+        struct ggu_submit_ib_req sub_req;
+        struct ggu_submit_ib_rsp sub_rsp;
+        volatile uint64_t *fence64_cpu =
+            (volatile uint64_t *)cfg->fence_cpu + (GG_A750_RING_OFF_FENCE64 / 8u);
+        int urc;
+
+        /* Select BR thread explicitly (matching live-verified G4 & Linux a7xx_submit) */
+        br_cmds[0] = gg_a750_pm4_pkt7(GG_PM4_CP_THREAD_CONTROL, 1u);
+        br_cmds[1] = (uint32_t)GG_PM4_THREAD_BR;
+        (void)gg_a750_ring_emit((uint32_t *)cfg->rb0_cpu, &wptr, br_cmds, 2u);
+
+        urc = ggu_ctx_init(cfg->uabi_ctx, 1u, (uint64_t)GG_A750_RING_IOVA_SQE,
+                           UINT64_C(0x00200000), GGU_PAGE_SIZE);
+        if (urc != GGU_OK) {
+            res->sub_error = urc;
+            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IB1_SUBMIT,
+                                         cp_unhalted, keepalive_set);
+        }
+
+        ggu_zero_mem(&nreq, sizeof(nreq));
+        nreq.size = GG_A750_RING_IB1_BYTES;
+        nreq.fixed_iova = GG_A750_RING_IOVA_IB1;
+        nreq.flags = GGU_BO_WC | GGU_BO_MAP_FIXED;
+        urc = ggu_gem_new(cfg->uabi_ctx, GGU_NULL, &nreq, &ib_bo);
+        if (urc == GGU_OK) {
+            ggu_zero_mem(&nreq, sizeof(nreq));
+            nreq.size = GG_A750_RING_SCRATCH_BYTES;
+            nreq.fixed_iova = GG_A750_RING_IOVA_SCRATCH;
+            nreq.flags = GGU_BO_WC | GGU_BO_MAP_FIXED;
+            urc = ggu_gem_new(cfg->uabi_ctx, GGU_NULL, &nreq, &scr_bo);
+        }
+        if (urc == GGU_OK) {
+            urc = ggu_ring_init(&ggu_ring, (uint32_t *)cfg->rb0_cpu,
+                                GG_A750_RING_RB0_DWORDS,
+                                &fence_words[GG_A750_RING_OFF_FENCE / 4u],
+                                (uint64_t)GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_FENCE,
+                                fence64_cpu,
+                                (uint64_t)GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_FENCE64);
+        }
+        if (urc != GGU_OK) {
+            (void)ggu_ctx_teardown(cfg->uabi_ctx, GGU_NULL, GGU_NULL);
+            res->sub_error = urc;
+            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IB1_SUBMIT,
+                                         cp_unhalted, keepalive_set);
+        }
+
+        /* Re-seed fence sentinels after ggu_ring_init zeroed them & sync RB0 pointers */
+        fence_words[GG_A750_RING_OFF_FENCE / 4u] = GG_A750_RING_FENCE_INIT;
+        *fence64_cpu = GG_A750_RING_FENCE64_INIT;
+        if (!ops->cache_publish(ops->cookie, cfg->fence_cpu, GG_A750_RING_FENCE_BYTES)) {
+            (void)ggu_ctx_teardown(cfg->uabi_ctx, GGU_NULL, GGU_NULL);
+            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO,
+                                         cp_unhalted, keepalive_set);
+        }
+
+        ggu_ring.wptr = wptr;
+        ggu_ring.rptr_cached = wptr;
+        ggu_ring.next_seq64 = (uint64_t)GG_A750_RING_IB1_FENCE_MAGIC;
+
+        bridge.ops = ops;
+        bridge.res = res;
+        ggu_zero_mem(&ggu_rops, sizeof(ggu_rops));
+        ggu_rops.cookie = &bridge;
+        ggu_rops.read_rptr = gg_a750_ib1_read_rptr;
+        ggu_rops.write_wptr = gg_a750_ib1_write_wptr;
+        ggu_rops.cache_publish = gg_a750_ib1_cache_publish;
+        ggu_rops.barrier = gg_a750_ib1_barrier;
+        ggu_rops.delay_us = gg_a750_ib1_delay_us;
+        ggu_rops.check_fault = gg_a750_ib1_check_fault;
+
+        ggu_zero_mem(&sub_req, sizeof(sub_req));
+        sub_req.nr_ibs = 1u;
+        sub_req.flags = GGU_SUBMIT_FLAG_WAIT_IDLE;
+        sub_req.ibs[0].iova = GG_A750_RING_IOVA_IB1;
+        sub_req.ibs[0].bo_handle = ib_bo.handle;
+        sub_req.ibs[0].dwords = res->ib1_dwords;
+        sub_req.ibs[0].offset_bytes = 0u;
+        sub_req.ibs[0].flags = 0u;
+
+        gg_a750_ring_ckpt(ops, "ib1_submit", wptr, GG_A750_RING_IOVA_IB1);
+        urc = ggu_submit_ib(cfg->uabi_ctx, &ggu_ring, &ggu_rops, &sub_req, &sub_rsp);
+        (void)ggu_ctx_teardown(cfg->uabi_ctx, GGU_NULL, GGU_NULL);
+        if (urc != GGU_OK) {
+            res->sub_error = urc;
+            return gg_a750_ring_rollback(ops, cfg, res,
+                                         urc == GGU_ERR_FAULT ? GG_A750_RING_ERR_FAULT :
+                                         urc == GGU_ERR_IO ? GG_A750_RING_ERR_IO :
+                                         GG_A750_RING_ERR_IB1_SUBMIT,
+                                         cp_unhalted, keepalive_set);
+        }
+        wptr = sub_rsp.wptr_after;
+        res->wptr_submitted = wptr;
+        res->ib1_ring_dwords = sub_rsp.ring_dwords;
+    } else {
         uint32_t cmds[15];
         uint32_t fence_lo = (uint32_t)GG_A750_RING_IOVA_FENCE + (uint32_t)GG_A750_RING_OFF_FENCE;
         uint32_t ts_lo = (uint32_t)GG_A750_RING_IOVA_FENCE + (uint32_t)GG_A750_RING_OFF_EVENT_TS;
@@ -1605,79 +1879,109 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
             return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
     }
 
-    /* Phase 8: Bounded AO-first poll for RB0 RPTR == WPTR, fence == 0xA750BEEF, and GPU idle */
+    /* Phase 8: Bounded AO-first poll for RB0 RPTR == WPTR, expected fence, and GPU idle */
     res->phase = GG_A750_RING_PH_FENCE_WAIT;
     gg_a750_ring_ckpt(ops, "wptr_written", wptr, res->phase);
     fence_words = (volatile uint32_t *)cfg->fence_cpu;
-    for (i = 0u; i < (size_t)GG_A750_RING_POLL_FENCE_ITERS; ++i) {
-        uint32_t rptr = 0u, sqe_pc = 0u;
-        uint32_t fval, tsval, rsh, bvrsh;
-        int is_ckpt = (i == 10u || i == 500u || i == 2500u);
-        int allow_gx = (i >= 10u);
+    {
+        uint32_t expected_fence = cfg->ib1_enable ? (uint32_t)GG_A750_RING_IB1_FENCE_MAGIC
+                                                  : (uint32_t)GG_A750_RING_FENCE_MAGIC;
+        volatile uint64_t *fence64_cpu =
+            (volatile uint64_t *)cfg->fence_cpu + (GG_A750_RING_OFF_FENCE64 / 8u);
+        for (i = 0u; i < (size_t)GG_A750_RING_POLL_FENCE_ITERS; ++i) {
+            uint32_t rptr = 0u, sqe_pc = 0u;
+            uint32_t fval, tsval, rsh, bvrsh;
+            uint64_t f64 = 0u;
+            int is_ckpt = (i == 10u || i == 500u || i == 2500u);
+            int allow_gx = (i >= 10u);
 
-        if (gg_a750_ring_capture_ao(ops, res)) {
-            rsh = fence_words[GG_A750_RING_OFF_RPTR / 4u];
-            res->rptr_shadow = rsh;
-            gg_a750_ring_emit_ao_diag(ops, res, "fence_flt_ao", "fence_flt_gmu", rsh);
-            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_FAULT, cp_unhalted, keepalive_set);
-        }
-
-        if (ops->barrier(ops->cookie))
-            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
-
-        rsh = fence_words[GG_A750_RING_OFF_RPTR / 4u];
-        bvrsh = fence_words[GG_A750_RING_OFF_BV_RPTR / 4u];
-        fval = fence_words[GG_A750_RING_OFF_FENCE / 4u];
-        tsval = fence_words[GG_A750_RING_OFF_EVENT_TS / 4u];
-
-        res->rptr_shadow = rsh;
-        res->bv_rptr_shadow = bvrsh;
-        res->fence_val = fval;
-        res->event_ts_val = tsval;
-
-        if (fval == (uint32_t)GG_A750_RING_FENCE_MAGIC &&
-            (res->gmu_ao_busy & (uint32_t)GG_A750_RING_GPU_BUSY_BIT) == 0u)
-            allow_gx = 1;
-
-        if (is_ckpt) {
-            const char *ao_tag = (i == 10u) ? "fence_ao_1ms" :
-                                 (i == 500u) ? "fence_ao_50ms" : "fence_ao_250ms";
-            const char *gmu_tag = (i == 10u) ? "fence_gmu_1ms" :
-                                  (i == 500u) ? "fence_gmu_50ms" : "fence_gmu_250ms";
-            gg_a750_ring_emit_ao_diag(ops, res, ao_tag, gmu_tag, rsh);
-        }
-
-        if (allow_gx && gg_a750_ring_gx_safe(res)) {
-            if (gg_a750_ring_check_faults(ops, res, 1))
+            if (gg_a750_ring_capture_ao(ops, res)) {
+                rsh = fence_words[GG_A750_RING_OFF_RPTR / 4u];
+                res->rptr_shadow = rsh;
+                gg_a750_ring_emit_ao_diag(ops, res, "fence_flt_ao", "fence_flt_gmu", rsh);
                 return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_FAULT, cp_unhalted, keepalive_set);
-            if (gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_RB_RPTR, &rptr))
+            }
+
+            if (ops->barrier(ops->cookie))
                 return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
-            res->rptr_observed = rptr;
+
+            rsh = fence_words[GG_A750_RING_OFF_RPTR / 4u];
+            bvrsh = fence_words[GG_A750_RING_OFF_BV_RPTR / 4u];
+            fval = fence_words[GG_A750_RING_OFF_FENCE / 4u];
+            tsval = fence_words[GG_A750_RING_OFF_EVENT_TS / 4u];
+            if (cfg->ib1_enable != 0u)
+                f64 = *fence64_cpu;
+
+            res->rptr_shadow = rsh;
+            res->bv_rptr_shadow = bvrsh;
+            res->fence_val = fval;
+            res->event_ts_val = tsval;
+            if (cfg->ib1_enable != 0u)
+                res->ib1_fence64_val = f64;
+
+            if (fval == expected_fence &&
+                (res->gmu_ao_busy & (uint32_t)GG_A750_RING_GPU_BUSY_BIT) == 0u)
+                allow_gx = 1;
+
             if (is_ckpt) {
-                const char *gx_tag = (i == 10u) ? "fence_gx_1ms" :
-                                     (i == 500u) ? "fence_gx_50ms" : "fence_gx_250ms";
-                if (gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_SQE_STAT_ADDR, 0u) == 0 &&
-                    ops->barrier(ops->cookie) == 0 &&
-                    gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_SQE_STAT_DATA, &sqe_pc) == 0)
-                    res->cp_sqe_pc = sqe_pc;
-                gg_a750_ring_ckpt(ops, gx_tag, rptr, fval);
+                const char *ao_tag = (i == 10u) ? "fence_ao_1ms" :
+                                     (i == 500u) ? "fence_ao_50ms" : "fence_ao_250ms";
+                const char *gmu_tag = (i == 10u) ? "fence_gmu_1ms" :
+                                      (i == 500u) ? "fence_gmu_50ms" : "fence_gmu_250ms";
+                gg_a750_ring_emit_ao_diag(ops, res, ao_tag, gmu_tag, rsh);
             }
-            if (rptr == wptr && fval == (uint32_t)GG_A750_RING_FENCE_MAGIC &&
-                (res->gmu_ao_busy & (uint32_t)GG_A750_RING_GPU_BUSY_BIT) == 0u) {
-                res->fence_ok = 1u;
-                res->event_ts_ok = (tsval == (uint32_t)GG_A750_RING_EVENT_TS_MAGIC) ? 1u : 0u;
-                res->rptr_shadow_ok = (rsh == wptr) ? 1u : 0u;
-                break;
+
+            if (allow_gx && gg_a750_ring_gx_safe(res)) {
+                if (gg_a750_ring_check_faults(ops, res, 1))
+                    return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_FAULT, cp_unhalted, keepalive_set);
+                if (gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_RB_RPTR, &rptr))
+                    return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+                res->rptr_observed = rptr;
+                if (is_ckpt) {
+                    const char *gx_tag = (i == 10u) ? "fence_gx_1ms" :
+                                         (i == 500u) ? "fence_gx_50ms" : "fence_gx_250ms";
+                    if (gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_SQE_STAT_ADDR, 0u) == 0 &&
+                        ops->barrier(ops->cookie) == 0 &&
+                        gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_SQE_STAT_DATA, &sqe_pc) == 0)
+                        res->cp_sqe_pc = sqe_pc;
+                    gg_a750_ring_ckpt(ops, gx_tag, rptr, fval);
+                }
+                if (rptr == wptr && fval == expected_fence &&
+                    (!cfg->ib1_enable || f64 == (uint64_t)GG_A750_RING_IB1_FENCE_MAGIC) &&
+                    (res->gmu_ao_busy & (uint32_t)GG_A750_RING_GPU_BUSY_BIT) == 0u) {
+                    res->fence_ok = 1u;
+                    if (cfg->ib1_enable != 0u)
+                        res->ib1_fence64_ok = (f64 == (uint64_t)GG_A750_RING_IB1_FENCE_MAGIC) ? 1u : 0u;
+                    else
+                        res->event_ts_ok = (tsval == (uint32_t)GG_A750_RING_EVENT_TS_MAGIC) ? 1u : 0u;
+                    res->rptr_shadow_ok = (rsh == wptr) ? 1u : 0u;
+                    break;
+                }
             }
+            if (i + 1u < (size_t)GG_A750_RING_POLL_FENCE_ITERS && ops->delay_us(ops->cookie, 100u))
+                return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
         }
-        if (i + 1u < (size_t)GG_A750_RING_POLL_FENCE_ITERS && ops->delay_us(ops->cookie, 100u))
-            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
     }
 
     if (!res->fence_ok)
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_FENCE_TIMEOUT, cp_unhalted, keepalive_set);
 
     gg_a750_ring_ckpt(ops, "fence_done", res->rptr_observed, res->fence_val);
+
+    if (cfg->ib1_enable != 0u) {
+        volatile uint32_t *scr_words = (volatile uint32_t *)cfg->scratch_cpu;
+        if (ops->barrier(ops->cookie))
+            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IO, cp_unhalted, keepalive_set);
+        res->ib1_w0 = scr_words[GG_A750_RING_IB1_OFF0 / 4u];
+        res->ib1_w1 = scr_words[GG_A750_RING_IB1_OFF1 / 4u];
+        res->ib1_w2 = scr_words[GG_A750_RING_IB1_OFF2 / 4u];
+        res->ib1_ok = (res->ib1_w0 == GG_A750_RING_IB1_MAGIC0 &&
+                       res->ib1_w1 == GG_A750_RING_IB1_MAGIC1 &&
+                       res->ib1_w2 == GG_A750_RING_IB1_MAGIC2) ? 1u : 0u;
+        gg_a750_ring_ckpt(ops, "ib1_done", res->ib1_w0, res->ib1_w2);
+        if (!res->ib1_ok || !res->ib1_fence64_ok)
+            return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_IB1_MISMATCH, cp_unhalted, keepalive_set);
+    }
 
     /* Phase 9: Snapshot final healthy telemetry, cleanly halt CP & restore CB0 */
     gg_a750_ring_snapshot(ops, res);

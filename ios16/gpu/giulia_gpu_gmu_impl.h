@@ -759,6 +759,7 @@ int GiuliaGPU::a750StartCommand()
     if(res->smmu_active)smmuActive=true;
     if(rc==GG_A750_OK) {
         gmuActive=true;
+        hardwareReady=true;
         gmuState.loaded=1;
         gmuState.reset_released=1;
         gmuState.fw_ready=1;
@@ -767,6 +768,7 @@ int GiuliaGPU::a750StartCommand()
         gmuStartCalls++;
     } else if(res->rolled_back || res->phase>=(uint32_t)GG_A750_PH_CM3_START) {
         gmuFaulted=true;
+        hardwareReady=false;
     }
 
     IOLog("GIULIA GPU A750: clock switched=%u pll1=%#x->%#x rcg_cfg=%#x->%#x\n",
@@ -1155,8 +1157,10 @@ int GiuliaGPU::a750RingCommand()
         OSSafeReleaseNULL(tblMem);
     }
 
-    if(rc!=GG_A750_RING_OK && (res->rolled_back || res->phase>=(uint32_t)GG_A750_RING_PH_CP_SETUP))
+    if(rc!=GG_A750_RING_OK && (res->rolled_back || res->phase>=(uint32_t)GG_A750_RING_PH_CP_SETUP)) {
         gmuFaulted=true;
+        hardwareReady=false;
+    }
 
     IOLog("GIULIA GPU A750 RING: map cb0=%u restored=%u tbl=%u leaf=%u sqe=%u aqe=%u sctlr=%#x lpac=%u\n",
         (unsigned)res->cb0_switched,(unsigned)res->cb0_restored,
@@ -1189,6 +1193,208 @@ int GiuliaGPU::a750RingCommand()
         res->error,res->sub_error,(unsigned)res->cp_halted,(unsigned)res->rolled_back,
         (unsigned)res->fence_ok);
 
+    IOFree(res,sizeof(*res));
+    return rc==GG_A750_RING_OK?0:1;
+}
+
+/* Explicit opt-in COM7 command `gpu.a750.ib1`: Milestone G5A hardware IB1 proof.
+ * Double-gated on giulia_debug=1, mode>=3, firmware_power_prepared==1,
+ * gmuActive==1, smmuActive==1, and !gmuFaulted. Uses live-verified G4
+ * CP_ME_INIT + ZAP PAS 13 bring-up and Wave 9C ggu_submit_ib() to execute
+ * a real CP_INDIRECT_BUFFER (0x3f) at 0x400a0000 writing 3 magic dwords to
+ * scratch BO 0x400b0000 over CB0 SMMU LPAE tables. Zero automatic boot writes. */
+int GiuliaGPU::a750Ib1Command()
+{
+    int debug=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 IB1: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!hostPrepared || !firmwareVerified || !firmwareMap || !gpuTableMemory || !gpuRoot ||
+       mode<3 || firmwarePowerState!=GGPH_PREPARED) {
+        IOLog("GIULIA GPU A750 IB1: rejected reason=power-or-host-not-prepared mode=%u prep=%u host=%u fw=%u\n",
+            mode,(unsigned)(firmwarePowerState==GGPH_PREPARED),(unsigned)hostPrepared,(unsigned)firmwareVerified);
+        return 1;
+    }
+    if(!gmuActive || !smmuActive || gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750 IB1: rejected reason=gmu-or-smmu-not-ready gmu=%u smmu=%u flt=%u psn=%u\n",
+            (unsigned)gmuActive,(unsigned)smmuActive,(unsigned)gmuFaulted,(unsigned)platformPoisoned);
+        return 1;
+    }
+
+    a750RingCheckpoint(NULL,"ib1_enter",mode,(uint32_t)(gpuRoot&0xffffffffu));
+
+    struct gg_pack pack;
+    if(!gg_pack_open((const void *)(uintptr_t)firmwareMap->getVirtualAddress(),GG_FIRMWARE_PACK_BYTES,&pack) ||
+       pack.asset[GG_ASSET_SQE].size<=4u || pack.asset[GG_ASSET_AQE].size<=4u) {
+        IOLog("GIULIA GPU A750 IB1: result=fail phase=preflight err=3 sub=0 halt=0 rb=0 fence_ok=0 ib1_ok=0 acceleration=0\n");
+        return 1;
+    }
+
+    size_t sqeAlloc=((pack.asset[GG_ASSET_SQE].size-4u)+0x3fffu)&~(size_t)0x3fffu;
+    size_t aqeAlloc=((pack.asset[GG_ASSET_AQE].size-4u)+0x3fffu)&~(size_t)0x3fffu;
+    if(!sqeAlloc || sqeAlloc>(size_t)GG_A750_RING_MAX_UCODE_BYTES ||
+       !aqeAlloc || aqeAlloc>(size_t)GG_A750_RING_MAX_UCODE_BYTES) {
+        IOLog("GIULIA GPU A750 IB1: result=fail phase=preflight err=3 sub=1 halt=0 rb=0 fence_ok=0 ib1_ok=0 acceleration=0\n");
+        return 1;
+    }
+
+    IOBufferMemoryDescriptor *tblMem=gpuAllocateHostMemory(GG_A750_RING_TABLE_MIN_BYTES,true);
+    IOBufferMemoryDescriptor *sqeMem=gpuAllocateHostMemory(sqeAlloc,true);
+    IOBufferMemoryDescriptor *aqeMem=gpuAllocateHostMemory(aqeAlloc,true);
+    IOBufferMemoryDescriptor *rb0Mem=gpuAllocateHostMemory(GG_A750_RING_RB0_BYTES,true);
+    IOBufferMemoryDescriptor *fncMem=gpuAllocateHostMemory(0x4000u,true);
+    IOBufferMemoryDescriptor *ib1Mem=gpuAllocateHostMemory(GG_A750_RING_IB1_BYTES,true);
+    IOBufferMemoryDescriptor *scrMem=gpuAllocateHostMemory(GG_A750_RING_SCRATCH_BYTES,true);
+    struct gg_a750_ring_result *res=(struct gg_a750_ring_result *)IOMalloc(sizeof(*res));
+    struct ggu_context *uabiCtx=(struct ggu_context *)IOMalloc(sizeof(*uabiCtx));
+
+    IOByteCount tblSpan=0,sqeSpan=0,aqeSpan=0,rb0Span=0,fncSpan=0,ib1Span=0,scrSpan=0;
+    uint64_t tblPA=tblMem?tblMem->getPhysicalSegment(0,&tblSpan,kIOMemoryMapperNone):0;
+    uint64_t sqePA=sqeMem?sqeMem->getPhysicalSegment(0,&sqeSpan,kIOMemoryMapperNone):0;
+    uint64_t aqePA=aqeMem?aqeMem->getPhysicalSegment(0,&aqeSpan,kIOMemoryMapperNone):0;
+    uint64_t rb0PA=rb0Mem?rb0Mem->getPhysicalSegment(0,&rb0Span,kIOMemoryMapperNone):0;
+    uint64_t fncPA=fncMem?fncMem->getPhysicalSegment(0,&fncSpan,kIOMemoryMapperNone):0;
+    uint64_t ib1PA=ib1Mem?ib1Mem->getPhysicalSegment(0,&ib1Span,kIOMemoryMapperNone):0;
+    uint64_t scrPA=scrMem?scrMem->getPhysicalSegment(0,&scrSpan,kIOMemoryMapperNone):0;
+    void *tblCpu=tblMem?tblMem->getBytesNoCopy():NULL;
+    void *sqeCpu=sqeMem?sqeMem->getBytesNoCopy():NULL;
+    void *aqeCpu=aqeMem?aqeMem->getBytesNoCopy():NULL;
+    void *rb0Cpu=rb0Mem?rb0Mem->getBytesNoCopy():NULL;
+    void *fncCpu=fncMem?fncMem->getBytesNoCopy():NULL;
+    void *ib1Cpu=ib1Mem?ib1Mem->getBytesNoCopy():NULL;
+    void *scrCpu=scrMem?scrMem->getBytesNoCopy():NULL;
+
+    if(!res || !uabiCtx || !tblMem || !sqeMem || !aqeMem || !rb0Mem || !fncMem || !ib1Mem || !scrMem ||
+       !gpuHostRangeValid(tblCpu,tblPA,tblSpan,GG_A750_RING_TABLE_MIN_BYTES) ||
+       !gpuHostRangeValid(sqeCpu,sqePA,sqeSpan,sqeAlloc) ||
+       !gpuHostRangeValid(aqeCpu,aqePA,aqeSpan,aqeAlloc) ||
+       !gpuHostRangeValid(rb0Cpu,rb0PA,rb0Span,GG_A750_RING_RB0_BYTES) ||
+       !gpuHostRangeValid(fncCpu,fncPA,fncSpan,0x4000u) ||
+       !gpuHostRangeValid(ib1Cpu,ib1PA,ib1Span,GG_A750_RING_IB1_BYTES) ||
+       !gpuHostRangeValid(scrCpu,scrPA,scrSpan,GG_A750_RING_SCRATCH_BYTES)) {
+        IOLog("GIULIA GPU A750 IB1: result=fail phase=preflight err=5 sub=0 halt=0 rb=0 fence_ok=0 ib1_ok=0 acceleration=0\n");
+        if(uabiCtx)IOFree(uabiCtx,sizeof(*uabiCtx));
+        if(res)IOFree(res,sizeof(*res));
+        OSSafeReleaseNULL(scrMem);
+        OSSafeReleaseNULL(ib1Mem);
+        OSSafeReleaseNULL(fncMem);
+        OSSafeReleaseNULL(rb0Mem);
+        OSSafeReleaseNULL(aqeMem);
+        OSSafeReleaseNULL(sqeMem);
+        OSSafeReleaseNULL(tblMem);
+        return 1;
+    }
+
+    a750RingCheckpoint(NULL,"ib1_alloc_ok",(uint32_t)(ib1PA&0xffffffffu),(uint32_t)(scrPA&0xffffffffu));
+
+    if(!manualMemoryPinned) {
+        manualMemoryPinned=true;
+        retain();
+    }
+
+    struct gg_a750_ring_io_ctx ctx;
+    memset(&ctx,0,sizeof(ctx));
+    ctx.self=this;
+    ctx.zapFw=pack.asset[GG_ASSET_ZAP].data;
+    ctx.zapFwBytes=pack.asset[GG_ASSET_ZAP].size;
+
+    struct gg_a750_ring_ops ops;
+    memset(&ops,0,sizeof(ops));
+    ops.cookie=&ctx;
+    ops.read32=a750RingRead32;
+    ops.write32=a750RingWrite32;
+    ops.read64=a750RingRead64;
+    ops.write64=a750RingWrite64;
+    ops.barrier=a750Barrier;
+    ops.delay_us=a750DelayUs;
+    ops.cache_publish=a750CachePublish;
+    ops.zap_load=a750RingZapLoad;
+    ops.smmu_aperture=a750RingSmmuAperture;
+    ops.checkpoint=a750RingCheckpoint;
+
+    struct gg_a750_ring_config cfg;
+    memset(&cfg,0,sizeof(cfg));
+    cfg.prev_gpu_root_pa=gpuRoot;
+    cfg.table_cpu=tblCpu;
+    cfg.table_pa=tblPA;
+    cfg.table_bytes=GG_A750_RING_TABLE_MIN_BYTES;
+    cfg.sqe_cpu=sqeCpu;
+    cfg.sqe_pa=sqePA;
+    cfg.sqe_buf_bytes=sqeAlloc;
+    cfg.aqe_cpu=aqeCpu;
+    cfg.aqe_pa=aqePA;
+    cfg.aqe_buf_bytes=aqeAlloc;
+    cfg.rb0_cpu=rb0Cpu;
+    cfg.rb0_pa=rb0PA;
+    cfg.rb0_bytes=GG_A750_RING_RB0_BYTES;
+    cfg.fence_cpu=fncCpu;
+    cfg.fence_pa=fncPA;
+    cfg.fence_bytes=0x4000u;
+    cfg.sqe_fw=pack.asset[GG_ASSET_SQE].data;
+    cfg.sqe_fw_bytes=pack.asset[GG_ASSET_SQE].size;
+    cfg.aqe_fw=pack.asset[GG_ASSET_AQE].data;
+    cfg.aqe_fw_bytes=pack.asset[GG_ASSET_AQE].size;
+    cfg.zap_fw=pack.asset[GG_ASSET_ZAP].data;
+    cfg.zap_fw_bytes=pack.asset[GG_ASSET_ZAP].size;
+    cfg.allow_direct_secvid_write=0u;
+    cfg.ib1_enable=1u;
+    cfg.ib1_cpu=ib1Cpu;
+    cfg.ib1_pa=ib1PA;
+    cfg.ib1_bytes=GG_A750_RING_IB1_BYTES;
+    cfg.scratch_cpu=scrCpu;
+    cfg.scratch_pa=scrPA;
+    cfg.scratch_bytes=GG_A750_RING_SCRATCH_BYTES;
+    cfg.uabi_ctx=uabiCtx;
+
+    gmuProbeBarrier();
+    int rc=gg_a750_ring_run(&ops,&cfg,res);
+
+    for(unsigned w=0u;w<(unsigned)GG_A750_RING_WINDOWS;++w) {
+        OSSafeReleaseNULL(ctx.map[w]);
+        OSSafeReleaseNULL(ctx.mem[w]);
+    }
+    if(!res->cb0_switched || res->cb0_restored) {
+        OSSafeReleaseNULL(scrMem);
+        OSSafeReleaseNULL(ib1Mem);
+        OSSafeReleaseNULL(fncMem);
+        OSSafeReleaseNULL(rb0Mem);
+        OSSafeReleaseNULL(aqeMem);
+        OSSafeReleaseNULL(sqeMem);
+        OSSafeReleaseNULL(tblMem);
+    }
+
+    if(rc!=GG_A750_RING_OK && (res->rolled_back || res->phase>=(uint32_t)GG_A750_RING_PH_CP_SETUP)) {
+        gmuFaulted=true;
+        hardwareReady=false;
+    }
+
+    IOLog("GIULIA GPU A750 IB1: map cb0=%u restored=%u tbl=%u leaf=%u ib1=0x400a0000 scr=0x400b0000 lpac=%u\n",
+        (unsigned)res->cb0_switched,(unsigned)res->cb0_restored,
+        (unsigned)res->table_pages,(unsigned)res->leaf_pages,
+        (unsigned)res->lpac_sid_routed);
+    IOLog("GIULIA GPU A750 IB1: rb0 wptr=%u rptr=%u sh=%u ib_dw=%u rb_dw=%u fence=%#x(ok=%u) f64=%#llx(ok=%u)\n",
+        (unsigned)res->wptr_submitted,(unsigned)res->rptr_observed,(unsigned)res->rptr_shadow,
+        (unsigned)res->ib1_dwords,(unsigned)res->ib1_ring_dwords,
+        (unsigned)res->fence_val,(unsigned)res->fence_ok,
+        (unsigned long long)res->ib1_fence64_val,(unsigned)res->ib1_fence64_ok);
+    IOLog("GIULIA GPU A750 IB1: scratch w0=%#x w1=%#x w2=%#x ib1_ok=%u zap=%u/%u/%u secvid=%#x->%#x\n",
+        (unsigned)res->ib1_w0,(unsigned)res->ib1_w1,(unsigned)res->ib1_w2,
+        (unsigned)res->ib1_ok,(unsigned)res->zap_plan_valid,(unsigned)res->zap_mode,
+        (unsigned)res->zap_authenticated,(unsigned)res->secvid_trust_before,
+        (unsigned)res->secvid_trust_after);
+    IOLog("GIULIA GPU A750 IB1: status rbbm=%#x->%#x irq=%#x cp=%#x smmu=%#x cb0=%#x far=%#llx pc=%#x\n",
+        (unsigned)res->rbbm_status_before,(unsigned)res->rbbm_status_after,
+        (unsigned)res->rbbm_int_0_status,(unsigned)res->cp_int_status,
+        (unsigned)res->smmu_gfsr,(unsigned)res->cb0_fsr,
+        (unsigned long long)res->cb0_far,(unsigned)res->cp_sqe_pc);
+    IOLog("GIULIA GPU A750 IB1: result=%s phase=%s err=%d sub=%d halt=%u rb=%u fence_ok=%u ib1_ok=%u acceleration=0\n",
+        rc==GG_A750_RING_OK?"ok":"fail",gg_a750_ring_phase_name(res->phase),
+        res->error,res->sub_error,(unsigned)res->cp_halted,(unsigned)res->rolled_back,
+        (unsigned)res->fence_ok,(unsigned)res->ib1_ok);
+
+    IOFree(uabiCtx,sizeof(*uabiCtx));
     IOFree(res,sizeof(*res));
     return rc==GG_A750_RING_OK?0:1;
 }

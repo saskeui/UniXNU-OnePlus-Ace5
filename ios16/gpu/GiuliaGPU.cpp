@@ -9,6 +9,7 @@
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -44,6 +45,9 @@ extern "C" { extern unsigned long gPhysBase, gPhysSize, gVirtBase; }
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
 #include "giulia_gpu_a750_ring.h"
+#include "giulia_gpu_uabi.h"
+#include "giulia_gpu_submit.h"
+#include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "../platform/giulia_platform_power.h"
 #include "giulia_gpu_gunyah_boot.h"
@@ -238,8 +242,9 @@ class GiuliaGPU : public IOService {
     struct gg_gmu_state gmuState;
     IOMemoryDescriptor *gmuMemory;
     IOMemoryMap *gmuMap;
-    bool gmuWindowMapped,gmuActive,gmuFaulted,smmuActive;
+    bool gmuWindowMapped,gmuActive,gmuFaulted,smmuActive,hardwareReady;
     unsigned gmuLoadCalls,gmuStartCalls,smmuAsid,smmuBank,smmuSlot;
+    uint32_t nextUserClientId;
     bool gmuEnsureWindow();
     struct ggb_config gmuConfigValues();
     struct gg_gmu_ops gmuOps();
@@ -249,6 +254,7 @@ class GiuliaGPU : public IOService {
     int gmuProbeCommand();
     int a750StartCommand();
     int a750RingCommand();
+    int a750Ib1Command();
     static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
     static int gmuProbeDelay(void *,unsigned);
     static int a750Read32(void *,unsigned,uint32_t,uint32_t *);
@@ -296,6 +302,13 @@ public:
     bool start(IOService *) override;
     void stop(IOService *) override;
     void free() override;
+    using IOService::newUserClient;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override;
+    bool isHardwareReady() const;
+    uint32_t allocUserContextId();
+    int uabiReadTimestamp(uint64_t *ts_out);
+    int uabiValidateHwFenceEpoch(uint64_t epoch, uint32_t queue_index);
 };
 static_assert(sizeof(GiuliaGPU) <= 16384u, "GiuliaGPU exceeds XNU 16 KiB KALLOC_TYPE_SIZE_CHECK");
 OSDefineMetaClassAndStructors(GiuliaGPU, IOService)
@@ -328,8 +341,9 @@ bool GiuliaGPU::init(OSDictionary *dictionary)
     shareControl=NULL;shareControlCPU=NULL;shareControlPA=0;shareControlReady=false;
     bzero(&gmuState,sizeof(gmuState));
     gmuMemory=NULL;gmuMap=NULL;
-    gmuWindowMapped=gmuActive=gmuFaulted=smmuActive=false;
+    gmuWindowMapped=gmuActive=gmuFaulted=smmuActive=hardwareReady=false;
     gmuLoadCalls=gmuStartCalls=smmuAsid=smmuBank=smmuSlot=0;
+    nextUserClientId=1u;
     firmwarePowerState=GGPH_INVALID;bzero(&firmwarePower,sizeof(firmwarePower));
     bzero(allocations,sizeof(allocations));
     bzero(registerMemory,sizeof(registerMemory)); bzero(registerMaps,sizeof(registerMaps));
@@ -651,6 +665,7 @@ bool GiuliaGPU::start(IOService *provider)
     setProperty("GPUChipID",(unsigned long long)0x43051401,32);
     setProperty("GPUModel","Adreno750v2"); setProperty("HardwareReady",false);
     setProperty("BringupStage","host-memory-prepared");
+    setProperty(kIOUserClientClassKey,"GiuliaGPUUserClient");
     /* Pool adapter only: it establishes no mapping and performs no device
      * write until the worker is pinned and the platform is healthy. */
     hfiAllocInit();
@@ -736,7 +751,8 @@ void GiuliaGPU::reportStatus()
     IOLog("GIULIA GPU: command=gpu.status stage=%s mode=%u firmware_verified=%u host_prepared=%u reservations=%u table_pages=%u leaf_pages=%u\n",
         gg_terminal_stage_name(__atomic_load_n(&gpuTerminal.stage,__ATOMIC_ACQUIRE)),mode,
         firmwareVerified,hostPrepared,reservationCount,tablePages,leafPages);
-    IOLog("GIULIA GPU: power_acquired=0 smmu_active=0 gmu_started=0 hardware_ready=0 acceleration=0 device_writes=0\n");
+    IOLog("GIULIA GPU: power_acquired=0 smmu_active=%u gmu_started=%u hardware_ready=%u acceleration=0 device_writes=0\n",
+        (unsigned)smmuActive,(unsigned)gmuActive,(unsigned)hardwareReady);
     IOLog("GIULIA GPU: observations=%u observation_stage=%u valid_fields=%#x\n",
         observations,powerObservation.stage,powerObservation.valid_fields);
     IOLog("GIULIA GPU: host_cache_published=%u cpu_cache=normal-copyback gpu_memory_attribute=normal-nc runtime_cache_ownership=unassigned\n",hostPrepared);
@@ -831,6 +847,7 @@ void GiuliaGPU::hfiCommand(unsigned requests)
 #include "giulia_gpu_hfi_alloc_impl.h"
 #include "giulia_gpu_stack_impl.h"
 #include "giulia_gpu_share_impl.h"
+#include "giulia_gpu_userclient_impl.h"
 void GiuliaGPU::worker(void *cookie,wait_result_t)
 {
     GiuliaGPU *self=(GiuliaGPU *)cookie;
@@ -852,6 +869,7 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_GMU_PROBE)self->gmuProbeCommand();
         if(requests&GGT_A750_START)self->a750StartCommand();
         if(requests&GGT_A750_RING)self->a750RingCommand();
+        if(requests&GGT_A750_IB1)self->a750Ib1Command();
         if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();

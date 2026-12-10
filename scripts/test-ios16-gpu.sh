@@ -135,6 +135,12 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 clang -std=c11 -Wall -Wextra -Werror -Wshorten-64-to-32 -fsanitize=address,undefined -fno-sanitize-recover=all \
     tests/ios16_gpu_a750_ring.c ios16/vendor/ArmSmmu4K/ArmSmmu4K.c -o "$tmp/a750-ring"
 "$tmp/a750-ring"
+clang -std=c11 -Wall -Wextra -Werror -Wshorten-64-to-32 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    tests/ios16_gpu_uabi.c -o "$tmp/uabi-c11"
+"$tmp/uabi-c11"
+clang++ -x c++ -std=c++14 -Wall -Wextra -Werror -Wshorten-64-to-32 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    tests/ios16_gpu_uabi.c -o "$tmp/uabi-cpp14"
+"$tmp/uabi-cpp14"
 for name in prepare consumer; do
     cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         "tests/ios16_gpu_power_$name.c" -o "$tmp/power-$name"
@@ -206,7 +212,8 @@ c++ -x c++ -std=c++17 -Wall -Wextra -Werror -Wno-deprecated -fsyntax-only \
     -include ios16/gpu/giulia_gpu_hfi_alloc_pool.h -include ios16/gpu/giulia_gpu_hfi_pump.h \
     -include ios16/gpu/giulia_gpu_cmd_db.h -include ios16/gpu/giulia_gpu_a750_legacy_hfi.h \
     -include ios16/gpu/giulia_gpu_g3_probe.h -include ios16/gpu/giulia_gpu_a750_start.h \
-    -include ios16/gpu/giulia_gpu_a750_ring.h /dev/null
+    -include ios16/gpu/giulia_gpu_a750_ring.h -include ios16/gpu/giulia_gpu_uabi.h \
+    -include ios16/gpu/giulia_gpu_submit.h -include ios16/gpu/giulia_gpu_userclient.h /dev/null
 python3 -m unittest discover -s tests -p 'test_gpu.py' -v
 python3 -m unittest discover -s tests -p 'test_gpu_g3.py' -v
 

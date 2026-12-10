@@ -46,6 +46,10 @@ static unsigned g_delay_calls = 0;
 static unsigned g_last_delay_us = 0;
 static bool g_fail_map = false;
 static int g_debug_bootarg = 0;
+static bool g_ib1_drop_write = false;
+static uint64_t g_mock_mach_time = 0x1000000ULL;
+static int g_live_locks = 0;
+static int g_live_ucs = 0;
 
 static uint8_t g_cmd_db_buf[0x20000];
 static uint32_t g_gmu_win[0x4000 / 4];
@@ -128,10 +132,37 @@ static void IODelay(unsigned us)
         g_a750_gpu[0x806u] = wptr;
         if (wptr == 12u)
             g_a750_gpu[0xf400u] = 0u; /* CP_SET_SECURE_MODE(0) clears RBBM_SECVID_TRUST_CNTL */
+        uint32_t *ib_buf = nullptr;
+        uint32_t *scr_buf = nullptr;
+        for (uint32_t *b : g_live_4k_bufs) {
+            if (b[0] == 0xdead1b00u && b[0x40u / 4u] == 0xdead1b01u && b[0x100u / 4u] == 0xdead1b02u)
+                scr_buf = b;
+            else if (b[0] == 0x70100001u)
+                ib_buf = b;
+        }
         for (uint32_t *fb : g_live_4k_bufs) {
-            if (fb[0x100u / 4u] == 0xdead0000u || fb[0x100u / 4u] == 0xa750beefu) {
+            if (fb[0x100u / 4u] == 0xdead0000u || fb[0x100u / 4u] == 0xa750beefu ||
+                fb[0x100u / 4u] == 0xa7501b01u) {
                 fb[0] = wptr;
-                if (wptr >= 25u) {
+                if (scr_buf && ib_buf && wptr >= 28u) {
+                    /* Execute real IB1 CP_MEM_WRITE stream into scratch BO */
+                    uint32_t pos = 0u;
+                    unsigned writes = 0u;
+                    while (pos < 15u) {
+                        uint32_t hdr = ib_buf[pos];
+                        uint32_t op = (hdr >> 16) & 0x7fu;
+                        uint32_t cnt = hdr & 0x7fffu;
+                        if (op == 0x3du && cnt == 3u) {
+                            uint32_t off = ib_buf[pos + 1u] - 0x400b0000u;
+                            if (!g_ib1_drop_write || writes < 2u)
+                                scr_buf[off / 4u] = ib_buf[pos + 3u];
+                            ++writes;
+                        }
+                        pos += 1u + cnt;
+                    }
+                    fb[0x100u / 4u] = 0xa7501b01u;
+                    *(uint64_t *)&fb[0x108u / 4u] = 0xa7501b01ULL;
+                } else if (!scr_buf && wptr >= 25u) {
                     fb[0x100u / 4u] = 0xa750beefu;
                     fb[0x140u / 4u] = 0xa7500001u;
                 }
@@ -167,6 +198,74 @@ static void IOLog(const char *fmt, ...)
     assert(n > 0 && (size_t)n < 256u && line[n - 1] == '\n');
     g_logs.emplace_back(line);
 }
+
+static uint64_t mach_absolute_time() { g_mock_mach_time += 1000ULL; return g_mock_mach_time; }
+
+typedef int IOReturn;
+typedef uint32_t UInt32;
+typedef void *task_t;
+struct IOLock { bool locked = false; };
+static IOLock *IOLockAlloc() { ++g_live_locks; return new IOLock{}; }
+static void IOLockFree(IOLock *l) { assert(l && !l->locked); --g_live_locks; delete l; }
+static void IOLockLock(IOLock *l) { assert(l && !l->locked); l->locked = true; }
+static void IOLockUnlock(IOLock *l) { assert(l && l->locked); l->locked = false; }
+
+enum {
+    kIOReturnSuccess = 0,
+    kIOReturnError = -100,
+    kIOReturnNoMemory = -101,
+    kIOReturnBadArgument = -102,
+    kIOReturnUnsupported = -103,
+    kIOReturnIOError = -104,
+    kIOReturnBusy = -105,
+    kIOReturnTimeout = -106,
+    kIOReturnNotReady = -107,
+    kIOReturnNoSpace = -108,
+    kIOReturnOverrun = -109,
+    kIOReturnDeviceError = -110,
+    kIOReturnNotFound = -111
+};
+
+struct OSObject {
+    int refs = 1;
+    virtual ~OSObject() = default;
+    virtual void free() {}
+    void retain() { ++refs; }
+    void release() { if (--refs == 0) { free(); delete this; } }
+};
+struct IOService : public OSObject {
+    virtual bool start(IOService *) { return true; }
+    virtual void stop(IOService *) {}
+    virtual IOReturn newUserClient(task_t, void *, UInt32, struct IOUserClient **) { return kIOReturnUnsupported; }
+};
+struct IOExternalMethodDispatch {};
+struct IOExternalMethodArguments {
+    const void *structureInput = nullptr;
+    uint32_t structureInputSize = 0;
+    struct IOMemoryDescriptor *structureInputDescriptor = nullptr;
+    void *structureOutput = nullptr;
+    uint32_t structureOutputSize = 0;
+    struct IOMemoryDescriptor *structureOutputDescriptor = nullptr;
+    uint32_t scalarInputCount = 0;
+    uint32_t scalarOutputCount = 0;
+};
+struct IOUserClient : public IOService {
+    IOService *prov = nullptr;
+    bool attached = false;
+    bool terminated = false;
+    IOUserClient() { ++g_live_ucs; }
+    ~IOUserClient() override { --g_live_ucs; }
+    virtual bool initWithTask(task_t, void *, UInt32) { return true; }
+    bool attach(IOService *p) { prov = p; attached = true; return true; }
+    void detach(IOService *) { attached = false; prov = nullptr; }
+    void terminate() { terminated = true; if (attached && prov) { stop(prov); detach(prov); } }
+    virtual IOReturn clientClose() { return kIOReturnSuccess; }
+    virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return kIOReturnUnsupported; }
+};
+#define OSDeclareDefaultStructors(cls)
+#define OSDefineMetaClassAndStructors(cls, sup)
+#define OSTypeAlloc(cls) (new cls())
+#define OSDynamicCast(cls, obj) dynamic_cast<cls *>(obj)
 
 struct IOMemoryMap {
     uint64_t va;
@@ -220,11 +319,24 @@ static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_
 struct IOMemoryDescriptor {
     uint64_t pa, bytes;
     uint32_t dir;
+    uint8_t *backing = nullptr;
+    size_t backingLen = 0;
+    uint64_t getLength() const { return backing ? backingLen : bytes; }
+    uint64_t readBytes(uint64_t off, void *dst, uint64_t len) const {
+        if (!backing || off > backingLen || len > backingLen - off) return 0;
+        memcpy(dst, backing + off, (size_t)len);
+        return len;
+    }
+    uint64_t writeBytes(uint64_t off, const void *src, uint64_t len) {
+        if (!backing || off > backingLen || len > backingLen - off) return 0;
+        memcpy(backing + off, src, (size_t)len);
+        return len;
+    }
     static IOMemoryDescriptor *withPhysicalAddress(uint64_t pa, uint64_t bytes, uint32_t dir)
     {
         ++g_desc_creates;
         assert(dir == kIODirectionIn || dir == kIODirectionInOut);
-        auto *d = new IOMemoryDescriptor{pa, bytes, dir};
+        auto *d = new IOMemoryDescriptor{pa, bytes, dir, nullptr, 0};
         ++g_live_descs;
         return d;
     }
@@ -274,22 +386,29 @@ struct IOMemoryDescriptor {
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
 #include "giulia_gpu_a750_ring.h"
+#include "giulia_gpu_uabi.h"
+#include "giulia_gpu_submit.h"
+#include "giulia_gpu_userclient.h"
+#include "giulia_gpu_fence_provider.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
 #include "giulia_gpu_control.h"
 #include "giulia_gpu_terminal.h"
 
+static struct ggf_registration gpuFenceProvider;
+
 extern "C" void giulia_gpu_log_event(void *, const struct gg_event *) {}
 extern "C" int giulia_gpu_gmu_load(const struct gg_gmu_ops *, struct gg_gmu_state *,
     const void *, size_t, struct gg_fw_block *, size_t) { return 1; }
 extern "C" int giulia_gpu_gmu_start(const struct gg_gmu_ops *, struct gg_gmu_state *) { return 1; }
 
-struct GiuliaGPU {
+struct GiuliaGPU : public IOService {
     unsigned mode = 3, reservationCount = 0, firmwarePowerState = GGPH_PREPARED, hfiIndex = 0;
     bool hostPrepared = true, firmwareVerified = true, smmuActive = false, gmuFaulted = false;
     bool gmuWindowMapped = false, gmuActive = false, manualMemoryPinned = false, platformPoisoned = false;
-    bool zapAuthenticated = false;
+    bool zapAuthenticated = false, hardwareReady = false;
+    uint32_t nextUserClientId = 1u;
     unsigned retains = 0;
     uint64_t gmuRoot = 0x8cb7b8000ULL, gpuRoot = 0x8cb738000ULL;
     struct ggs_state scmState{};
@@ -311,6 +430,14 @@ struct GiuliaGPU {
     int gmuProbeCommand();
     int a750StartCommand();
     int a750RingCommand();
+    int a750Ib1Command();
+    using IOService::newUserClient;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override;
+    bool isHardwareReady() const;
+    uint32_t allocUserContextId();
+    int uabiReadTimestamp(uint64_t *ts_out);
+    int uabiValidateHwFenceEpoch(uint64_t epoch, uint32_t queue_index);
     static int platformScmCall(void *, struct ggs_regs *r) {
         uint64_t fn = r->x[0];
         r->x[0] = 0;
@@ -384,6 +511,7 @@ int GiuliaGPU::readRegister(void *, unsigned window, uint32_t offset, uint32_t *
 }
 
 #include "giulia_gpu_gmu_impl.h"
+#include "giulia_gpu_userclient_impl.h"
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) {
@@ -658,6 +786,146 @@ int main()
         assert(has_log("GIULIA GPU A750 RING: cp gx=107 cgc=1 unhalt=1 init=1 zap=1/1/1 secvid=0x1->0"));
         assert(has_log("GIULIA GPU A750 RING: rb0 wptr=27 rptr=27 sh=27 fence=0xa750beef(ok=1) ts=0xa7500001(ok=1)"));
         assert(has_log("GIULIA GPU A750 RING: result=ok phase=done err=0 sub=0 halt=1 rb=0 fence_ok=1 acceleration=0"));
+
+        /* 12. gpu.a750.ib1 strict gates + full live IB1 proof + mismatch rollback (ZERO LSan leaks) */
+        g_debug_bootarg = 0;
+        g_logs.clear();
+        assert(gpu.a750Ib1Command() == 1);
+        assert(has_log("GIULIA GPU A750 IB1: rejected reason=debug-bootarg-required"));
+        assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+
+        g_debug_bootarg = 1;
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 1u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_ib1_drop_write = false;
+        g_logs.clear();
+        assert(gpu.a750Ib1Command() == 0);
+        assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+        assert(has_log("GIULIA GPU A750 IB1: map cb0=1 restored=1 tbl=3"));
+        assert(has_log("ib1=0x400a0000 scr=0x400b0000 lpac=2"));
+        assert(has_log("GIULIA GPU A750 IB1: rb0 wptr=30 rptr=30 sh=30 ib_dw=15 rb_dw=16 fence=0xa7501b01(ok=1) f64=0xa7501b01(ok=1)"));
+        assert(has_log("GIULIA GPU A750 IB1: scratch w0=0xcafebabe w1=0x12345678 w2=0x750a750a ib1_ok=1"));
+        assert(has_log("GIULIA GPU A750 IB1: result=ok phase=done err=0 sub=0 halt=1 rb=0 fence_ok=1 ib1_ok=1 acceleration=0"));
+
+        /* IB1 mismatch rollback cleans up all 7 DMA buffers + uabiCtx + res */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_ib1_drop_write = true;
+        g_logs.clear();
+        assert(gpu.a750Ib1Command() == 1);
+        assert(g_live_descs == 0 && g_live_maps == 0 && g_live_bufs == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+        assert(has_log("GIULIA GPU A750 IB1: result=fail phase=fence-wait err=15 sub=0 halt=1 rb=1 fence_ok=1 ib1_ok=0 acceleration=0"));
+        g_ib1_drop_write = false;
+        gpu.gmuFaulted = false;
+    }
+
+    /* 13. GiuliaGPUUserClient (IOUserClient) full lifecycle & 7-selector dispatch */
+    {
+        IOUserClient *uc = nullptr;
+        gpu.hardwareReady = false;
+        assert(gpu.newUserClient(nullptr, nullptr, 1u, &uc) == kIOReturnBadArgument);
+        assert(gpu.newUserClient(nullptr, nullptr, 0u, &uc) == kIOReturnSuccess && uc != nullptr);
+        assert(g_live_ucs == 1);
+
+        /* GET_PARAM works read-only anytime with hardware_ready=0 */
+        struct ggu_get_param_req preq{};
+        struct ggu_get_param_rsp prsp{};
+        IOExternalMethodArguments a{};
+        preq.param = GGU_PARAM_CHIP_ID;
+        a.structureInput = &preq; a.structureInputSize = sizeof(preq);
+        a.structureOutput = &prsp; a.structureOutputSize = sizeof(prsp);
+        assert(uc->externalMethod(GGU_SEL_GET_PARAM, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(a.structureOutputSize == sizeof(prsp) && prsp.value == 0x43051401u && strcmp(prsp.rev_name, "a750v2") == 0);
+
+        preq.param = GGU_PARAM_RING_READY;
+        a.structureOutputSize = sizeof(prsp);
+        assert(uc->externalMethod(GGU_SEL_GET_PARAM, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(prsp.value == 0u);
+
+        gpu.hardwareReady = true;
+        a.structureOutputSize = sizeof(prsp);
+        assert(uc->externalMethod(GGU_SEL_GET_PARAM, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(prsp.value == 1u);
+
+        preq.param = GGU_PARAM_TIMESTAMP;
+        a.structureOutputSize = sizeof(prsp);
+        assert(uc->externalMethod(GGU_SEL_GET_PARAM, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(prsp.value > 0u);
+
+        /* GEM_NEW / GEM_INFO / GEM_CLOSE + leaked BO reclamation on clientClose */
+        struct ggu_gem_new_req nreq{};
+        struct ggu_gem_new_rsp nrsp1{}, nrsp2{};
+        nreq.size = 0x4000u; nreq.flags = GGU_BO_WC;
+        a = {}; a.structureInput = &nreq; a.structureInputSize = sizeof(nreq);
+        a.structureOutput = &nrsp1; a.structureOutputSize = sizeof(nrsp1);
+        assert(uc->externalMethod(GGU_SEL_GEM_NEW, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(nrsp1.handle != 0u && g_live_bufs == 1);
+
+        a = {}; a.structureInput = &nreq; a.structureInputSize = sizeof(nreq);
+        a.structureOutput = &nrsp2; a.structureOutputSize = sizeof(nrsp2);
+        assert(uc->externalMethod(GGU_SEL_GEM_NEW, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(nrsp2.handle != nrsp1.handle && g_live_bufs == 2);
+
+        struct ggu_gem_info_req ireq{};
+        struct ggu_gem_info_rsp irsp{};
+        ireq.handle = nrsp1.handle;
+        a = {}; a.structureInput = &ireq; a.structureInputSize = sizeof(ireq);
+        a.structureOutput = &irsp; a.structureOutputSize = sizeof(irsp);
+        assert(uc->externalMethod(GGU_SEL_GEM_INFO, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(irsp.iova == nrsp1.iova && irsp.size == 0x4000u);
+
+        struct ggu_gem_close_req creq{};
+        creq.handle = nrsp1.handle;
+        a = {}; a.structureInput = &creq; a.structureInputSize = sizeof(creq);
+        assert(uc->externalMethod(GGU_SEL_GEM_CLOSE, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(g_live_bufs == 1);
+
+        /* SUBMIT_IB & WAIT_FENCE cleanly return kIOReturnNotReady when no persistent RB0 is bound */
+        struct ggu_submit_ib_req sreq{};
+        struct ggu_submit_ib_rsp srsp{};
+        sreq.nr_ibs = 1u; sreq.ibs[0].bo_handle = nrsp2.handle; sreq.ibs[0].dwords = 4u;
+        a = {}; a.structureInput = &sreq; a.structureInputSize = sizeof(sreq);
+        a.structureOutput = &srsp; a.structureOutputSize = sizeof(srsp);
+        assert(uc->externalMethod(GGU_SEL_SUBMIT_IB, &a, nullptr, nullptr, nullptr) == kIOReturnNotReady);
+
+        struct ggu_wait_fence_req wreq{};
+        struct ggu_wait_fence_rsp wrsp{};
+        wreq.fence_seq64 = 1u;
+        a = {}; a.structureInput = &wreq; a.structureInputSize = sizeof(wreq);
+        a.structureOutput = &wrsp; a.structureOutputSize = sizeof(wrsp);
+        assert(uc->externalMethod(GGU_SEL_WAIT_FENCE, &a, nullptr, nullptr, nullptr) == kIOReturnNotReady);
+
+        /* SYNCOBJ_IMPORT local timeline succeeds; HW_FENCE_V1 validates live gpuFenceProvider epoch */
+        struct ggu_syncobj_import_req syreq{};
+        struct ggu_syncobj_import_rsp syrsp{};
+        syreq.kind = GGU_SYNCOBJ_KIND_LOCAL_FENCE;
+        a = {}; a.structureInput = &syreq; a.structureInputSize = sizeof(syreq);
+        a.structureOutput = &syrsp; a.structureOutputSize = sizeof(syrsp);
+        assert(uc->externalMethod(GGU_SEL_SYNCOBJ_IMPORT, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        assert(syrsp.syncobj_handle != 0u);
+
+        syreq.kind = GGU_SYNCOBJ_KIND_HW_FENCE_V1;
+        syreq.fence_abi = 1u; syreq.provider_epoch = 42u;
+        a.structureOutputSize = sizeof(syrsp);
+        assert(uc->externalMethod(GGU_SEL_SYNCOBJ_IMPORT, &a, nullptr, nullptr, nullptr) == kIOReturnNotReady);
+
+        /* Unknown selector returns kIOReturnUnsupported */
+        a = {};
+        assert(uc->externalMethod(99u, &a, nullptr, nullptr, nullptr) == kIOReturnUnsupported);
+
+        /* clientClose + release reclaims leaked nrsp2 BO + frees uabiCtx, boBackings, clientLock */
+        assert(uc->clientClose() == kIOReturnSuccess);
+        uc->release();
+        assert(g_live_ucs == 0 && g_live_locks == 0 && g_live_bufs == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0 && g_live_descs == 0 && g_live_maps == 0);
     }
     return 0;
 }
@@ -681,6 +949,9 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
 #include "giulia_gpu_a750_ring.h"
+#include "giulia_gpu_uabi.h"
+#include "giulia_gpu_submit.h"
+#include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
 #include "giulia_gpu_gunyah_boot.h"
@@ -752,8 +1023,9 @@ struct GiuliaGPUMirror : public IOService {
     struct gg_gmu_state gmuState;
     IOMemoryDescriptor *gmuMemory;
     IOMemoryMap *gmuMap;
-    bool gmuWindowMapped, gmuActive, gmuFaulted, smmuActive;
+    bool gmuWindowMapped, gmuActive, gmuFaulted, smmuActive, hardwareReady;
     unsigned gmuLoadCalls, gmuStartCalls, smmuAsid, smmuBank, smmuSlot;
+    uint32_t nextUserClientId;
     struct ggp_report powerObservation;
     struct gpp_report firmwarePower;
     unsigned firmwarePowerState;
@@ -844,7 +1116,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -864,6 +1136,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('gmuProbeCommand', start_body)
         self.assertNotIn('a750StartCommand', start_body)
         self.assertNotIn('a750RingCommand', start_body)
+        self.assertNotIn('a750Ib1Command', start_body)
 
 
 if __name__ == '__main__':

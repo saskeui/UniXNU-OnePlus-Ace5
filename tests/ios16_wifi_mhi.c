@@ -164,7 +164,49 @@ int main(void) {
     assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
     assert(s.mhi_status==0x205 && s.bhi_ee==3 && s.bhi_errcode==0xdeadbeefu);
     assert(s.bhi_errdbg[0]==0x11110001u && s.bhi_errdbg[1]==0x22220002u && s.bhi_errdbg[2]==0x33330003u);
-    assert(s.rddm_status==0x80000002u && !strcmp(s.rddm_sfr,"Asserted in:0x18b4f24:0x18b6514, line#7055"));cases++;
+    assert(s.rddm_status==0x80000002u && !strcmp(s.rddm_sfr,"Asserted in:0x18b4f24:0x18b6514, line#7055"));
+    assert(s.rddm_elf_phnum==0 && s.rddm_bt_count==0);cases++;
+    /* ELF32 BHIe RDDM dump: walk Hexagon allocframe [prev_fp, lr] stack chain. */
+    init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
+    h.reg[0x48/4]=0xff05;h.reg[0x228/4]=3;h.reg[0x230/4]=0x5000du;
+    h.reg[0x234/4]=1u;h.reg[0x238/4]=0x01500709u;h.reg[0x23c/4]=0x4d8u;
+    h.reg[0x478/4]=0x80000002u;
+    {
+        unsigned char *rd=h.arena+GWM_RDDM_DATA;
+        memset(rd,0,0x40000);
+        rd[0]=0x7f;rd[1]='E';rd[2]='L';rd[3]='F';rd[4]=1;rd[5]=1;
+        gwm_put32(rd+28,52u);rd[42]=32;rd[43]=0;rd[44]=2;rd[45]=0;
+        /* PH[0]: Q6-SFR at offset 0x1000, vaddr 0x01472000, ro (flags=4). */
+        gwm_put32(rd+52,1u);gwm_put32(rd+56,0x1000u);gwm_put32(rd+60,0x01472000u);
+        gwm_put32(rd+68,0x1000u);gwm_put32(rd+72,0x1000u);gwm_put32(rd+76,4u);
+        memcpy(rd+0x1200,"Asserted in:0x1f26a9c:0x1f269ac, line#386\n",42);
+        /* PH[1]: Q6 stack RAM at offset 0x24000 (>128KiB), vaddr 0x01580000, rw (flags=6). */
+        gwm_put32(rd+84,1u);gwm_put32(rd+88,0x24000u);gwm_put32(rd+92,0x01580000u);
+        gwm_put32(rd+100,0x2000u);gwm_put32(rd+104,0x2000u);gwm_put32(rd+108,6u);
+        /* Spilled words right below crashing frame + 3-frame allocframe chain. */
+        gwm_put32(rd+0x24000+0x1f0,0x11u);gwm_put32(rd+0x24000+0x1f4,0x22u);
+        gwm_put32(rd+0x24000+0x1f8,0x33u);gwm_put32(rd+0x24000+0x1fc,0x44u);
+        gwm_put32(rd+0x24000+0x200,0x01580240u);gwm_put32(rd+0x24000+0x204,0x01f269acu);
+        gwm_put32(rd+0x24000+0x240,0x015802c0u);gwm_put32(rd+0x24000+0x244,0x018b0754u);
+        gwm_put32(rd+0x24000+0x2c0,0x01580340u);gwm_put32(rd+0x24000+0x2c4,0x018b67a4u);
+        gwm_put32(rd+0x24000+0x340,0x00000000u);gwm_put32(rd+0x24000+0x344,0x018b4f18u);
+    }
+    assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
+    assert(s.rddm_elf_phnum==2 && s.rddm_bt_count==3);
+    assert(s.rddm_bt[0]==0x018b0754u && s.rddm_bt[1]==0x018b67a4u && s.rddm_bt[2]==0x018b4f18u);
+    assert(s.rddm_frame[0]==0x11u && s.rddm_frame[1]==0x22u && s.rddm_frame[2]==0x33u && s.rddm_frame[3]==0x44u);cases++;
+    /* Malformed ELF32 RDDM (overflowing phnum) fails closed without OOB reads. */
+    init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
+    h.reg[0x48/4]=0xff05;h.reg[0x228/4]=3;h.reg[0x478/4]=0x80000002u;
+    {
+        unsigned char *rd=h.arena+GWM_RDDM_DATA;
+        memset(rd,0,0x2000);
+        rd[0]=0x7f;rd[1]='E';rd[2]='L';rd[3]='F';rd[4]=1;rd[5]=1;
+        gwm_put32(rd+28,52u);rd[42]=32;rd[44]=99;
+        memcpy(rd+0x200,"Asserted in:0x1f26a9c:0x1f269ac, line#386\n",42);
+    }
+    assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
+    assert(s.rddm_elf_phnum==0 && s.rddm_bt_count==0 && s.rddm_frame[0]==0x464c457fu);cases++;
     free(h.arena);free(h.image);
     printf("Wi-Fi MHI boot: %u firmware-byte, vector, state, timeout and DMA-lifetime cases passed\n",cases);
 }

@@ -81,7 +81,7 @@ struct sim_ring_gpu {
     uint32_t gpu[GG_A750_RING_GPU_BYTES / 4u];
     uint32_t gmu[GG_A750_RING_GMU_BYTES / 4u];
     uint32_t smmu[GG_A750_RING_SMMU_BYTES / 4u];
-    struct sim_dma_region dma[6];
+    struct sim_dma_region dma[8];
     unsigned dma_count;
 
     uint32_t last_executed_wptr;
@@ -91,6 +91,10 @@ struct sim_ring_gpu {
     unsigned cp_mem_write_seen;
     unsigned cp_wait_writes_seen;
     unsigned cp_event_write_seen;
+    unsigned cp_ib1_seen;
+    unsigned cp_ib1_mem_writes;
+    unsigned cp_wait_for_me_seen;
+    unsigned cp_wait_for_idle_seen;
     unsigned zap_calls;
     unsigned aperture_calls;
     unsigned checkpoints_seen;
@@ -116,6 +120,7 @@ struct sim_ring_gpu {
     int fail_cp_init_timeout;
     int fail_zap;
     int fail_fence_timeout;
+    int fail_ib1_drop_write;
     int inject_cp_hw_fault;
     int inject_cb0_smmu_fault;
     int inject_sqe_unhalt_smmu_fault;
@@ -322,15 +327,68 @@ static void sim_cp_execute(struct sim_ring_gpu *s)
             } else if (op == (uint32_t)GG_PM4_CP_MEM_WRITE) {
                 uint64_t dst_iova;
                 uint8_t *dst;
-                assert(cnt == 3u);
+                assert(cnt == 3u || cnt == 4u);
                 dst_iova = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
-                dst = sim_cb0_translate(s, dst_iova, 4u, 1, 0, 1);
+                dst = sim_cb0_translate(s, dst_iova, cnt == 4u ? 8u : 4u, 1, 0, 1);
                 assert(dst != NULL);
                 memcpy(dst, &args[2], 4u);
+                if (cnt == 4u)
+                    memcpy(dst + 4u, &args[3], 4u);
                 s->cp_mem_write_seen++;
             } else if (op == (uint32_t)GG_PM4_CP_WAIT_MEM_WRITES) {
                 assert(cnt == 0u);
                 s->cp_wait_writes_seen++;
+            } else if (op == (uint32_t)GGU_PM4_CP_WAIT_FOR_ME) {
+                assert(cnt == 0u);
+                s->cp_wait_for_me_seen++;
+            } else if (op == (uint32_t)GGU_PM4_CP_WAIT_FOR_IDLE) {
+                assert(cnt == 0u);
+                s->cp_wait_for_idle_seen++;
+            } else if (op == (uint32_t)GGU_PM4_CP_INDIRECT_BUFFER) {
+                uint64_t ib_iova = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
+                uint32_t ib_dw = args[2], ib_pos = 0u;
+                assert(cnt == 3u && (ib_iova & 3u) == 0u && ib_dw > 0u);
+                s->cp_ib1_seen++;
+                while (ib_pos < ib_dw) {
+                    /* Verify unprivileged CB0 read permission for IB1 fetch */
+                    uint8_t *ip = sim_cb0_translate(s, ib_iova + (uint64_t)ib_pos * 4u, 4u, 0, 0, 0);
+                    uint32_t ihdr, iop, icnt, ip_cnt, ip_op, ik;
+                    uint32_t iargs[8];
+                    assert(ip != NULL);
+                    memcpy(&ihdr, ip, 4u);
+                    assert((ihdr >> 28) == 0x7u);
+                    icnt = ihdr & 0x7fffu;
+                    ip_cnt = (ihdr >> 15) & 1u;
+                    iop = (ihdr >> 16) & 0x7fu;
+                    ip_op = (ihdr >> 23) & 1u;
+                    assert(((popcnt32(icnt) + ip_cnt) & 1u) == 1u);
+                    assert(((popcnt32(iop) + ip_op) & 1u) == 1u);
+                    assert(icnt <= 8u && ib_pos + 1u + icnt <= ib_dw);
+                    for (ik = 0u; ik < icnt; ++ik) {
+                        uint8_t *iap = sim_cb0_translate(
+                            s, ib_iova + (uint64_t)(ib_pos + 1u + ik) * 4u, 4u, 0, 0, 0);
+                        assert(iap != NULL);
+                        memcpy(&iargs[ik], iap, 4u);
+                    }
+                    if (iop == (uint32_t)GG_PM4_CP_MEM_WRITE) {
+                        uint64_t dst_iova = (uint64_t)iargs[0] | ((uint64_t)iargs[1] << 32);
+                        /* Verify unprivileged CB0 write permission from IB1 */
+                        uint8_t *dst = sim_cb0_translate(s, dst_iova, 4u, 1, 0, 0);
+                        assert(icnt == 3u && dst != NULL);
+                        if (!s->fail_ib1_drop_write || s->cp_ib1_mem_writes < 2u)
+                            memcpy(dst, &iargs[2], 4u);
+                        s->cp_ib1_mem_writes++;
+                    } else if (iop == (uint32_t)GG_PM4_CP_NOP) {
+                        s->cp_nop_seen++;
+                    } else if (iop == (uint32_t)GG_PM4_CP_WAIT_MEM_WRITES) {
+                        assert(icnt == 0u);
+                        s->cp_wait_writes_seen++;
+                    } else {
+                        assert(0 && "unexpected IB1 opcode");
+                    }
+                    ib_pos += 1u + icnt;
+                }
+                assert(ib_pos == ib_dw);
             } else if (op == (uint32_t)GG_PM4_CP_EVENT_WRITE7) {
                 uint64_t dst_iova;
                 uint8_t *dst;
@@ -602,7 +660,7 @@ static void sim_init_post_g3(struct sim_ring_gpu *s, uint64_t prev_gpu_root_pa)
 
 static void sim_register_dma(struct sim_ring_gpu *s, uint64_t pa, void *cpu, size_t bytes)
 {
-    assert(s->dma_count < 6u);
+    assert(s->dma_count < 8u);
     s->dma[s->dma_count].pa = pa;
     s->dma[s->dma_count].cpu = (uint8_t *)cpu;
     s->dma[s->dma_count].bytes = bytes;
@@ -959,7 +1017,72 @@ int main(int argc, char **argv)
     assert(gg_a750_ring_run(NULL, &cfg, &res) == GG_A750_RING_ERR_ARG);
     assert(gg_a750_ring_run(&ops, &cfg, NULL) == GG_A750_RING_ERR_ARG);
 
-    /* 18. Optional real stock Ace 5 firmware pack validation when directory passed */
+    /* 18. Milestone G5A: live IB1 CP_INDIRECT_BUFFER (0x3f) via Wave 9C ggu_submit_ib() */
+    {
+        static uint8_t ib1_buf[GG_A750_RING_IB1_BYTES];
+        static uint8_t scr_buf[GG_A750_RING_SCRATCH_BYTES];
+        struct ggu_context *uabi_ctx = (struct ggu_context *)malloc(sizeof(*uabi_ctx));
+        struct gg_a750_ring_config icfg = cfg;
+        assert(uabi_ctx != NULL);
+
+        /* Missing IB1 buffers rejected cleanly with 0 device writes */
+        icfg.ib1_enable = 1u;
+        sim_init_post_g3(sim, prev_root);
+        assert(gg_a750_ring_run(&ops, &icfg, &res) == GG_A750_RING_ERR_ARG);
+        assert(sim->total_writes == 0u);
+
+        icfg.ib1_cpu = ib1_buf;
+        icfg.ib1_pa = 0x8cc060000ULL;
+        icfg.ib1_bytes = sizeof(ib1_buf);
+        icfg.scratch_cpu = scr_buf;
+        icfg.scratch_pa = 0x8cc070000ULL;
+        icfg.scratch_bytes = sizeof(scr_buf);
+        icfg.uabi_ctx = uabi_ctx;
+
+        /* Full G5A IB1 proof with ZAP PAS 13 + CB0 LPAE walk + 3 scratch writes */
+        sim_init_post_g3(sim, prev_root);
+        sim->gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 1u;
+        sim_register_dma(sim, icfg.table_pa, table_buf, sizeof(table_buf));
+        sim_register_dma(sim, icfg.sqe_pa, sqe_buf, sizeof(sqe_buf));
+        sim_register_dma(sim, icfg.aqe_pa, aqe_buf, sizeof(aqe_buf));
+        sim_register_dma(sim, icfg.rb0_pa, rb0_buf, sizeof(rb0_buf));
+        sim_register_dma(sim, icfg.fence_pa, fence_buf, sizeof(fence_buf));
+        sim_register_dma(sim, icfg.ib1_pa, ib1_buf, sizeof(ib1_buf));
+        sim_register_dma(sim, icfg.scratch_pa, scr_buf, sizeof(scr_buf));
+
+        assert(gg_a750_ring_run(&ops, &icfg, &res) == GG_A750_RING_OK);
+        assert(res.ib1_enabled == 1u && res.ib1_dwords == 15u && res.ib1_ring_dwords == 16u);
+        assert(res.wptr_submitted == 30u && res.rptr_observed == 30u && res.rptr_shadow == 30u);
+        assert(res.fence_ok == 1u && res.fence_val == GG_A750_RING_IB1_FENCE_MAGIC);
+        assert(res.ib1_fence64_ok == 1u && res.ib1_fence64_val == (uint64_t)GG_A750_RING_IB1_FENCE_MAGIC);
+        assert(res.ib1_ok == 1u);
+        assert(res.ib1_w0 == GG_A750_RING_IB1_MAGIC0 &&
+               res.ib1_w1 == GG_A750_RING_IB1_MAGIC1 &&
+               res.ib1_w2 == GG_A750_RING_IB1_MAGIC2);
+        assert(res.table_pages == 3u && res.cb0_restored == 1u && res.cp_halted == 1u);
+        assert(sim->cp_ib1_seen == 1u && sim->cp_ib1_mem_writes == 3u);
+        assert(sim->cp_wait_for_me_seen == 1u && sim->cp_wait_for_idle_seen == 1u);
+        assert(sim->rbbm_int0_gx_reads == 0u && uabi_ctx->active == 0u);
+
+        /* IB1 scratch mismatch rolls back cleanly and restores CB0 */
+        sim_init_post_g3(sim, prev_root);
+        sim->fail_ib1_drop_write = 1;
+        sim_register_dma(sim, icfg.table_pa, table_buf, sizeof(table_buf));
+        sim_register_dma(sim, icfg.sqe_pa, sqe_buf, sizeof(sqe_buf));
+        sim_register_dma(sim, icfg.aqe_pa, aqe_buf, sizeof(aqe_buf));
+        sim_register_dma(sim, icfg.rb0_pa, rb0_buf, sizeof(rb0_buf));
+        sim_register_dma(sim, icfg.fence_pa, fence_buf, sizeof(fence_buf));
+        sim_register_dma(sim, icfg.ib1_pa, ib1_buf, sizeof(ib1_buf));
+        sim_register_dma(sim, icfg.scratch_pa, scr_buf, sizeof(scr_buf));
+
+        assert(gg_a750_ring_run(&ops, &icfg, &res) == GG_A750_RING_ERR_IB1_MISMATCH);
+        assert(res.fence_ok == 1u && res.ib1_ok == 0u && res.ib1_w2 == GG_A750_RING_IB1_INIT2);
+        assert(res.cp_halted == 1u && res.rolled_back == 1u && res.cb0_restored == 1u);
+
+        free(uabi_ctx);
+    }
+
+    /* 19. Optional real stock Ace 5 firmware pack validation when directory passed */
     if (argc >= 2) {
         char path[512];
         size_t real_sqe_len = 0u, real_aqe_len = 0u, real_zap_len = 0u;
@@ -1001,6 +1124,6 @@ int main(int argc, char **argv)
     }
 
     free(sim);
-    puts("A750 G4 CP/SQE/AQE/ZAP + RB0 hardware fence state machine passed (all 17 unit suites + PM4 parity)");
+    puts("A750 G4/G5A CP/SQE/AQE/ZAP + RB0 + IB1 hardware proof passed (all 18 unit suites + PM4 parity)");
     return 0;
 }

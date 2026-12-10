@@ -704,11 +704,12 @@ static int gw_bringup(giulia_wifi_runtime *r) {
     e=gn_prepare(r);if(e)return e;
     r->error_domain="WMI";r->operation="wmi-initialize";
     r->stage=7;e=gww_initialize(&r->wmi,&r->wio,r->mac);
-    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u sr=%u ext=%u ext2=%u fr=%u le=0x%x ce=%u mr=%u ma=%u mb=%llu mode=%u pmv=%u abi=0x%x:0x%x f1=0x%x f2=0x%x\n",
+    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u sr=%u ext=%u ext2=%u fr=%u le=0x%x ce=%u mr=%u ma=%u mb=%llu mode=%u pmv=%u phy=%u bss=%u abi=0x%x:0x%x f1=0x%x f2=0x%x\n",
         (unsigned)e,r->wmi.htc_ready,r->wmi.endpoint,r->wmi.credit_total,r->wmi.credit_alloc,r->wmi.credits,
         r->wmi.credit_size,r->wmi.max_endpoints,r->wmi.max_message,r->wmi.service_ready,r->wmi.service_ext,
         r->wmi.service_ext2,r->wmi.fw_ready,r->wmi.last_event,r->ce.error,r->wmi.mem_req_count,r->wmi.mem_alloc_count,
         (unsigned long long)r->wmi.mem_total_bytes,r->wmi.hw_mode,r->wmi.peer_metadata_ver,
+        r->wmi.num_phy,r->wmi.max_bssid_indicator,
         r->wmi.fw_abi[0],r->wmi.fw_abi[1],r->wmi.init_flag1,r->wmi.init_flags2);return e;}
     IOLog("GIULIA WMI: ready ep=%u ct=%u alloc=%u c=%u cs=%u me=%u mm=%u chains=%u bands=0x%x tx=0x%x rx=0x%x mr=%u ma=%u mb=%llu mode=%u pmv=%u\n",
         r->wmi.endpoint,r->wmi.credit_total,r->wmi.credit_alloc,r->wmi.credits,r->wmi.credit_size,
@@ -771,6 +772,12 @@ static void gw_worker(void *v,wait_result_t) {
         r->mhi.mhi_status,r->mhi.bhi_ee,r->mhi.bhi_errcode,
         r->mhi.bhi_errdbg[0],r->mhi.bhi_errdbg[1],r->mhi.bhi_errdbg[2],
         r->mhi.rddm_status,r->mhi.rddm_sfr[0]?r->mhi.rddm_sfr:"none");
+    if(r->mhi.error && (r->mhi.rddm_status>>30)==2)
+        IOLog("GIULIA MHI: rddm elf_ph=%u bt_n=%u bt=0x%x,0x%x,0x%x,0x%x,0x%x,0x%x frame=0x%x,0x%x,0x%x,0x%x\n",
+            r->mhi.rddm_elf_phnum,r->mhi.rddm_bt_count,
+            r->mhi.rddm_bt[0],r->mhi.rddm_bt[1],r->mhi.rddm_bt[2],
+            r->mhi.rddm_bt[3],r->mhi.rddm_bt[4],r->mhi.rddm_bt[5],
+            r->mhi.rddm_frame[0],r->mhi.rddm_frame[1],r->mhi.rddm_frame[2],r->mhi.rddm_frame[3]);
     IOLockLock(r->lock);gw_shutdown(r);IOLockUnlock(r->lock);
     gn_deliver(r);
     gw_unpublish(r);

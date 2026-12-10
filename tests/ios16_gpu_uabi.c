@@ -14,6 +14,7 @@
 #include "../ios16/gpu/giulia_gpu_a750_ring.h"
 #include "../ios16/gpu/giulia_gpu_uabi.h"
 #include "../ios16/gpu/giulia_gpu_submit.h"
+#include "../ios16/gpu/giulia_gpu_userclient.h"
 
 struct backing_tracker {
     uint64_t next_id;
@@ -636,12 +637,161 @@ static void test_submit_wraparound_fences_and_syncobj(void)
     free(ctx);
 }
 
+static void test_userclient_dispatch(void)
+{
+    struct ggu_device_info dev;
+    struct ggu_context *ctx = GGU_CAST(struct ggu_context *, malloc(sizeof(*ctx)));
+    struct backing_tracker bt;
+    struct ggu_bo_ops bo_ops;
+    struct mock_hw_ring hw;
+    struct ggu_ring_state ring;
+    struct ggu_ring_ops rops;
+    struct ggu_syncobj_ops sops;
+    uint64_t live_epoch = UINT64_C(0x7501);
+    size_t used = 0u;
+    struct ggu_get_param_req preq;
+    struct ggu_get_param_rsp prsp;
+    struct ggu_gem_new_req nreq;
+    struct ggu_gem_new_rsp nrsp;
+    struct ggu_gem_info_req ireq;
+    struct ggu_gem_info_rsp irsp;
+    struct ggu_gem_close_req creq;
+    struct ggu_submit_ib_req sreq;
+    struct ggu_submit_ib_rsp srsp;
+    struct ggu_wait_fence_req wreq;
+    struct ggu_wait_fence_rsp wrsp;
+    struct ggu_syncobj_import_req syreq;
+    struct ggu_syncobj_import_rsp syrsp;
+
+    assert(ctx != GGU_NULL);
+    ggu_device_info_init_a750v2(&dev);
+    ggu_zero_mem(&bt, sizeof(bt));
+    bo_ops.cookie = &bt;
+    bo_ops.alloc_backing = mock_alloc_backing;
+    bo_ops.free_backing = mock_free_backing;
+
+    ggu_zero_mem(&hw, sizeof(hw));
+    hw.auto_execute = 1;
+    hw.timestamp = UINT64_C(0x998877665544);
+    ggu_zero_mem(&rops, sizeof(rops));
+    rops.cookie = &hw;
+    rops.read_rptr = mock_read_rptr;
+    rops.write_wptr = mock_write_wptr;
+    rops.cache_publish = mock_cache_publish;
+    rops.barrier = mock_barrier;
+    rops.delay_us = mock_delay_us;
+    rops.check_fault = mock_check_fault;
+    rops.read_timestamp = mock_read_timestamp;
+
+    sops.cookie = &live_epoch;
+    sops.validate_hw_fence_epoch = mock_validate_hw_fence;
+
+    assert(ggu_ctx_init(ctx, 9u, GGU_VA_START, GGU_VA_SIZE, GGU_PAGE_SIZE) == GGU_OK);
+    assert(ggu_uc_selector_valid(GGU_SEL_GET_PARAM) == 1);
+    assert(ggu_uc_selector_valid(GGU_SEL_SYNCOBJ_IMPORT) == 1);
+    assert(ggu_uc_selector_valid(GGU_SEL_COUNT) == 0);
+
+    /* 1. GET_PARAM works read-only anytime with ring == NULL (hardware_ready=0) */
+    ggu_zero_mem(&preq, sizeof(preq));
+    preq.param = GGU_PARAM_CHIP_ID;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GET_PARAM, &preq, sizeof(preq),
+                           &prsp, sizeof(prsp), &used) == GGU_OK);
+    assert(used == sizeof(prsp) && prsp.value == 0x43051401u && strcmp(prsp.rev_name, "a750v2") == 0);
+
+    preq.param = GGU_PARAM_RING_READY;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GET_PARAM, &preq, sizeof(preq),
+                           &prsp, sizeof(prsp), &used) == GGU_OK);
+    assert(used == sizeof(prsp) && prsp.value == 0u);
+
+    /* 2. GEM_NEW / GEM_INFO / SYNCOBJ_IMPORT via dispatcher */
+    ggu_zero_mem(&nreq, sizeof(nreq));
+    nreq.size = 0x8000u;
+    nreq.flags = GGU_BO_WC;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GEM_NEW, &nreq, sizeof(nreq),
+                           &nrsp, sizeof(nrsp), &used) == GGU_OK);
+    assert(used == sizeof(nrsp) && nrsp.handle != 0u && bt.live_count == 1u);
+
+    ggu_zero_mem(&ireq, sizeof(ireq));
+    ireq.handle = nrsp.handle;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GEM_INFO, &ireq, sizeof(ireq),
+                           &irsp, sizeof(irsp), &used) == GGU_OK);
+    assert(used == sizeof(irsp) && irsp.iova == nrsp.iova && irsp.size == 0x8000u);
+
+    ggu_zero_mem(&syreq, sizeof(syreq));
+    syreq.kind = GGU_SYNCOBJ_KIND_HW_FENCE_V1;
+    syreq.fence_abi = 1u;
+    syreq.provider_epoch = live_epoch;
+    syreq.queue_index = 1u;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_SYNCOBJ_IMPORT, &syreq, sizeof(syreq),
+                           &syrsp, sizeof(syrsp), &used) == GGU_OK);
+    assert(used == sizeof(syrsp) && syrsp.syncobj_handle != 0u);
+
+    /* 3. SUBMIT_IB and WAIT_FENCE cleanly return GGU_ERR_NOT_READY when ring == NULL */
+    ggu_zero_mem(&sreq, sizeof(sreq));
+    sreq.nr_ibs = 1u;
+    sreq.ibs[0].bo_handle = nrsp.handle;
+    sreq.ibs[0].dwords = 4u;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_SUBMIT_IB, &sreq, sizeof(sreq),
+                           &srsp, sizeof(srsp), &used) == GGU_ERR_NOT_READY);
+    assert(used == 0u);
+
+    ggu_zero_mem(&wreq, sizeof(wreq));
+    wreq.fence_seq64 = 1u;
+    assert(ggu_uc_dispatch(&dev, GGU_NULL, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_WAIT_FENCE, &wreq, sizeof(wreq),
+                           &wrsp, sizeof(wrsp), &used) == GGU_ERR_NOT_READY);
+    assert(used == 0u);
+
+    /* 4. With an active ring, SUBMIT_IB + WAIT_FENCE succeed through dispatcher */
+    assert(ggu_ring_init(&ring, hw.rb, 256u, &hw.fence32, 0x40090100ULL,
+                         &hw.fence64, 0x40090108ULL) == GGU_OK);
+    assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_SUBMIT_IB, &sreq, sizeof(sreq),
+                           &srsp, sizeof(srsp), &used) == GGU_OK);
+    assert(used == sizeof(srsp) && srsp.fence_seq64 == 1u);
+
+    wreq.fence_seq64 = srsp.fence_seq64;
+    assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_WAIT_FENCE, &wreq, sizeof(wreq),
+                           &wrsp, sizeof(wrsp), &used) == GGU_OK);
+    assert(used == sizeof(wrsp) && wrsp.signaled == 1u);
+
+    /* 5. Wrong input/output struct sizes & invalid selector rejected cleanly */
+    assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GET_PARAM, &preq, sizeof(preq) - 1u,
+                           &prsp, sizeof(prsp), &used) == GGU_ERR_INVAL);
+    assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GEM_CLOSE, &creq, sizeof(creq),
+                           &prsp, 4u, &used) == GGU_ERR_INVAL);
+    assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_COUNT, &preq, sizeof(preq),
+                           &prsp, sizeof(prsp), &used) == GGU_ERR_INVAL);
+
+    /* 6. GEM_CLOSE via dispatcher frees backing cleanly */
+    ggu_zero_mem(&creq, sizeof(creq));
+    creq.handle = nrsp.handle;
+    assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
+                           GGU_SEL_GEM_CLOSE, &creq, sizeof(creq),
+                           GGU_NULL, 0u, &used) == GGU_OK);
+    assert(used == 0u && bt.live_count == 0u);
+
+    assert(ggu_ctx_teardown(ctx, &bo_ops, GGU_NULL) == GGU_OK);
+    free(ctx);
+}
+
 int main(void)
 {
     test_get_param();
     test_pm4_packets_and_odd_parity();
     test_bo_lifecycle_va_coalescing_and_teardown();
     test_submit_wraparound_fences_and_syncobj();
-    puts("Adreno 750v2 G5 MSM-ABI UABI/BO/VA/PM4/RB0/Fence/Syncobj suite passed");
+    test_userclient_dispatch();
+    puts("Adreno 750v2 G5 MSM-ABI UABI/BO/VA/PM4/RB0/Fence/Syncobj/UserClient suite passed");
     return 0;
 }

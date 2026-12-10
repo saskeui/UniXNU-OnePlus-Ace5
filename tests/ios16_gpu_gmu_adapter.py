@@ -55,6 +55,8 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_gpu_g3_probe.h"
 #include "giulia_gpu_a750_start.h"
 #include "giulia_gpu_a750_ring.h"
+#include "giulia_gpu_uabi.h"
+#include "giulia_gpu_submit.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
@@ -63,7 +65,7 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 struct GiuliaGPU {
     unsigned mode, reservationCount, firmwarePowerState, hfiIndex;
     bool hostPrepared, firmwareVerified, smmuActive, gmuFaulted;
-    bool gmuWindowMapped, gmuActive, manualMemoryPinned, platformPoisoned, zapAuthenticated;
+    bool gmuWindowMapped, gmuActive, manualMemoryPinned, platformPoisoned, zapAuthenticated, hardwareReady;
     uint64_t gmuRoot, gpuRoot;
     struct ggs_state scmState;
     struct gpp_report firmwarePower;
@@ -87,6 +89,7 @@ struct GiuliaGPU {
     int gmuProbeCommand();
     int a750StartCommand();
     int a750RingCommand();
+    int a750Ib1Command();
     static int platformScmCall(void *, struct ggs_regs *);
     static int platformScmDelay(void *, unsigned);
     static int readRegister(void *, unsigned, uint32_t, uint32_t *);
