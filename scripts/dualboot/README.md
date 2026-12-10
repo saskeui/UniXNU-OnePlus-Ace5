@@ -77,9 +77,9 @@ fastboot reboot
    ```bash
    fastboot flash boot_b giulia-ios16-boot_b.sparse.img
    ```
-4. Copy `scripts/dualboot/slot_retry_ace5.py` and `scripts/dualboot/switch_to_ios_ace5.sh` to `/data/adb/dualboot/` on rooted ColorOS 16:
-   - **Android -> iOS 16 (PC-free)**: run `su -c "sh /data/adb/dualboot/switch_to_ios_ace5.sh"` (arms `boot_b` with `tries=1` and reboots into iOS 16).
-   - **iOS 16 -> Android (PC-free)**: reboot/power-cycle the phone; `abl_b` sees `boot_b` `tries == 0 && !successful` and automatically returns to ColorOS 16 on Slot A!
+4. Copy `scripts/dualboot/slot_retry_ace5` (zero-dependency static ARM64 binary built from `slot_retry_ace5.c`, so **no Termux/Python is required on the phone**), `scripts/dualboot/slot_retry_ace5.py`, and `scripts/dualboot/switch_to_ios_ace5.sh` to `/data/adb/dualboot/` on rooted ColorOS 16, and optionally install the 1-tap KernelSU/YuSU module (`scripts/dualboot/ksu-module/{module.prop, action.sh}`) to `/data/adb/modules/ace5_ios16_dualboot/`:
+   - **Android -> iOS 16 (PC-free, 1 tap)**: open KernelSU / YuSU Manager → Modules → tap **▶ Action** on **Ace 5 iOS 16 Dual-Boot Switcher** (or run `su -c "sh /data/adb/dualboot/switch_to_ios_ace5.sh"`). This arms `boot_b` with `tries=1` and reboots straight into standalone 8-core iOS 16.
+   - **iOS 16 -> Android (PC-free)**: reboot or power-cycle the phone; `abl_b` sees `boot_b` `tries == 0 && !successful` and automatically returns to ColorOS 16 on Slot A!
 
 ## Rollback Instructions
 
