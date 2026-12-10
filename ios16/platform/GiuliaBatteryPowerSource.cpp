@@ -108,7 +108,8 @@ gbat_spmi_io_delay_us(void *ctx, unsigned us)
 class GiuliaBatteryPowerSource : public IOPMPowerSource {
 	OSDeclareDefaultStructors(GiuliaBatteryPowerSource);
 public:
-	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
+	bool init(void) APPLE_KEXT_OVERRIDE { return init((OSDictionary *)NULL); }
+	bool init(OSDictionary *dictionary) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
@@ -181,7 +182,9 @@ GiuliaBatteryPowerSource::putNumber(const char *key, UInt32 value)
 		setPSProperty(symbol, number);
 	}
 	OSSafeReleaseNULL(number);
-	OSSafeReleaseNULL(symbol);
+	if (symbol) {
+		symbol->release();
+	}
 }
 
 void
@@ -203,24 +206,26 @@ GiuliaBatteryPowerSource::putString(const char *key, const char *value)
 		setPSProperty(symbol, str);
 	}
 	OSSafeReleaseNULL(str);
-	OSSafeReleaseNULL(symbol);
+	if (symbol) {
+		symbol->release();
+	}
 }
 
 void
 GiuliaBatteryPowerSource::publishProps(const struct gbat_power_source_props *p)
 {
 	setBatteryInstalled(p->battery_installed != 0u);
-	setCurrentCapacity((int)p->current_capacity);
-	setMaxCapacity((int)p->max_capacity);
+	setCurrentCapacity((unsigned int)p->current_capacity);
+	setMaxCapacity((unsigned int)p->max_capacity);
 	setExternalConnected(p->external_connected != 0u);
 	setExternalChargeCapable(p->external_charge_capable != 0u);
 	setIsCharging(p->is_charging != 0u);
 	setAtWarnLevel(p->at_warn_level != 0u);
 	setAtCriticalLevel(p->at_critical_level != 0u);
-	setVoltage((int)p->voltage_mv);
+	setVoltage((unsigned int)p->voltage_mv);
 	setAmperage((int)p->amperage_ma);
 	setTimeRemaining((int)p->time_remaining);
-	setCycleCount((int)p->cycle_count);
+	setCycleCount((unsigned int)p->cycle_count);
 
 	putBool("FullyCharged", p->fully_charged != 0u);
 	putBool("AppleRawExternalConnected", p->external_connected != 0u);

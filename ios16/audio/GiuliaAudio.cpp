@@ -35,7 +35,6 @@
 #endif
 
 extern "C" { extern unsigned long gPhysBase,gPhysSize,gVirtBase; }
-extern const struct mach_header_64 _mh_execute_header;
 static const struct ga_platform *audioPlatform;
 static unsigned audioRequest,audioOnline,audioClosing;
 static unsigned audioOwner,audioRegistering;
