@@ -90,8 +90,12 @@ class Terminal(unittest.TestCase):
         self.assertEqual(terminal.wire_command('platform.pas.probe'), b'platform.pas.probe\n')
         self.assertEqual(terminal.wire_command('platform.smem.status'), b'platform.smem.status\n')
         self.assertEqual(terminal.wire_command('platform.media.status'), b'platform.media.status\n')
+        self.assertEqual(terminal.wire_command('platform.nfc.probe'), b'platform.nfc.probe\n')
+        self.assertEqual(terminal.wire_command('platform.vpu.probe'), b'platform.vpu.probe\n')
         for command in ('platform.pas.probe now', 'platform.smem.status now', 'platform.media.status now',
+                        'platform.nfc.probe now', 'platform.vpu.probe now',
                         'platform.pas.probe;ping', 'platform.smem.status\nping', 'platform.media.status;ping',
+                        'platform.nfc.probe;ping', 'platform.vpu.probe\nping',
                         'platform.media.status\nping', 'platform.media.write',
                         'platform.pas.reset', 'platform.smem.write', 'platform.unknown'):
             with self.assertRaises(ValueError):
@@ -101,11 +105,17 @@ class Terminal(unittest.TestCase):
             try:
                 capture.feed(b'GIULIA PLATFORM: pas.probe rc=0 smc64=1 pil_avail=0x3f adsp=1 writes=0\n'
                              b'GIULIA PLATFORM: smem.status pa=0x81d00000 smem_rc=0 toc=1 writes=0\n'
-                             b'GIULIA MEDIA: iris(st=gcc-off,ahb=0,mvs0c=0,mvs0=0,fw=0) cam(st=gcc-off,ahb=0,titan=0,ver=-,icp=0,i2c3=0) nfc(st=clk-off,i2c=0,ven=0,irq=0,gate=0x63) reads=48 writes=0\n')
-                self.assertEqual(len(capture.filtered('platform')), 3)
+                             b'GIULIA MEDIA: iris(st=gcc-off,ahb=0,mvs0c=0,mvs0=0,fw=0) cam(st=gcc-off,ahb=0,titan=0,ver=-,icp=0,i2c3=0) nfc(st=clk-off,i2c=0,ven=0,irq=0,gate=0x63) reads=48 writes=0\n'
+                             b'GIULIA NFC: probe rc=0 step=0 xport=geni-fifo addr=0x28 ack=1 nci_ok=1 ver=0x20 mfg=0x4 restored=1\n'
+                             b'GIULIA VPU: probe rc=0 step=0 vcc=1 mvs0c(on=1,rpmh=0,clk=1) iris(ok=1,ver=0x30030001) restored=1\n')
+                self.assertEqual(len(capture.filtered('platform')), 5)
                 commands = terminal.Commands(capture, 'fake')
                 with self.assertRaises(ValueError):
                     commands.accept('watch platform.pas.probe 2')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch platform.nfc.probe 2')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch platform.vpu.probe 2')
                 self.assertEqual(commands.accept('watch platform.smem.status 2'), 'Polling enabled.')
                 self.assertEqual(commands.accept('watch platform.media.status 2'), 'Polling enabled.')
                 commands.watch = None
@@ -113,6 +123,8 @@ class Terminal(unittest.TestCase):
                 self.assertNotIn('platform.pas.probe', commands.queue)
                 self.assertNotIn('platform.smem.status', commands.queue)
                 self.assertNotIn('platform.media.status', commands.queue)
+                self.assertNotIn('platform.nfc.probe', commands.queue)
+                self.assertNotIn('platform.vpu.probe', commands.queue)
             finally:
                 capture.close()
 

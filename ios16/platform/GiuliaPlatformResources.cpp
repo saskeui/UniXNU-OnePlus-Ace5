@@ -8,6 +8,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
 #ifndef UINT64_C
 #define UINT64_C(x) x##ULL
 #endif
@@ -518,6 +519,314 @@ static void giulia_platform_media_status_run(void)
         (unsigned)rep.nfc.irq_high, (unsigned)rep.nfc.vbat_high);
 }
 
+/* ---- Wave 8D: Double-opt-in live NFC (0x28) & Iris VPU (0x0aaf0000/0x0aa00000) probes ----
+ * Strictly requires BOTH giulia_debug=1 AND giulia_media_probe=1.
+ * Completely separate from platform.media.status (which remains 100% kIOMapReadOnly / writes=0).
+ */
+struct GiuliaRwAperture {
+    IOMemoryDescriptor *desc;
+    IOMemoryMap *map;
+    uintptr_t base;
+    uint32_t bytes;
+    uint8_t writable;
+    uint8_t failed;
+};
+
+struct GiuliaMediaRwCtx {
+    struct GiuliaRwAperture spaces[GMSP_SPACE_COUNT];
+    struct GiuliaRwAperture tlmm_pins[GIULIA_MEDIA_TLMM_PIN_COUNT];
+};
+
+static int giulia_platform_media_probe_opted_in(void)
+{
+    int debug_en = 0;
+    int media_en = 0;
+    (void)PE_parse_boot_argn("giulia_debug", &debug_en, sizeof(debug_en));
+    (void)PE_parse_boot_argn("giulia_media_probe", &media_en, sizeof(media_en));
+    return (debug_en == 1 && media_en == 1) ? 1 : 0;
+}
+
+static void giulia_rw_aperture_close(struct GiuliaRwAperture *slot)
+{
+    if (!slot) {
+        return;
+    }
+    OSSafeReleaseNULL(slot->map);
+    OSSafeReleaseNULL(slot->desc);
+    slot->base = 0u;
+    slot->bytes = 0u;
+    slot->writable = 0u;
+    slot->failed = 0u;
+}
+
+static int giulia_rw_aperture_open(struct GiuliaRwAperture *slot, uint64_t phys,
+    uint32_t bytes, uint8_t writable)
+{
+    if (!slot || gmsp_validate_phys_span(phys, bytes) != GMSP_OK) {
+        return -1;
+    }
+    if (slot->base) {
+        if (slot->bytes < bytes) {
+            return -1;
+        }
+        if (writable && !slot->writable) {
+            return -1;
+        }
+        return 0;
+    }
+    if (slot->failed) {
+        return -1;
+    }
+    IODirection dir = writable ? kIODirectionInOut : kIODirectionIn;
+    IOOptionBits mapOpts = writable
+        ? (IOOptionBits)kIOMapInhibitCache
+        : (IOOptionBits)(kIOMapReadOnly | kIOMapInhibitCache);
+    slot->desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)phys, (IOByteCount)bytes, dir);
+    slot->map = slot->desc ? slot->desc->map(mapOpts) : NULL;
+    if (!slot->map || slot->map->getVirtualAddress() == 0 ||
+        slot->map->getLength() < (IOByteCount)bytes) {
+        giulia_rw_aperture_close(slot);
+        slot->failed = 1u;
+        return -1;
+    }
+    slot->base = (uintptr_t)slot->map->getVirtualAddress();
+    slot->bytes = bytes;
+    slot->writable = writable;
+    return 0;
+}
+
+static int giulia_media_rw_space_writable(unsigned space)
+{
+    return (space == GMSP_SPACE_GCC ||
+            space == GMSP_SPACE_VIDEOCC ||
+            space == GMSP_SPACE_NFC_I2C) ? 1 : 0;
+}
+
+static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
+{
+    if (gmsp_validate_mmio_access(space, offset) != GMSP_OK) {
+        return 0;
+    }
+    if (space == GMSP_SPACE_GCC) {
+        return (offset == GMSP_GCC_APCS_VOTE1 ||
+                offset == GMSP_GCC_QUP1_S0_CMD_RCGR ||
+                offset == GMSP_GCC_QUP1_S0_CFG_RCGR ||
+                offset == GMSP_GCC_VIDEO_AHB_CBCR ||
+                offset == GMSP_GCC_VIDEO_AXI0_CBCR ||
+                offset == GMSP_GCC_VIDEO_XO_CBCR) ? 1 : 0;
+    }
+    if (space == GMSP_SPACE_VIDEOCC) {
+        return (offset == GMSP_VIDEOCC_MVS0_CMD_RCGR ||
+                offset == GMSP_VIDEOCC_MVS0_CFG_RCGR ||
+                offset == GMSP_VIDEOCC_MVS0C_GDSCR ||
+                offset == GMSP_VIDEOCC_MVS0C_CBCR ||
+                offset == GMSP_VIDEOCC_AHB_CBCR ||
+                offset == GMSP_VIDEOCC_XO_CBCR) ? 1 : 0;
+    }
+    if (space == GMSP_SPACE_NFC_I2C) {
+        return (offset <= GMSP_NFC_I2C_BYTES - 4u) ? 1 : 0;
+    }
+    if (space == GMSP_SPACE_TLMM) {
+        uint32_t gpio = offset / GMSP_TLMM_STRIDE;
+        uint32_t pin_off = offset % GMSP_TLMM_STRIDE;
+        if (gmsp_gpio_is_tz_reserved(gpio)) {
+            return 0;
+        }
+        if (gpio != GMSP_NFC_GPIO_SDA && gpio != GMSP_NFC_GPIO_SCL) {
+            return 0;
+        }
+        return (pin_off == GMSP_TLMM_CFG_OFF || pin_off == GMSP_TLMM_IO_OFF) ? 1 : 0;
+    }
+    /* IRIS_VPU (0x0aa00000), QUP1_WRAP, CAMCC, CAM_*, QUP2_* are NEVER writable! */
+    return 0;
+}
+
+static int giulia_media_rw_resolve(struct GiuliaMediaRwCtx *ctx, unsigned space,
+    uint32_t offset, uint8_t want_write, struct GiuliaRwAperture **slot_out,
+    uint64_t *phys_out, uint32_t *map_bytes_out, uint32_t *reg_off_out, uint8_t *map_wr_out)
+{
+    if (!ctx || gmsp_validate_mmio_access(space, offset) != GMSP_OK) {
+        return -1;
+    }
+    if (want_write && !giulia_media_rw_write_allowed(space, offset)) {
+        return -1;
+    }
+    if (space == GMSP_SPACE_TLMM) {
+        uint32_t gpio = offset / GMSP_TLMM_STRIDE;
+        uint32_t pin_off = offset % GMSP_TLMM_STRIDE;
+        int pin_idx = giulia_media_tlmm_slot(gpio);
+        if (pin_idx < 0 || gmsp_gpio_is_tz_reserved(gpio) ||
+            (pin_off != GMSP_TLMM_CFG_OFF && pin_off != GMSP_TLMM_IO_OFF)) {
+            return -1;
+        }
+        *slot_out = &ctx->tlmm_pins[(unsigned)pin_idx];
+        *phys_out = GMSP_TLMM_GPIO_PHYS + (uint64_t)gpio * (uint64_t)GMSP_TLMM_STRIDE;
+        *map_bytes_out = GMSP_TLMM_STRIDE;
+        *reg_off_out = pin_off;
+        *map_wr_out = (uint8_t)((gpio == GMSP_NFC_GPIO_SDA || gpio == GMSP_NFC_GPIO_SCL) ? 1u : 0u);
+        return 0;
+    }
+    const struct gmsp_aperture_info *info = gmsp_aperture_desc(space);
+    if (!info || space >= GMSP_SPACE_COUNT) {
+        return -1;
+    }
+    *slot_out = &ctx->spaces[space];
+    *phys_out = info->phys;
+    *map_bytes_out = (space == GMSP_SPACE_GCC && info->bytes > GIULIA_MEDIA_GCC_MAP_BYTES)
+        ? GIULIA_MEDIA_GCC_MAP_BYTES
+        : info->bytes;
+    *reg_off_out = offset;
+    *map_wr_out = (uint8_t)giulia_media_rw_space_writable(space);
+    if (*map_bytes_out < 4u || *reg_off_out > *map_bytes_out - 4u) {
+        return -1;
+    }
+    return 0;
+}
+
+static int giulia_media_rw_read32(void *cookie, unsigned space, uint32_t offset, uint32_t *value)
+{
+    struct GiuliaMediaRwCtx *ctx = (struct GiuliaMediaRwCtx *)cookie;
+    struct GiuliaRwAperture *slot = NULL;
+    uint64_t phys = 0u;
+    uint32_t map_bytes = 0u;
+    uint32_t reg_off = 0u;
+    uint8_t map_wr = 0u;
+    if (!value || giulia_media_rw_resolve(ctx, space, offset, 0u, &slot,
+            &phys, &map_bytes, &reg_off, &map_wr) != 0) {
+        return -1;
+    }
+    if (giulia_rw_aperture_open(slot, phys, map_bytes, map_wr) != 0) {
+        return -1;
+    }
+#if defined(__aarch64__) && !defined(GMSP_HOST_TEST)
+    *value = gmsp_aarch64_mmio_read32(slot->base, reg_off);
+#else
+    *value = *(const volatile uint32_t *)(slot->base + (uintptr_t)reg_off);
+#endif
+    return 0;
+}
+
+static int giulia_media_rw_write32(void *cookie, unsigned space, uint32_t offset, uint32_t value)
+{
+    struct GiuliaMediaRwCtx *ctx = (struct GiuliaMediaRwCtx *)cookie;
+    struct GiuliaRwAperture *slot = NULL;
+    uint64_t phys = 0u;
+    uint32_t map_bytes = 0u;
+    uint32_t reg_off = 0u;
+    uint8_t map_wr = 0u;
+    if (giulia_media_rw_resolve(ctx, space, offset, 1u, &slot,
+            &phys, &map_bytes, &reg_off, &map_wr) != 0 || !map_wr) {
+        return -1;
+    }
+    if (giulia_rw_aperture_open(slot, phys, map_bytes, 1u) != 0) {
+        return -1;
+    }
+#if defined(__aarch64__) && !defined(GMSP_HOST_TEST)
+    gmsp_aarch64_mmio_write32(slot->base, reg_off, value);
+#else
+    *(volatile uint32_t *)(slot->base + (uintptr_t)reg_off) = value;
+#endif
+    return 0;
+}
+
+static int giulia_media_rw_delay_us(void *cookie, uint32_t us)
+{
+    (void)cookie;
+    if (us > GMSP_LIVE_XFER_MAX_US) {
+        us = GMSP_LIVE_XFER_MAX_US;
+    }
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+    IODelay(us);
+#endif
+    return 0;
+}
+
+static void giulia_media_rw_ctx_release(struct GiuliaMediaRwCtx *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    for (unsigned i = 0u; i < GMSP_SPACE_COUNT; i++) {
+        giulia_rw_aperture_close(&ctx->spaces[i]);
+    }
+    for (unsigned i = 0u; i < GIULIA_MEDIA_TLMM_PIN_COUNT; i++) {
+        giulia_rw_aperture_close(&ctx->tlmm_pins[i]);
+    }
+}
+
+static void giulia_platform_nfc_probe_run(void)
+{
+    if (!giulia_platform_media_probe_opted_in()) {
+        IOLog("GIULIA NFC: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+    struct GiuliaMediaRwCtx ctx;
+    gmsp_zero(&ctx, sizeof(ctx));
+    struct gmsp_nfc_probe_cfg cfg;
+    gmsp_nfc_probe_default_cfg(&cfg);
+    struct gmsp_nfc_probe_result res;
+    gmsp_zero(&res, sizeof(res));
+
+    const struct gmsp_live_io liveIo = {
+        &ctx,
+        giulia_media_rw_read32,
+        giulia_media_rw_write32,
+        giulia_media_rw_delay_us
+    };
+    (void)gmsp_nfc_live_probe(&liveIo, &cfg, &res);
+    giulia_media_rw_ctx_release(&ctx);
+
+    char line[512];
+    if (giulia_media_nfc_format_probe(&res, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA NFC: probe_detail qup_ver=0x%x fw_rev=0x%x s0_cbcr=0x%x->0x%x vote1=0x%x->0x%x ios=0x%x/0x%x m_irq=0x%x fifo_d=%u aborts=%u\n",
+        (unsigned)res.qup_hw_ver, (unsigned)res.se_fw_rev,
+        (unsigned)res.s0_cbcr_before, (unsigned)res.s0_cbcr_after,
+        (unsigned)res.vote1_before, (unsigned)res.vote1_after,
+        (unsigned)res.se_ios_before, (unsigned)res.se_ios_after,
+        (unsigned)res.last_m_irq, (unsigned)res.se_fifo_depth,
+        (unsigned)res.aborts_issued);
+}
+
+static void giulia_platform_vpu_probe_run(void)
+{
+    if (!giulia_platform_media_probe_opted_in()) {
+        IOLog("GIULIA VPU: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+    struct GiuliaMediaRwCtx ctx;
+    gmsp_zero(&ctx, sizeof(ctx));
+    struct gmsp_vpu_probe_cfg cfg;
+    gmsp_vpu_probe_default_cfg(&cfg);
+    struct gmsp_vpu_probe_result res;
+    gmsp_zero(&res, sizeof(res));
+
+    const struct gmsp_live_io liveIo = {
+        &ctx,
+        giulia_media_rw_read32,
+        giulia_media_rw_write32,
+        giulia_media_rw_delay_us
+    };
+    (void)gmsp_vpu_live_probe(&liveIo, &cfg, &res);
+    giulia_media_rw_ctx_release(&ctx);
+
+    char line[512];
+    if (giulia_media_vpu_format_probe(&res, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA VPU: probe_detail vid_ahb=0x%x->0x%x pll0=0x%x pll1=0x%x vcc_ahb=0x%x vcc_xo=0x%x mvs0c=0x%x->0x%x cfg=0x%x cbcr=0x%x mvs0=0x%x/0x%x mvs1c=0x%x mvs1=0x%x aon_lpi=0x%x\n",
+        (unsigned)res.vid_ahb_before, (unsigned)res.vid_ahb_after,
+        (unsigned)res.pll0_mode, (unsigned)res.pll1_mode,
+        (unsigned)res.vcc_ahb_cbcr, (unsigned)res.vcc_xo_cbcr,
+        (unsigned)res.mvs0c_gdscr_before, (unsigned)res.mvs0c_gdscr_after,
+        (unsigned)res.mvs0c_cfg_gdscr, (unsigned)res.mvs0c_cbcr,
+        (unsigned)res.mvs0_gdscr, (unsigned)res.mvs0_cbcr,
+        (unsigned)res.mvs1c_gdscr, (unsigned)res.mvs1_gdscr,
+        (unsigned)res.iris_aon_lpi);
+}
+
 extern "C" int giulia_platform_terminal(const char *cmd)
 {
     if (!cmd) {
@@ -526,9 +835,11 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     int is_pas = !strcmp(cmd, "platform.pas.probe");
     int is_smem = !strcmp(cmd, "platform.smem.status");
     int is_media = !strcmp(cmd, "platform.media.status");
-    if (!is_pas && !is_smem && !is_media) {
+    int is_nfc = !strcmp(cmd, "platform.nfc.probe");
+    int is_vpu = !strcmp(cmd, "platform.vpu.probe");
+    if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe writes=0\n");
             return 1;
         }
         return 0;
@@ -541,8 +852,12 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         giulia_platform_pas_probe_run();
     } else if (is_smem) {
         giulia_platform_smem_status_run();
-    } else {
+    } else if (is_media) {
         giulia_platform_media_status_run();
+    } else if (is_nfc) {
+        giulia_platform_nfc_probe_run();
+    } else {
+        giulia_platform_vpu_probe_run();
     }
     __atomic_store_n(&platformTerminalBusy, 0u, __ATOMIC_RELEASE);
     return 1;

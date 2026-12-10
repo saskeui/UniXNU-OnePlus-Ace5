@@ -50,12 +50,17 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertIn('gmsp_aarch64_mmio_read32', src)
         self.assertIn('giulia_media_sensors_format_status(&rep, line, sizeof(line))', src)
         self.assertIn('"platform.media.status"', src)
-        # Strictly read-only mappings and guaranteed symmetric OSSafeReleaseNULL cleanup.
-        self.assertNotIn('kIODirectionInOut', src)
+        self.assertIn('"platform.nfc.probe"', src)
+        self.assertIn('"platform.vpu.probe"', src)
+        self.assertIn('giulia_platform_media_probe_opted_in()', src)
+        self.assertIn('gmsp_gpio_is_tz_reserved(gpio)', src)
+        self.assertIn('gmsp_aarch64_mmio_write32', src)
+        # Strictly read-only mappings for pas/smem/media.status, plus whitelisted RW
+        # aperture for double-opt-in nfc/vpu probes, with symmetric OSSafeReleaseNULL cleanup.
         self.assertNotIn('kIODirectionOut', src)
-        self.assertEqual(src.count('IOMemoryDescriptor::withPhysicalAddress('), 4)
+        self.assertEqual(src.count('IOMemoryDescriptor::withPhysicalAddress('), 5)
         self.assertEqual(src.count('->map(kIOMapReadOnly | kIOMapInhibitCache)'), 4)
-        self.assertEqual(src.count('OSSafeReleaseNULL('), 8)
+        self.assertEqual(src.count('OSSafeReleaseNULL('), 10)
         for release_sym in ('smemMap', 'smemDesc', 'ipccMap', 'ipccDesc',
                             'hwlMap', 'hwlDesc', 'slot->map', 'slot->desc'):
             self.assertIn(f'OSSafeReleaseNULL({release_sym})', src)
@@ -67,7 +72,9 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertIn('extern int giulia_platform_terminal(const char *cmd);', inc)
         self.assertIn('if(giulia_platform_terminal(cmd))return 1;', inc)
         self.assertIn('"platform.media.status"', inc)
-        self.assertIn('GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status compiled=%u', inc)
+        self.assertIn('"platform.nfc.probe"', inc)
+        self.assertIn('"platform.vpu.probe"', inc)
+        self.assertIn('GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe compiled=%u', inc)
 
     def test_platform_media_terminal_host_execution_leak_free(self):
         compiler = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++')
@@ -94,11 +101,24 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
 using IOPhysicalAddress = uint64_t;
 using IOByteCount = size_t;
 using IOInterruptState = unsigned;
+using IODirection = unsigned;
+using IOOptionBits = unsigned;
 enum {
     kIODirectionIn = 1u,
+    kIODirectionInOut = 3u,
     kIOMapReadOnly = 0x100u,
     kIOMapInhibitCache = 0x200u,
 };
+
+static int gBootDebug = 0;
+static int gBootMediaProbe = 0;
+static int PE_parse_boot_argn(const char *name, void *argptr, int max_len)
+{
+    if (!name || !argptr || max_len < (int)sizeof(int)) return 0;
+    if (!std::strcmp(name, "giulia_debug")) { *(int *)argptr = gBootDebug; return gBootDebug != 0; }
+    if (!std::strcmp(name, "giulia_media_probe")) { *(int *)argptr = gBootMediaProbe; return gBootMediaProbe != 0; }
+    return 0;
+}
 
 struct IOSimpleLock { std::mutex m; };
 static IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock; }
@@ -149,7 +169,7 @@ struct IOMemoryDescriptor {
         }
     }
     static IOMemoryDescriptor *withPhysicalAddress(IOPhysicalAddress pa, IOByteCount bytes, unsigned dir) {
-        assert(dir == kIODirectionIn);
+        assert(dir == kIODirectionIn || dir == kIODirectionInOut);
         assert(!(pa < 0x81200000ULL && pa + bytes > 0x80000000ULL));
         ++gDescCalls;
         if (gFailDescAt && gDescCalls == gFailDescAt) {
@@ -160,7 +180,7 @@ struct IOMemoryDescriptor {
         return new IOMemoryDescriptor(pa, bytes);
     }
     IOMemoryMap *map(unsigned opts) {
-        assert(opts == (kIOMapReadOnly | kIOMapInhibitCache));
+        assert(opts == (kIOMapReadOnly | kIOMapInhibitCache) || opts == kIOMapInhibitCache);
         ++gMapCalls;
         if (gFailMapAt && gMapCalls == gFailMapAt) {
             return nullptr;
@@ -302,11 +322,58 @@ int main()
     assert(gLiveDescs == 0 && gLiveMaps == 0);
     assert(logs_contain("GIULIA PLATFORM: smem.status"));
 
-    /* 5. Invalid platform.* rejection and non-platform passthrough. */
+    /* 5. Double-opt-in guard for platform.nfc.probe & platform.vpu.probe:
+     *    ZERO mappings or writes unless BOTH giulia_debug=1 AND giulia_media_probe=1! */
+    gBootDebug = 0; gBootMediaProbe = 0;
+    gLogs.clear(); gMappedPhys.clear();
+    assert(giulia_platform_terminal("platform.nfc.probe") == 1);
+    assert(giulia_platform_terminal("platform.vpu.probe") == 1);
+    assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
+    assert(logs_contain("GIULIA NFC: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
+    assert(logs_contain("GIULIA VPU: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
+
+    gBootDebug = 1; gBootMediaProbe = 0;
+    gLogs.clear(); gMappedPhys.clear();
+    assert(giulia_platform_terminal("platform.nfc.probe") == 1);
+    assert(giulia_platform_terminal("platform.vpu.probe") == 1);
+    assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
+
+    /* 6. Double-opted-in host execution + strict write whitelist + zero leaks. */
+    gBootDebug = 1; gBootMediaProbe = 1;
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_IRIS_VPU, GMSP_IRIS_WRAP_HW_VERSION) == 0);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_TLMM, 36u * GMSP_TLMM_STRIDE) == 0);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_TLMM, 74u * GMSP_TLMM_STRIDE) == 0);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE) == 0);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE) == 1);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1) == 1);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR) == 1);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, 0x0u) == 0);
+
+    gLogs.clear(); gMappedPhys.clear();
+    assert(giulia_platform_terminal("platform.nfc.probe") == 1);
+    assert(gLiveDescs == 0 && gLiveMaps == 0);
+    assert(logs_contain("GIULIA NFC: probe "));
+    gLogs.clear(); gMappedPhys.clear();
+    assert(giulia_platform_terminal("platform.vpu.probe") == 1);
+    assert(gLiveDescs == 0 && gLiveMaps == 0);
+    assert(logs_contain("GIULIA VPU: probe "));
+
+    /* Fault injection on opt-in NFC & VPU probes -> ZERO leaks. */
+    for (unsigned step = 1u; step <= 4u; step++) {
+        gDescCalls = 0; gMapCalls = 0; gFailDescAt = step; gFailMapAt = 0;
+        assert(giulia_platform_terminal("platform.nfc.probe") == 1);
+        assert(gLiveDescs == 0 && gLiveMaps == 0);
+        assert(giulia_platform_terminal("platform.vpu.probe") == 1);
+        assert(gLiveDescs == 0 && gLiveMaps == 0);
+    }
+    gFailDescAt = 0; gFailMapAt = 0;
+
+    /* 7. Invalid platform.* rejection and non-platform passthrough. */
     gLogs.clear();
     assert(giulia_platform_terminal("platform.bogus") == 1);
     assert(logs_contain("rejected=invalid-command"));
-    assert(logs_contain("platform.media.status"));
+    assert(logs_contain("platform.nfc.probe"));
+    assert(logs_contain("platform.vpu.probe"));
     assert(giulia_platform_terminal("audio.status") == 0);
 
     std::puts("PASS: platform.media.status host execution (ASan/UBSan/LSan leak-free)");

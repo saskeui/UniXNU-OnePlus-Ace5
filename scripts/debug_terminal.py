@@ -22,7 +22,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'bt.status','bt.probe',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status',
-                   'platform.pas.probe','platform.smem.status','platform.media.status',
+                   'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
                    'audio.status','audio.map','audio.amp.probe','audio.preflight','audio.start','audio.stop','audio.test',
@@ -46,7 +46,7 @@ TOPICS = {
     'power': r'GIULIA POWER:|GIULIA CPUFREQ:|GIULIA BATTERY:|GIULIA IDLE:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
     'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
     'bt': r'GIULIA BT:|WCN7850|BT_KIWI|GENI.*898000|\bHCI\b|\bEDL\b',
-    'platform': r'GIULIA PLATFORM:|GIULIA MEDIA:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
+    'platform': r'GIULIA PLATFORM:|GIULIA MEDIA:|GIULIA NFC:|GIULIA VPU:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
     'all': r'.',
 }
 HELP = '''Device commands (new kernel needed except help/ping/status/replay/sample):
@@ -92,6 +92,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   platform.pas.probe      read-only SM8650 SCM64 PAS_IS_SUPPORTED probe for 9 subsystems (writes=0)
   platform.smem.status    read-only SM8650 SMEM 0x81d00000 TOC/SMP2P/GLINK & IPCC MPROC probe (writes=0)
   platform.media.status   read-only SM8650 Iris VPU/Titan 880 Cam/SN220T NFC clock-gated probe (writes=0)
+  platform.nfc.probe      opt-in NXP SN220T NFC 0x28 NCI CORE_RESET probe on QUP1 SE0 (giulia_debug=1 giulia_media_probe=1)
+  platform.vpu.probe      opt-in SM8650 VideoCC 0x0aaf0000 & Iris VPU v3.3 0x0aa00000 probe (giulia_debug=1 giulia_media_probe=1)
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)
@@ -395,7 +397,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','platform.pas.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.amp.probe','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','reboot.fastboot','haptics.buzz','bt.probe','screen.start','screen.stop','audio.amp.probe','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','display.dpu.flip') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:
