@@ -21,7 +21,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'haptics.status',
                    'bt.status','bt.probe',
                    'gpu.status','gpu.observe',
-                   'keys.status','power.status',
+                   'keys.status','power.status','battery.status','idle.status',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
                    'audio.status','audio.map','audio.preflight','audio.start','audio.stop','audio.test',
@@ -41,7 +41,7 @@ TOPICS = {
     'usb': r'USB|DEBUG:|TERM:.*usb',
     'process': r'SMP |pid=|launchd|SpringBoard|backboard',
     'panic': r'panic|fault|exception|crash|abort',
-    'power': r'GIULIA POWER:|GIULIA CPUFREQ:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
+    'power': r'GIULIA POWER:|GIULIA CPUFREQ:|GIULIA BATTERY:|GIULIA IDLE:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
     'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
     'bt': r'GIULIA BT:|WCN7850|BT_KIWI|GENI.*898000|\bHCI\b|\bEDL\b',
     'all': r'.',
@@ -81,6 +81,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   input.status            actual touch/keyboard/button service availability
   keys.status             cached physical key readings, delivery counters and errors
   power.status            live EPSS domain MHz, governor state, display-off and TSENS v2 C
+  battery.status          read-only PM8550B SPMI v7 / IOPMPowerSource battery & VBUS telemetry
+  idle.status             PSCI CPU_SUSPEND probe, screen-off EPSS floor & Prime cluster gating stats
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)

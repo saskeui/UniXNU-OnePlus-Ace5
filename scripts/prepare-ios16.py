@@ -194,13 +194,45 @@ def emit_cpufreq_patch(profile: Path, repo: Path, has_gui: bool = False):
         ' \tlock_trace = 1;\n'
         ' }\n'
     )
-    for name in ('giulia_platform_thermal.h', 'giulia_platform_cpufreq.h', 'giulia_platform_cpufreq.c'):
+    for name in ('giulia_platform_thermal.h', 'giulia_idle_power.h',
+                 'giulia_platform_cpufreq.h', 'giulia_platform_cpufreq.c'):
         data = kernel_source((repo / 'ios16/platform' / name).read_text())
         if name == 'giulia_platform_cpufreq.c':
             data = f'#define GIULIA_HAS_DISPLAY_POWER {1 if has_gui else 0}\n' + data
         patch += ''.join(difflib.unified_diff([], data.splitlines(True),
                                               fromfile='/dev/null', tofile='b/bsd/dev/' + name))
     (profile / '0092-giulia-cpufreq.patch').write_text(patch, encoding='utf-8', newline='\n')
+
+
+def emit_battery_patch(profile: Path, repo: Path):
+    from ios16_sources import kernel_source
+    patch = (
+        '--- a/iokit/conf/files.arm64\n+++ b/iokit/conf/files.arm64\n'
+        '@@ -9,5 +9,6 @@\n'
+        ' # SWEET device-tree platform (empty translation unit on other boards)\n'
+        ' iokit/Kernel/arm/SweetPlatformExpert.cpp                         optional iokitcpp\n'
+        ' \n'
+        ' iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp\n'
+        '+iokit/Kernel/arm/GiuliaBatteryPowerSource.cpp                    optional iokitcpp\n'
+        ' iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp\n'
+        '--- a/iokit/KernelConfigTables.cpp\n+++ b/iokit/KernelConfigTables.cpp\n'
+        '@@ -47,5 +47,10 @@\n'
+        '     "     \'IONameMatch\'     = \'qcom,kryo\';"\n'
+        '     "     \'IOProbeScore\'    = 10000:32;"\n'
+        '     "   },"\n'
+        '+    "   {"\n'
+        '+    "     \'IOClass\'         = GiuliaBatteryPowerSource;"\n'
+        '+    "     \'IOProviderClass\' = IOResources;"\n'
+        '+    "     \'IOMatchCategory\' = GiuliaBatteryPowerSource;"\n'
+        '+    "   },"\n'
+        '     "   {"\n'
+        '     "     \'IOClass\'         = AppleKeyStore;"\n'
+    )
+    for name in ('giulia_battery.h', 'GiuliaBatteryPowerSource.cpp'):
+        data = kernel_source((repo / 'ios16/platform' / name).read_text())
+        patch += ''.join(difflib.unified_diff([], data.splitlines(True),
+                                              fromfile='/dev/null', tofile='b/iokit/Kernel/arm/' + name))
+    (profile / '0093-giulia-battery.patch').write_text(patch, encoding='utf-8', newline='\n')
 
 def main():
     p = argparse.ArgumentParser()
@@ -495,6 +527,7 @@ def main():
     emit_aks_quiet_patch(a.out)
     emit_smp_poc_patch(a.out, Path(__file__).resolve().parents[1], has_gpu=a.gpu)
     emit_cpufreq_patch(a.out, Path(__file__).resolve().parents[1], has_gui=a.gui)
+    emit_battery_patch(a.out, Path(__file__).resolve().parents[1])
     (a.out/'capture-debug.ps1').write_text(capture)
     for name in ('debug-terminal.cmd', 'debug_terminal.py', 'ios16_screen.py', 'ios16_screen_viewer.html', 'terminal-requirements.txt'):
         shutil.copyfile(Path(__file__).resolve().parents[1]/'scripts'/name, a.out/name)

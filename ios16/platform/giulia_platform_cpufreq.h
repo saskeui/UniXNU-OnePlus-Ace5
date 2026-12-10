@@ -11,6 +11,7 @@
 
 #define GCF_MAX_ROWS              40u
 #define GCF_DOMAIN_COUNT          4u
+#define GCF_DOMAIN_PRIME          2u   /* CL3 / CPU7 (prime-x4) */
 #define GCF_DOMAIN_SIZE           0x1000u
 
 #define GCF_REG_ENABLE            0x000u
@@ -24,6 +25,7 @@
 #define GCF_IDLE_PCT              50u
 #define GCF_THERMAL_WARN_PCT      60u
 #define GCF_THERMAL_CRIT_PCT      40u
+#define GCF_THERMAL_EMERG_PCT     25u
 
 /* Dynamic governor timing intervals (milliseconds, integer-only). */
 #define GCF_IDLE_TIMEOUT_MS       1500ULL
@@ -38,6 +40,8 @@
 #define GCF_TEMP_WARN_LOW_DC      700   /* <  70.0 C -> clear warn */
 #define GCF_TEMP_CRIT_HIGH_DC     850   /* >= 85.0 C -> cap at 40% */
 #define GCF_TEMP_CRIT_LOW_DC      800   /* <  80.0 C -> step to warn */
+#define GCF_TEMP_EMERG_HIGH_DC    920   /* >= 92.0 C -> cap at 25% / floor */
+#define GCF_TEMP_EMERG_LOW_DC     870   /* <  87.0 C -> step to crit */
 
 enum gcf_gov_state {
     GCF_GOV_DISABLED = 0,
@@ -53,6 +57,7 @@ enum gcf_thermal_level {
     GCF_THERM_NORMAL = 0,
     GCF_THERM_WARN   = 1,
     GCF_THERM_CRIT   = 2,
+    GCF_THERM_EMERG  = 3,
 };
 
 struct gcf_domain_desc {
@@ -88,6 +93,7 @@ static inline const char *gcf_thermal_name(unsigned level)
     case GCF_THERM_NORMAL: return "normal";
     case GCF_THERM_WARN:   return "warn";
     case GCF_THERM_CRIT:   return "crit";
+    case GCF_THERM_EMERG:  return "emerg";
     default:               return "unknown";
     }
 }
@@ -145,17 +151,27 @@ static inline unsigned gcf_pick_sustained_row(const uint32_t *khz, unsigned coun
 
 static inline unsigned gcf_thermal_cap_pct(unsigned level)
 {
+    if (level == GCF_THERM_EMERG) return GCF_THERMAL_EMERG_PCT;
     if (level == GCF_THERM_CRIT) return GCF_THERMAL_CRIT_PCT;
     if (level == GCF_THERM_WARN) return GCF_THERMAL_WARN_PCT;
     return 100u;
 }
 
-/* Update thermal throttle level with 5.0 C hysteresis.
+/* Update thermal throttle level with 5.0 C hysteresis across 75/85/92 C tiers.
  * Fail-safe: if TSENS is unavailable/unreadable, stay GCF_THERM_NORMAL. */
 static inline unsigned gcf_thermal_update(unsigned prev_level, int32_t peak_dc,
                                           int tsens_valid)
 {
     if (!tsens_valid || peak_dc == GTS_TEMP_INVALID) {
+        return GCF_THERM_NORMAL;
+    }
+    if (peak_dc >= GCF_TEMP_EMERG_HIGH_DC) {
+        return GCF_THERM_EMERG;
+    }
+    if (prev_level == GCF_THERM_EMERG) {
+        if (peak_dc >= GCF_TEMP_EMERG_LOW_DC) return GCF_THERM_EMERG;
+        if (peak_dc >= GCF_TEMP_CRIT_LOW_DC) return GCF_THERM_CRIT;
+        if (peak_dc >= GCF_TEMP_WARN_LOW_DC) return GCF_THERM_WARN;
         return GCF_THERM_NORMAL;
     }
     if (peak_dc >= GCF_TEMP_CRIT_HIGH_DC) {

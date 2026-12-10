@@ -6,8 +6,10 @@
  *   giulia_cpufreq=1: read-only EPSS LUT + TSENS v2 audit.
  *   giulia_cpufreq=2: static ~80% max sustained OPP boost (+ optional cap).
  *   giulia_cpufreq=3: dynamic display/activity-coupled EPSS governor with
- *                     screen-off floor (row 0), 1.5s idle step-down (~50%),
- *                     <5ms wake-boost hook, and TSENS v2 thermal guard.
+ *                     screen-off floor (row 0), Prime CL3 gating, 1.5s idle
+ *                     step-down (~50%), <5ms wake-boost hook, TSENS v2 3-tier
+ *                     thermal guard (75/85/92 C), and opt-in giulia_core_idle=0|1|2
+ *                     standby/PSCI telemetry.
  */
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_SWEET)
@@ -20,6 +22,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "giulia_platform_cpufreq.h"
+#include "giulia_idle_power.h"
 
 #ifndef GIULIA_HAS_DISPLAY_POWER
 #define GIULIA_HAS_DISPLAY_POWER 0
@@ -28,16 +31,21 @@
 #if GIULIA_HAS_DISPLAY_POWER
 #include "../common/giulia_input_provider.h"
 static int gcf_display_is_off(void) { return giulia_display_is_off(); }
-static void gcf_register_display_wake(void (*cb)(void)) { giulia_display_register_wake(cb); }
+static void gcf_register_display_power_state(void (*cb)(int)) { giulia_display_register_power_state(cb); }
 #else
 static int gcf_display_is_off(void) { return 0; }
-static void gcf_register_display_wake(void (*cb)(void)) { (void)cb; }
+static void gcf_register_display_power_state(void (*cb)(int)) { (void)cb; }
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 void giulia_cpufreq_init(void);
 void giulia_cpufreq_boost(void);
+void giulia_power_on_display_state(int display_on);
 void giulia_power_status(void);
+int giulia_idle_format_status(char *buf, size_t size);
+void giulia_idle_status(void);
+int giulia_cpu_enter_idle(unsigned cpu);
+int32_t giulia_thermal_get_cached_peak_dc(void);
 
 struct gcf_domain_rt {
     vm_offset_t base;
@@ -61,14 +69,69 @@ static struct {
     unsigned target_pct;
     unsigned transitions;
     unsigned boosts;
+    unsigned sleeping_wait;
     unsigned sleeping_need_boost;
     uint32_t boost_seq;
+    uint32_t display_seq;
     uint64_t last_activity_ms;
+    uint64_t wake_req_ns;
+    int32_t cached_peak_dc;
+    unsigned idle_lock;
+    unsigned idle_ready;
+    struct gip_state idle;
     struct gcf_domain_rt dom[GCF_DOMAIN_COUNT];
     vm_offset_t tsens_base[GTS_CTRL_COUNT];
 } gcf;
 
 static int gcf_gov_wait_chan;
+
+static void gcf_idle_lock(void)
+{
+    while (__atomic_exchange_n(&gcf.idle_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+static void gcf_idle_unlock(void)
+{
+    __atomic_store_n(&gcf.idle_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static int64_t gcf_psci_smc(void *ctx, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2)
+{
+    (void)ctx;
+#if defined(__aarch64__)
+    register uint64_t x0 __asm__("x0") = fn;
+    register uint64_t x1 __asm__("x1") = a0;
+    register uint64_t x2 __asm__("x2") = a1;
+    register uint64_t x3 __asm__("x3") = a2;
+    __asm__ volatile("smc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        :
+        : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+    return (int64_t)(int32_t)(uint32_t)x0;
+#else
+    (void)fn; (void)a0; (void)a1; (void)a2;
+    return -1;
+#endif
+}
+
+static void gcf_cpu_wfi(void *ctx)
+{
+    (void)ctx;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy\nwfi" ::: "memory");
+#endif
+}
+
+static const struct gip_psci_ops gcf_psci_ops = {
+    NULL,
+    gcf_psci_smc,
+    gcf_cpu_wfi,
+};
 
 /* Strict non-writeback LDR/STR so Qualcomm Gunyah EL2 always sees ESR.ISV=1. */
 static uint32_t gcf_rd(vm_offset_t base, unsigned off)
@@ -85,11 +148,16 @@ static void gcf_wr(vm_offset_t base, unsigned off, uint32_t v)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-static uint64_t gcf_now_ms(void)
+static uint64_t gcf_now_ns(void)
 {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000000ULL;
+    return ns;
+}
+
+static uint64_t gcf_now_ms(void)
+{
+    return gcf_now_ns() / 1000000ULL;
 }
 
 static uint32_t gcf_tsens_read(void *cookie, unsigned ctrl, unsigned off)
@@ -155,12 +223,18 @@ static void gcf_map_tsens(void)
 
 static void gcf_apply_pct(unsigned pct, int force)
 {
+    struct gip_state snap;
+    gcf_idle_lock();
+    snap = gcf.idle;
+    gcf_idle_unlock();
+
     for (unsigned d = 0u; d < GCF_DOMAIN_COUNT; d++) {
         struct gcf_domain_rt *rt = &gcf.dom[d];
         if (!rt->mapped || !rt->enabled || !rt->active || rt->rows == 0u) {
             continue;
         }
-        unsigned row = gcf_pick_row_pct(rt->khz, rt->rows, pct, gcf.cap_khz);
+        unsigned dom_pct = gip_domain_target_pct(&snap, d, pct);
+        unsigned row = gcf_pick_row_pct(rt->khz, rt->rows, dom_pct, gcf.cap_khz);
         if (force || !rt->applied_valid || row != rt->target_row) {
             gcf_wr(rt->base, GCF_REG_PERF_STATE, row);
             rt->applied_valid = 1u;
@@ -174,6 +248,17 @@ void giulia_cpufreq_boost(void)
     if (__atomic_load_n(&gcf.mode, __ATOMIC_ACQUIRE) != 3) {
         return;
     }
+    /* Pause high-rate boost wakeups while OLED display is in standby OFF. */
+    if (gcf_display_is_off()) {
+        return;
+    }
+    int paused = 0;
+    gcf_idle_lock();
+    paused = gip_should_pause_boost(&gcf.idle);
+    gcf_idle_unlock();
+    if (paused) {
+        return;
+    }
     __atomic_store_n(&gcf.last_activity_ms, gcf_now_ms(), __ATOMIC_RELEASE);
     __atomic_fetch_add(&gcf.boosts, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gcf.boost_seq, 1u, __ATOMIC_SEQ_CST);
@@ -182,23 +267,54 @@ void giulia_cpufreq_boost(void)
     }
 }
 
-static void gcf_panel_wake(void)
+void giulia_power_on_display_state(int display_on)
 {
-    giulia_cpufreq_boost();
+    uint64_t now_ns = gcf_now_ns();
+    uint64_t now_ms = now_ns / 1000000ULL;
+    int changed = 0;
+
+    gcf_idle_lock();
+    if (!gcf.idle_ready) {
+        gip_init(&gcf.idle, (unsigned)GIP_IDLE_DISABLED);
+        gcf.idle_ready = 1u;
+    }
+    changed = gip_on_display_state(&gcf.idle, display_on, now_ms);
+    gcf_idle_unlock();
+
+    if (display_on != 0) {
+        __atomic_store_n(&gcf.wake_req_ns, now_ns, __ATOMIC_RELEASE);
+        __atomic_store_n(&gcf.last_activity_ms, now_ms, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gcf.boosts, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gcf.boost_seq, 1u, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_store_n(&gcf.wake_req_ns, 0ULL, __ATOMIC_RELEASE);
+    }
+
+    if (changed || display_on != 0) {
+        __atomic_fetch_add(&gcf.display_seq, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&gcf.sleeping_wait, __ATOMIC_SEQ_CST) != 0u) {
+            thread_wakeup((event_t)&gcf_gov_wait_chan);
+        }
+    }
 }
 
-static void gcf_wait_ms(unsigned ms, uint32_t seen_seq, int need_boost_wake)
+static void gcf_wait_ms(unsigned ms, uint32_t seen_boost_seq,
+                        uint32_t seen_disp_seq, int need_boost_wake)
 {
     uint64_t deadline;
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
     (void)assert_wait_deadline((event_t)&gcf_gov_wait_chan, THREAD_UNINT, deadline);
+    __atomic_store_n(&gcf.sleeping_wait, 1u, __ATOMIC_SEQ_CST);
     if (need_boost_wake) {
         __atomic_store_n(&gcf.sleeping_need_boost, 1u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&gcf.boost_seq, __ATOMIC_SEQ_CST) != seen_seq) {
-            thread_wakeup((event_t)&gcf_gov_wait_chan);
-        }
+    }
+    if (__atomic_load_n(&gcf.display_seq, __ATOMIC_SEQ_CST) != seen_disp_seq ||
+        (need_boost_wake &&
+         __atomic_load_n(&gcf.boost_seq, __ATOMIC_SEQ_CST) != seen_boost_seq)) {
+        thread_wakeup((event_t)&gcf_gov_wait_chan);
     }
     thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&gcf.sleeping_wait, 0u, __ATOMIC_RELEASE);
     if (need_boost_wake) {
         __atomic_store_n(&gcf.sleeping_need_boost, 0u, __ATOMIC_RELEASE);
     }
@@ -222,14 +338,22 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
 
     for (;;) {
         uint32_t seen_seq = __atomic_load_n(&gcf.boost_seq, __ATOMIC_ACQUIRE);
+        uint32_t seen_disp = __atomic_load_n(&gcf.display_seq, __ATOMIC_ACQUIRE);
         uint64_t now_ms = gcf_now_ms();
         uint64_t last_act = __atomic_load_n(&gcf.last_activity_ms, __ATOMIC_ACQUIRE);
         int dark = gcf_display_is_off();
+
+        gcf_idle_lock();
+        if (dark != (int)gcf.idle.display_off) {
+            (void)gip_on_display_state(&gcf.idle, dark ? 0 : 1, now_ms);
+        }
+        gcf_idle_unlock();
 
         if (gcf.tsens_enabled && (!have_tsens_poll || now_ms >= next_tsens_ms)) {
             unsigned valid = gts_sample_all(&gcf_tsens_io, &snap);
             cached_tsens_valid = (valid > 0u);
             cached_peak_dc = cached_tsens_valid ? snap.peak_dc : GTS_TEMP_INVALID;
+            __atomic_store_n(&gcf.cached_peak_dc, cached_peak_dc, __ATOMIC_RELEASE);
             next_tsens_ms = now_ms + (dark ? GCF_THERMAL_POLL_DARK_MS : GCF_THERMAL_POLL_ON_MS);
             have_tsens_poll = 1;
         }
@@ -237,7 +361,23 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
         struct gcf_gov_decision dec;
         gcf_gov_step(&ctx, now_ms, last_act, dark, cached_peak_dc, cached_tsens_valid, &dec);
 
+        gcf_idle_lock();
+        gip_update_prime_gate(&gcf.idle,
+            (dec.state == GCF_GOV_IDLE || dec.state == GCF_GOV_DARK) ? 1 : 0, now_ms);
+        gcf_idle_unlock();
+
         gcf_apply_pct(dec.target_pct, 0);
+
+        if (!dark) {
+            uint64_t wake_ns = __atomic_exchange_n(&gcf.wake_req_ns, 0ULL, __ATOMIC_ACQ_REL);
+            if (wake_ns != 0ULL) {
+                uint64_t done_ns = gcf_now_ns();
+                uint64_t lat_us = done_ns > wake_ns ? (done_ns - wake_ns) / 1000ULL : 0ULL;
+                gcf_idle_lock();
+                gcf.idle.last_wake_latency_us = lat_us;
+                gcf_idle_unlock();
+            }
+        }
 
         __atomic_store_n(&gcf.state, dec.state, __ATOMIC_RELEASE);
         __atomic_store_n(&gcf.thermal_level, dec.thermal_level, __ATOMIC_RELEASE);
@@ -260,7 +400,7 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
             prev_therm = dec.thermal_level;
         }
 
-        gcf_wait_ms(dec.poll_ms, seen_seq, dec.need_boost_wake);
+        gcf_wait_ms(dec.poll_ms, seen_seq, seen_disp, dec.need_boost_wake);
     }
 }
 
@@ -268,11 +408,32 @@ void giulia_cpufreq_init(void)
 {
     int mode = 0;
     PE_parse_boot_argn("giulia_cpufreq", &mode, sizeof(mode));
+    int core_idle = 0;
+    PE_parse_boot_argn("giulia_core_idle", &core_idle, sizeof(core_idle));
+    unsigned req_idle = (core_idle == 1 || core_idle == 2) ? (unsigned)core_idle : 0u;
+
+    struct gip_state idle_init;
+    gip_init(&idle_init, req_idle);
+    if (mode == 1 || mode == 2 || mode == 3 || req_idle != 0u) {
+        (void)gip_probe_psci(&idle_init, &gcf_psci_ops);
+    }
+
+    gcf_idle_lock();
+    gcf.idle = idle_init;
+    gcf.idle_ready = 1u;
+    gcf_idle_unlock();
+    __atomic_store_n(&gcf.cached_peak_dc, GTS_TEMP_INVALID, __ATOMIC_RELEASE);
+
     if (mode != 1 && mode != 2 && mode != 3) {
+        if (req_idle != 0u) {
+            giulia_idle_status();
+        }
         __atomic_store_n(&gcf.state, GCF_GOV_DISABLED, __ATOMIC_RELEASE);
         __atomic_store_n(&gcf.mode, 0, __ATOMIC_RELEASE);
         return;
     }
+
+    giulia_idle_status();
 
     uint32_t cap_mhz = 0;
     PE_parse_boot_argn("giulia_cpufreq_max_mhz", &cap_mhz, sizeof(cap_mhz));
@@ -368,12 +529,13 @@ void giulia_cpufreq_init(void)
     kern_return_t kr = kernel_thread_start(gcf_gov_thread, NULL, &thread);
     if (kr == KERN_SUCCESS) {
         thread_deallocate(thread);
-        gcf_register_display_wake(gcf_panel_wake);
-        printf("GIULIA CPUFREQ: dynamic governor active idle_ms=%llu warn=%d.%dC crit=%d.%dC display_hook=%d\n",
+        gcf_register_display_power_state(giulia_power_on_display_state);
+        printf("GIULIA CPUFREQ: dynamic governor active idle_ms=%llu warn=%d.%dC crit=%d.%dC emerg=%d.%dC core_idle=%u display_hook=%d\n",
             (unsigned long long)GCF_IDLE_TIMEOUT_MS,
             gts_temp_whole(GCF_TEMP_WARN_HIGH_DC), gts_temp_frac(GCF_TEMP_WARN_HIGH_DC),
             gts_temp_whole(GCF_TEMP_CRIT_HIGH_DC), gts_temp_frac(GCF_TEMP_CRIT_HIGH_DC),
-            GIULIA_HAS_DISPLAY_POWER);
+            gts_temp_whole(GCF_TEMP_EMERG_HIGH_DC), gts_temp_frac(GCF_TEMP_EMERG_HIGH_DC),
+            req_idle, GIULIA_HAS_DISPLAY_POWER);
     } else {
         __atomic_store_n(&gcf.state, GCF_GOV_STATIC, __ATOMIC_RELEASE);
         __atomic_store_n(&gcf.mode, 2, __ATOMIC_RELEASE);
@@ -480,6 +642,81 @@ void giulia_power_status(void)
                 printf("%s\n", line);
             }
         }
+    }
+    giulia_idle_status();
+}
+
+int32_t giulia_thermal_get_cached_peak_dc(void)
+{
+    return __atomic_load_n(&gcf.cached_peak_dc, __ATOMIC_ACQUIRE);
+}
+
+int giulia_cpu_enter_idle(unsigned cpu)
+{
+    if (cpu >= GIP_MAX_CPUS) return -1;
+    unsigned eff_mode = 0u, ret_ok = 0u;
+    uint32_t fn = 0u, param = 0u;
+
+    gcf_idle_lock();
+    if (gcf.idle_ready) {
+        eff_mode = gcf.idle.effective_mode;
+        ret_ok = gcf.idle.psci.retention_allowed;
+        fn = gcf.idle.psci.suspend_func_id;
+        param = gcf.idle.psci.retention_param;
+    }
+    gcf_idle_unlock();
+
+    if (eff_mode == (unsigned)GIP_IDLE_PSCI_RETENTION && ret_ok && fn != 0u) {
+        int64_t rc = gcf_psci_smc(NULL, (uint64_t)fn, (uint64_t)param, 0ULL, 0ULL);
+        if (rc == 0) {
+            __atomic_fetch_add(&gcf.idle.retention_entries[cpu], 1ULL, __ATOMIC_RELAXED);
+            return 1;
+        }
+        __atomic_fetch_add(&gcf.idle.retention_errors[cpu], 1ULL, __ATOMIC_RELAXED);
+    }
+    gcf_cpu_wfi(NULL);
+    __atomic_fetch_add(&gcf.idle.wfi_entries[cpu], 1ULL, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int giulia_idle_format_status(char *buf, size_t size)
+{
+    if (!buf || size == 0u) return -1;
+    struct gip_state snap;
+    unsigned need_probe = 0u;
+
+    gcf_idle_lock();
+    if (!gcf.idle_ready) {
+        gip_init(&gcf.idle, (unsigned)GIP_IDLE_DISABLED);
+        gcf.idle_ready = 1u;
+    }
+    snap = gcf.idle;
+    need_probe = (snap.psci.probed == 0u) ? 1u : 0u;
+    gcf_idle_unlock();
+
+    if (need_probe) {
+        (void)gip_probe_psci(&snap, &gcf_psci_ops);
+        gcf_idle_lock();
+        if (!gcf.idle.psci.probed) {
+            gcf.idle.psci = snap.psci;
+            gcf.idle.effective_mode = snap.effective_mode;
+        }
+        snap = gcf.idle;
+        gcf_idle_unlock();
+    }
+    for (unsigned i = 0u; i < GIP_MAX_CPUS; i++) {
+        snap.wfi_entries[i] = __atomic_load_n(&gcf.idle.wfi_entries[i], __ATOMIC_RELAXED);
+        snap.retention_entries[i] = __atomic_load_n(&gcf.idle.retention_entries[i], __ATOMIC_RELAXED);
+        snap.retention_errors[i] = __atomic_load_n(&gcf.idle.retention_errors[i], __ATOMIC_RELAXED);
+    }
+    return gip_format_status(&snap, gcf_now_ms(), buf, size);
+}
+
+void giulia_idle_status(void)
+{
+    char line[256];
+    if (giulia_idle_format_status(line, sizeof(line)) > 0) {
+        printf("%s\n", line);
     }
 }
 #endif

@@ -4,6 +4,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
 static volatile unsigned giulia_panel_off_flag;
 #define GIULIA_DISPLAY_WAKE_SLOTS 4u
 static void (*giulia_panel_wake_cbs[GIULIA_DISPLAY_WAKE_SLOTS])(void);
+static void (*giulia_panel_state_cbs[GIULIA_DISPLAY_WAKE_SLOTS])(int);
 static void (*giulia_panel_backlight_wake_cb)(void);
 extern "C" int giulia_display_is_off(void)
 {return __atomic_load_n(&giulia_panel_off_flag,__ATOMIC_ACQUIRE)!=0u;}
@@ -26,6 +27,27 @@ extern "C" void giulia_display_unregister_wake(void (*callback)(void))
         void (*expected)(void)=callback;
         (void)__atomic_compare_exchange_n(&giulia_panel_wake_cbs[i],&expected,
             (void (*)(void))NULL,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+    }
+}
+extern "C" void giulia_display_register_power_state(void (*callback)(int))
+{
+    if(!callback)return;
+    for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+        if(__atomic_load_n(&giulia_panel_state_cbs[i],__ATOMIC_ACQUIRE)==callback)return;
+    }
+    for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+        void (*expected)(int)=NULL;
+        if(__atomic_compare_exchange_n(&giulia_panel_state_cbs[i],&expected,callback,
+                0,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+    }
+}
+extern "C" void giulia_display_unregister_power_state(void (*callback)(int))
+{
+    if(!callback)return;
+    for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+        void (*expected)(int)=callback;
+        (void)__atomic_compare_exchange_n(&giulia_panel_state_cbs[i],&expected,
+            (void (*)(int))NULL,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
     }
 }
 static inline __attribute__((unused)) void giulia_display_register_backlight_wake(void (*callback)(void))
@@ -84,6 +106,13 @@ IOReturn AppleCLCD::setDisplayPower(uint64_t requested)
         fDarkStandby=fDisplayPowerOff;
         if(!error && requested)fDirty=true;
         IOLockUnlock(fLock);
+    }
+    if(!error && fDisplayPower.known) {
+        int disp_on=fDisplayPower.on?1:0;
+        for(unsigned i=0;i<GIULIA_DISPLAY_WAKE_SLOTS;i++) {
+            void (*scb)(int)=__atomic_load_n(&giulia_panel_state_cbs[i],__ATOMIC_ACQUIRE);
+            if(scb)scb(disp_on);
+        }
     }
     if(!error && requested) {
         wakeVsyncFast();
