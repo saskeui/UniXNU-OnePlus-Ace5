@@ -130,6 +130,11 @@ public:
     int a750StartCommand(){return 1;}
     int a750RingCommand(){return 1;}
     int a750Ib1Command(){return 1;}
+    IOLock *liveLock=NULL;
+    int a750OnlineCommand(){return 1;}
+    int a750OfflineCommand(){return 1;}
+    int a750OfflineLocked(bool){return 0;}
+    void a750WatchdogTick(){}
     /* HFI allocation glue compiled in the worker/stop methods: this fixture has
      * no pool or mappings, so the pump stays unavailable. */
     struct gga_pool hfiAllocPool{};
