@@ -888,7 +888,7 @@ int GiuliaGPU::a750RingWrite64(void *cookie,unsigned window,uint32_t offset,uint
     return 0;
 }
 
-static int a750RingScmExec(GiuliaGPU *self,const struct ggs_ops *sops,
+static int a750RingScmExec(struct ggs_state *scm,const struct ggs_ops *sops,
                            uint32_t fn,uint32_t info,uint64_t a0,uint64_t a1,uint64_t a2,
                            bool check_a1_zero)
 {
@@ -900,9 +900,9 @@ static int a750RingScmExec(GiuliaGPU *self,const struct ggs_ops *sops,
     frame.x[3]=a1;
     frame.x[4]=a2;
     gmuProbeBarrier();
-    int code=ggs_exchange_frame(sops,&self->scmState,&frame);
+    int code=ggs_exchange_frame(sops,scm,&frame);
     if(code)return code;
-    if(check_a1_zero && self->scmState.last_output.x[1]!=0u)return GGS_SECURE_ERROR;
+    if(check_a1_zero && scm->last_output.x[1]!=0u)return GGS_SECURE_ERROR;
     return GGS_OK;
 }
 
@@ -920,7 +920,7 @@ int GiuliaGPU::a750RingZapLoad(void *cookie,int *zap_rc)
     const struct ggs_ops sops={ctx->self,GiuliaGPU::platformScmCall,GiuliaGPU::platformScmDelay,NULL};
     static const uint32_t availIds[3]={0x02000201u,0x02000202u,0x02000205u};
     for(unsigned i=0u;i<3u;++i) {
-        int rc=a750RingScmExec(ctx->self,&sops,0x42000601u,1u,availIds[i],0u,0u,false);
+        int rc=a750RingScmExec(&ctx->self->scmState,&sops,0x42000601u,1u,availIds[i],0u,0u,false);
         if(rc || ctx->self->scmState.last_output.x[1]==0u) {
             *zap_rc=rc?rc:(int)GGS_UNAVAILABLE;
             return *zap_rc;
@@ -943,12 +943,12 @@ int GiuliaGPU::a750RingZapLoad(void *cookie,int *zap_rc)
         *zap_rc=GG_A750_RING_ERR_IO;
         return GG_A750_RING_ERR_IO;
     }
-    int rc=a750RingScmExec(ctx->self,&sops,0x42000201u,0x82u,13u,metaPA,0u,true);
+    int rc=a750RingScmExec(&ctx->self->scmState,&sops,0x42000201u,0x82u,13u,metaPA,0u,true);
     OSSafeReleaseNULL(metaMem);
     if(rc) { *zap_rc=rc; return rc; }
 
     uint64_t alignedMem=((uint64_t)plan.memory_bytes+4095u)&~(uint64_t)4095u;
-    rc=a750RingScmExec(ctx->self,&sops,0x42000202u,3u,13u,(uint64_t)GGL_ZAP_CARVEOUT_PHYS,alignedMem,true);
+    rc=a750RingScmExec(&ctx->self->scmState,&sops,0x42000202u,3u,13u,(uint64_t)GGL_ZAP_CARVEOUT_PHYS,alignedMem,true);
     if(rc) { *zap_rc=rc; return rc; }
 
     IOMemoryDescriptor *zapDesc=IOMemoryDescriptor::withPhysicalAddress(
@@ -970,7 +970,7 @@ int GiuliaGPU::a750RingZapLoad(void *cookie,int *zap_rc)
     OSSafeReleaseNULL(zapDesc);
     if(!published) { *zap_rc=GG_A750_RING_ERR_IO; return GG_A750_RING_ERR_IO; }
 
-    rc=a750RingScmExec(ctx->self,&sops,0x42000205u,1u,13u,0u,0u,true);
+    rc=a750RingScmExec(&ctx->self->scmState,&sops,0x42000205u,1u,13u,0u,0u,true);
     if(rc) { *zap_rc=rc; return rc; }
 
     ctx->self->zapAuthenticated=true;
