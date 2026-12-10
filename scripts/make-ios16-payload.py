@@ -116,7 +116,7 @@ def main():
     if a.dpu_zerocopy and (not a.root_report or not platform_match.get('gui') or
                            b'GIULIA DPU ZC:' not in a.kernel.read_bytes()):
         raise ValueError('--dpu-zerocopy requires a GUI root and a kernel compiled with 3-slot zero-copy DPU')
-    if a.core_idle and b'GIULIA IDLE:' not in a.kernel.read_bytes():
+    if a.core_idle and b'giulia_core_idle' not in a.kernel.read_bytes():
         raise ValueError('--core-idle requires a kernel compiled with Wave 4A idle power support')
     if a.usb_ncm and b'GIULIA NCM:' not in a.kernel.read_bytes():
         raise ValueError('--usb-ncm requires a kernel compiled with Wave 5B USB CDC-NCM support')
