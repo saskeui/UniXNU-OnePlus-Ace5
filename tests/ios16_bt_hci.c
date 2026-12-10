@@ -14,6 +14,7 @@
 #include "../ios16/bt/giulia_bt_firmware.h"
 #include "../ios16/bt/giulia_bt_geni_uart.h"
 #include "../ios16/bt/giulia_bt_hci_qca.h"
+#include "../ios16/bt/giulia_bt_h4_shim.h"
 
 /* Simulated SM8650 TLMM + GCC + QUPv3 Wrapper 2 + GENI HS-UART SE14 + WCN7850 peer. */
 struct mock_hw {
@@ -52,7 +53,7 @@ struct mock_hw {
     unsigned sleep_ms_total;
 
     /* Active GENI TX capture for current UART_START_TX command */
-    uint8_t  tx_cur[512];
+    uint8_t  tx_cur[1040];
     size_t   tx_cur_len, tx_cur_expect;
 
     /* Wire TX history for assertions */
@@ -97,6 +98,11 @@ struct mock_hw {
     unsigned peer_inq_cancel_seen;
     unsigned peer_omit_inq_complete;
     unsigned peer_inq_cancel_disallowed;
+    /* Wave 12C: H4 ACL/SCO loopback counters. */
+    unsigned peer_acl_rx_count;
+    unsigned peer_sco_rx_count;
+    size_t   peer_acl_last_len;
+    unsigned peer_acl_echo;
     /* Strict QCA IBS simulation (reproduces live Ace 5 rx_fifo=1/48 0xFE / 0xFD storm). */
     unsigned peer_ibs_strict;
     unsigned peer_ibs_rx_asleep;
@@ -210,6 +216,21 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
             }
             return;
         }
+        return;
+    }
+    if (frame[0] == (uint8_t)GBT_H4_ACL && len >= 5u) {
+        if (hw.peer_ibs_strict && hw.peer_ibs_rx_asleep) return;
+        uint16_t dlen = gbt_le16(frame + 3u);
+        assert(len == (size_t)5u + (size_t)dlen);
+        hw.peer_acl_rx_count++;
+        hw.peer_acl_last_len = len;
+        if (hw.peer_acl_echo) peer_emit_raw(frame, len);
+        return;
+    }
+    if (frame[0] == (uint8_t)GBT_H4_SCO && len >= 4u) {
+        if (hw.peer_ibs_strict && hw.peer_ibs_rx_asleep) return;
+        assert(len == (size_t)4u + (size_t)frame[3]);
+        hw.peer_sco_rx_count++;
         return;
     }
     if (len < 4u || frame[0] != (uint8_t)GBT_H4_CMD) return;
@@ -2544,6 +2565,261 @@ static void test_wave11b_bredr_classic_inquiry_eir_and_cancel(void)
     gbt_ibs_reset(&g_ibs, 0u);
 }
 
+/* --- Suite 24: Wave 12C H4 Shim Broadcom Vendor Filter & Arbitrary-Split Framing --- */
+static void test_wave12c_h4_shim_broadcom_vendor_and_split_framing(void)
+{
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    static struct gbt_h4_shim shim;
+    gbt_h4_shim_init(&shim, 0u, 1u); /* passthrough_reset = 0 first */
+    hw.wire_tx_len = 0u;
+
+    /* Feed Broadcom/Apple vendor init commands byte-by-byte to stress split H4 TX assembly! */
+    const uint8_t cmds[][20] = {
+        { 4u,  0x01u, 0x2eu, 0xfcu, 0x00u },                                  /* 0xFC2E Download Minidriver */
+        { 10u, 0x01u, 0x4cu, 0xfcu, 0x06u, 0,0,0,0, 0xaa, 0xbb },             /* 0xFC4C Write RAM */
+        { 8u,  0x01u, 0x4eu, 0xfcu, 0x04u, 0,0,0,0 },                         /* 0xFC4E Launch RAM */
+        { 10u, 0x01u, 0x18u, 0xfcu, 0x06u, 0,0, 0xc0,0xc6,0x2d,0x00 },        /* 0xFC18 Baud 3 Mbps */
+        { 16u, 0x01u, 0x27u, 0xfcu, 0x0cu, 1,2,2,1,1,0,1,0,0,0,0,0 },         /* 0xFC27 Sleepmode */
+        { 9u,  0x01u, 0x1cu, 0xfcu, 0x05u, 0,1,0,0,0 },                       /* 0xFC1C SCO PCM */
+        { 4u,  0x01u, 0x79u, 0xfcu, 0x00u },                                  /* 0xFC79 Read Verbose Cfg */
+        { 10u, 0x01u, 0x01u, 0xfcu, 0x06u, 0x11,0x22,0x33,0x44,0x55,0x02 },   /* 0xFC01 Write BD_ADDR */
+        { 5u,  0x01u, 0x01u, 0xfdu, 0x01u, 0x01u },                           /* 0xFD01 Apple vendor ext */
+        { 4u,  0x01u, 0x03u, 0x0cu, 0x00u }                                   /* 0x0C03 synthetic HCI_Reset */
+    };
+    const uint16_t exp_ops[10] = {
+        0xfc2eu, 0xfc4cu, 0xfc4eu, 0xfc18u, 0xfc27u, 0xfc1cu, 0xfc79u, 0xfc01u, 0xfd01u, 0x0c03u
+    };
+    for (unsigned c = 0u; c < 10u; c++) {
+        size_t clen = cmds[c][0];
+        for (size_t i = 0u; i < clen; i++)
+            assert(gbt_h4_shim_host_write(&shim, &hci_io, &cmds[c][1u + i], 1u, 5000u) == GBT_HCI_OK);
+        uint8_t rf[32];
+        size_t rlen = 0u;
+        assert(gbt_h4_shim_read_host_frame(&shim, NULL, rf, sizeof(rf), &rlen, 5000u) == GBT_HCI_OK);
+        assert(rf[0] == (uint8_t)GBT_H4_EVT && rf[1] == (uint8_t)GBT_HCI_EVT_CMD_COMPLETE);
+        assert(gbt_le16(rf + 4u) == exp_ops[c] && rf[6] == GBT_HCI_STATUS_OK);
+        assert(rlen == (exp_ops[c] == 0xfc79u ? 13u : 7u));
+    }
+    /* ZERO bytes must have hit WCN7850 UART for all 9 Broadcom/Apple cmds + synthetic reset! */
+    assert(hw.wire_tx_len == 0u);
+    assert(shim.stats.vendor_intercepted == 9u && shim.stats.resets_synthesized == 1u);
+    assert(shim.stats.cmd_forwarded == 0u && shim.stats.last_host_baud == 3000000u);
+    assert(shim.has_bdaddr_override == 1u && shim.stats.bdaddr_writes == 1u);
+
+    /* Invalid 0xFC01 (all-zeros MAC or wrong length) returns status 0x12 Invalid Params! */
+    uint8_t bad_mac[6] = { 0, 0, 0, 0, 0, 0 };
+    uint8_t rf[32];
+    size_t rlen = 0u;
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_BCM_OP_WRITE_BD_ADDR,
+                                bad_mac, sizeof(bad_mac), rf, sizeof(rf), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 7u && rf[6] == (uint8_t)GBT_HCI_STATUS_INVALID_PARAMS);
+
+    /* With passthrough_reset = 1, 0x0C03 forwards cleanly to WCN7850! */
+    shim.passthrough_reset = 1u;
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_HCI_OP_RESET,
+                                NULL, 0u, rf, sizeof(rf), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 7u && rf[6] == GBT_HCI_STATUS_OK);
+    assert(shim.stats.resets_forwarded == 1u && hw.peer_resets_seen == 1u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
+/* --- Suite 25: Wave 12C BD_ADDR Placeholder Rewrite, IBS Strip & Binary ACL Pass-Through --- */
+static void test_wave12c_h4_shim_bdaddr_rewrite_ibs_strip_and_acl(void)
+{
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    static struct gbt_h4_shim shim;
+    gbt_h4_shim_init(&shim, 1u, 1u);
+    uint8_t resp[64];
+    size_t rlen = 0u;
+    const uint8_t exp_default_mac[6] = { 0x02u, 0x4cu, 0x55u, 0x49u, 0x47u, 0x02u };
+
+    /* 1. Stock Ace 5 WCN7850 placeholder 00:00:00:00:5a:ad (wire: ad 5a 00 00 00 00) -> rewritten! */
+    const uint8_t wcn_placeholder[6] = { 0xadu, 0x5au, 0x00u, 0x00u, 0x00u, 0x00u };
+    memcpy(hw.peer_bdaddr, wcn_placeholder, 6u);
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_HCI_OP_READ_BD_ADDR,
+                                NULL, 0u, resp, sizeof(resp), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 13u && memcmp(resp + 7u, exp_default_mac, 6u) == 0);
+    assert(shim.stats.bdaddr_rewritten == 1u);
+
+    /* 2. All-zeros controller MAC -> rewritten to default valid MAC! */
+    memset(hw.peer_bdaddr, 0, 6u);
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_HCI_OP_READ_BD_ADDR,
+                                NULL, 0u, resp, sizeof(resp), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 13u && memcmp(resp + 7u, exp_default_mac, 6u) == 0);
+    assert(shim.stats.bdaddr_rewritten == 2u);
+
+    /* 3. Real non-placeholder factory MAC -> preserved UNTOUCHED! */
+    const uint8_t factory_mac[6] = { 0x33u, 0x22u, 0x11u, 0xf0u, 0xc3u, 0xa4u };
+    memcpy(hw.peer_bdaddr, factory_mac, 6u);
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_HCI_OP_READ_BD_ADDR,
+                                NULL, 0u, resp, sizeof(resp), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 13u && memcmp(resp + 7u, factory_mac, 6u) == 0);
+    assert(shim.stats.bdaddr_rewritten == 2u);
+
+    /* 4. Host 0xFC01 MAC override takes priority over factory MAC! */
+    const uint8_t custom_mac[6] = { 0x99u, 0x88u, 0x77u, 0x66u, 0x55u, 0x02u };
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_BCM_OP_WRITE_BD_ADDR,
+                                custom_mac, 6u, resp, sizeof(resp), &rlen, 5000u) == GBT_HCI_OK);
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_HCI_OP_READ_BD_ADDR,
+                                NULL, 0u, resp, sizeof(resp), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 13u && memcmp(resp + 7u, custom_mac, 6u) == 0);
+    assert(shim.stats.bdaddr_rewritten == 3u);
+
+    /* 5. Strict bidirectional IBS + binary ACL payload containing 0xFC/0xFD/0xFE!
+     *    Boundary 0xFE/0xFD MUST be stripped while in-frame 0xFC/0xFD/0xFE stay bit-identical! */
+    hw.peer_ibs_strict = 1u;
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_retransmit_fd = 1u;
+    hw.peer_acl_echo = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND);
+
+    const uint8_t acl_pkt[11] = {
+        (uint8_t)GBT_H4_ACL, 0x40u, 0x20u, 0x06u, 0x00u,
+        0xfcu, 0xfdu, 0xfeu, 0x01u, 0x02u, 0x03u
+    };
+    assert(gbt_h4_shim_host_write(&shim, &hci_io, acl_pkt, sizeof(acl_pkt), 5000u) == GBT_HCI_OK);
+    assert(hw.peer_acl_rx_count == 1u && hw.peer_acl_last_len == sizeof(acl_pkt));
+    assert(shim.stats.acl_tx_forwarded == 1u);
+
+    uint8_t acl_rx[32];
+    size_t acl_rx_len = 0u;
+    assert(gbt_h4_shim_read_host_frame(&shim, &hci_io, acl_rx, sizeof(acl_rx), &acl_rx_len, 5000u) == GBT_HCI_OK);
+    assert(acl_rx_len == sizeof(acl_pkt) && memcmp(acl_rx, acl_pkt, sizeof(acl_pkt)) == 0);
+    assert(shim.stats.acl_rx_forwarded == 1u && shim.stats.ibs_bytes_stripped >= 1u);
+    assert(g_ibs.tx_wake_ind >= 1u && g_ibs.rx_wake_ack >= 1u && g_ibs.tx_wake_ack >= 1u);
+
+    /* Non-blocking poll helper also drains queued SCO/EVT with IBS stripping cleanly. */
+    const uint8_t sco_pkt[6] = { (uint8_t)GBT_H4_SCO, 0x01u, 0x00u, 0x02u, 0xabu, 0xcdu };
+    assert(gbt_h4_shim_host_write(&shim, &hci_io, sco_pkt, sizeof(sco_pkt), 5000u) == GBT_HCI_OK);
+    assert(hw.peer_sco_rx_count == 1u && shim.stats.sco_tx_forwarded == 1u);
+
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND);
+    rx_push(acl_pkt, sizeof(acl_pkt));
+    size_t consumed = 0u;
+    assert(gbt_h4_shim_poll_ctrl_rx(&shim, &hci_io, 64u, 5000u, &consumed) == GBT_HCI_OK);
+    assert(consumed == 1u + sizeof(acl_pkt) && gbt_h4_shim_rx_available(&shim) == sizeof(acl_pkt));
+    assert(gbt_h4_shim_read_host_frame(&shim, NULL, acl_rx, sizeof(acl_rx), &acl_rx_len, 5000u) == GBT_HCI_OK);
+    assert(acl_rx_len == sizeof(acl_pkt) && memcmp(acl_rx, acl_pkt, sizeof(acl_pkt)) == 0);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
+/* --- Suite 26: Wave 12C Adversarial Oversize Drops, Resync & All-or-Nothing Ring Bounds --- */
+static void test_wave12c_h4_shim_malformed_oversize_and_ring_bounds(void)
+{
+    static struct gbt_h4_shim shim;
+    gbt_h4_shim_init(&shim, 0u, 1u);
+
+    /* 1. TX bad packet types + oversized ACL (dlen=1500 > 1024) resync cleanly to next command! */
+    const uint8_t junk[3] = { 0x00u, 0xfeu, 0xffu };
+    assert(gbt_h4_shim_host_write(&shim, NULL, junk, sizeof(junk), 1000u) == GBT_HCI_OK);
+    assert(shim.stats.tx_bad_type_drops == 3u);
+
+    uint8_t big_acl_hdr[5] = { (uint8_t)GBT_H4_ACL, 0x40u, 0x00u, 0xdcu, 0x05u }; /* dlen = 1500 */
+    assert(gbt_h4_shim_host_write(&shim, NULL, big_acl_hdr, sizeof(big_acl_hdr), 1000u) == GBT_HCI_OK);
+    assert(shim.stats.tx_oversize_drops == 1u && shim.tx_drop_remaining == 1500u);
+    uint8_t dummy[100];
+    memset(dummy, 0x01u, sizeof(dummy)); /* full of fake 0x01 H4 CMD indicators! */
+    for (unsigned k = 0u; k < 15u; k++)
+        assert(gbt_h4_shim_host_write(&shim, NULL, dummy, sizeof(dummy), 1000u) == GBT_HCI_OK);
+    assert(shim.tx_drop_remaining == 0u && shim.stats.vendor_intercepted == 0u);
+
+    /* Exact next byte is a valid 0xFC2E command -> parsed cleanly! */
+    const uint8_t valid_cmd[4] = { 0x01u, 0x2eu, 0xfcu, 0x00u };
+    assert(gbt_h4_shim_host_write(&shim, NULL, valid_cmd, sizeof(valid_cmd), 1000u) == GBT_HCI_OK);
+    assert(shim.stats.vendor_intercepted == 1u && gbt_h4_shim_rx_available(&shim) == 7u);
+    uint8_t rf[16];
+    size_t rlen = 0u;
+    assert(gbt_h4_shim_read_host_frame(&shim, NULL, rf, sizeof(rf), &rlen, 1000u) == GBT_HCI_OK);
+    assert(rlen == 7u && gbt_le16(rf + 4u) == 0xfc2eu);
+
+    /* 2. RX bad packet type + oversized ACL (dlen=1200 > 1024) resync cleanly to next 0x04 event! */
+    assert(gbt_h4_shim_feed_ctrl_byte(&shim, NULL, 0x55u, 1000u) == GBT_HCI_OK);
+    assert(shim.stats.rx_bad_type_drops == 1u);
+    const uint8_t rx_big_hdr[5] = { (uint8_t)GBT_H4_ACL, 0x01u, 0x00u, 0xb0u, 0x04u }; /* dlen = 1200 */
+    for (unsigned i = 0u; i < 5u; i++)
+        assert(gbt_h4_shim_feed_ctrl_byte(&shim, NULL, rx_big_hdr[i], 1000u) == GBT_HCI_OK);
+    assert(shim.stats.rx_oversize_drops == 1u && shim.rx_drop_remaining == 1200u);
+    for (unsigned i = 0u; i < 1200u; i++)
+        assert(gbt_h4_shim_feed_ctrl_byte(&shim, NULL, 0x04u, 1000u) == GBT_HCI_OK);
+    assert(shim.rx_drop_remaining == 0u && gbt_h4_shim_rx_available(&shim) == 0u);
+
+    const uint8_t ok_evt[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x03u, 0x0cu, 0x00u };
+    for (unsigned i = 0u; i < sizeof(ok_evt); i++)
+        assert(gbt_h4_shim_feed_ctrl_byte(&shim, NULL, ok_evt[i], 1000u) == GBT_HCI_OK);
+    assert(gbt_h4_shim_read_host_frame(&shim, NULL, rf, sizeof(rf), &rlen, 1000u) == GBT_HCI_OK);
+    assert(rlen == 7u && memcmp(rf, ok_evt, 7u) == 0);
+
+    /* 3. Host RX ring full (4096 B) -> drops whole frame atomically (zero torn bytes!). */
+    uint8_t fill_evt[200];
+    fill_evt[0] = 0x04u; fill_evt[1] = 0xffu; fill_evt[2] = 197u;
+    memset(fill_evt + 3u, 0x5au, 197u);
+    for (unsigned k = 0u; k < 20u; k++) /* 20 * 200 = 4000 B fits */
+        assert(gbt_h4_shim_ring_push_frame(&shim, fill_evt, sizeof(fill_evt)) == GBT_HCI_OK);
+    assert(gbt_h4_shim_rx_available(&shim) == 4000u && shim.stats.rx_ring_drops == 0u);
+    /* 21st frame needs 200 B > 96 B free -> rejected atomically; ring stays at exact 4000 B! */
+    assert(gbt_h4_shim_ring_push_frame(&shim, fill_evt, sizeof(fill_evt)) == GBT_HCI_BUFFER);
+    assert(gbt_h4_shim_rx_available(&shim) == 4000u && shim.stats.rx_ring_drops == 1u);
+}
+
+/* --- Suite 27: Wave 12C Live-Mock 9-Step iOS 16 bluetoothd/BlueTool Selftest + Silent-Sleep --- */
+static void test_wave12c_h4_shim_live_ios16_selftest_with_strict_ibs(void)
+{
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    /* Exact live Ace 5 WCN7850 conditions: placeholder MAC 00:00:00:00:5a:ad + strict IBS + 0xFE. */
+    const uint8_t wcn_placeholder[6] = { 0xadu, 0x5au, 0x00u, 0x00u, 0x00u, 0x00u };
+    memcpy(hw.peer_bdaddr, wcn_placeholder, 6u);
+    hw.peer_ibs_strict = 1u;
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_retransmit_fd = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND);
+
+    static struct gbt_h4_shim shim;
+    struct gbt_h4_shim_selftest_res res;
+    assert(gbt_h4_shim_run_ios16_selftest(&shim, &hci_io, 5000u, &res) == GBT_HCI_OK);
+    assert(res.steps_passed == 9u && res.steps_total == 9u && res.failed_step == 0u);
+    assert(shim.stats.vendor_intercepted == 5u); /* FC2E, FC18, FC27, FC79, FC01 */
+    assert(shim.stats.cmd_forwarded == 4u && shim.stats.resets_forwarded == 1u);
+    assert(shim.stats.evt_forwarded == 4u && shim.stats.bdaddr_rewritten == 1u);
+    assert(shim.stats.ibs_bytes_stripped >= 1u && shim.stats.last_host_baud == 3000000u);
+    assert(res.has_local_ver == 1u && res.local_ver.hci_ver == 0x0du && res.local_ver.manufacturer == 0x001du);
+    assert(res.has_bdaddr == 1u);
+    const uint8_t exp_mac[6] = { 0x02u, 0x4cu, 0x55u, 0x49u, 0x47u, 0x02u };
+    assert(memcmp(res.bdaddr, exp_mac, 6u) == 0);
+    assert(res.has_le_features == 1u && res.le_local_features == 0x0000000050007921ULL);
+    assert(g_ibs.rx_sleep_ind == 1u && g_ibs.tx_wake_ind >= 1u && g_ibs.rx_wake_ack >= 1u);
+    assert(g_ibs.rx_wake_ind >= 1u && g_ibs.tx_wake_ack >= 1u && g_ibs.wake_timeouts == 0u);
+
+    /* Silent peer sleep inside gbt_h4_shim_xchg_cmd() -> automatic 1-time forced-wake retry! */
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    g_ibs.peer_rx_asleep = 0u; /* host unaware */
+    uint32_t prev_ret = g_ibs.cmd_wake_retries;
+    uint8_t rf[32];
+    size_t rlen = 0u;
+    assert(gbt_h4_shim_xchg_cmd(&shim, &hci_io, (uint16_t)GBT_HCI_OP_READ_BD_ADDR,
+                                NULL, 0u, rf, sizeof(rf), &rlen, 5000u) == GBT_HCI_OK);
+    assert(rlen == 13u && memcmp(rf + 7u, exp_mac, 6u) == 0);
+    assert(g_ibs.cmd_wake_retries == prev_ret + 1u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
 int main(void)
 {
     test_ro_probe_zero_writes_and_clock_gates();
@@ -2569,6 +2845,10 @@ int main(void)
     test_wave11b_ble_ext_scan_multi_report_phy_and_ibs();
     test_wave11b_scan_api_mutual_exclusion_auto_reset();
     test_wave11b_bredr_classic_inquiry_eir_and_cancel();
-    printf("ios16_bt_hci: all 23 suites passed\n");
+    test_wave12c_h4_shim_broadcom_vendor_and_split_framing();
+    test_wave12c_h4_shim_bdaddr_rewrite_ibs_strip_and_acl();
+    test_wave12c_h4_shim_malformed_oversize_and_ring_bounds();
+    test_wave12c_h4_shim_live_ios16_selftest_with_strict_ibs();
+    printf("ios16_bt_hci: all 27 suites passed\n");
     return 0;
 }

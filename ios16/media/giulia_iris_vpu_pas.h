@@ -141,6 +141,7 @@ extern "C" {
 #define GIVP_SMC_INFO_AVAIL_STD         UINT32_C(0x42000601)
 #define GIVP_SMC_PAS_BASE               UINT32_C(0x42000200)
 #define GIVP_SMC_MP_VIDEO_VAR           UINT32_C(0x42000c08) /* QCOM_SCM_SVC_MP(0xc)|MP_VIDEO_VAR(0x8) */
+#define GIVP_SMC_MP_VIDEO_VAR_ID        UINT32_C(0x02000c08) /* OWNER_SIP(2)|SVC_MP(0xc)|CMD(0x8) */
 #define GIVP_PAS_CMD_INIT_IMAGE         UINT32_C(1)
 #define GIVP_PAS_CMD_MEM_SETUP          UINT32_C(2)
 #define GIVP_PAS_CMD_AUTH_AND_RESET     UINT32_C(5)
@@ -514,6 +515,8 @@ struct givp_state {
     uint32_t overlap_region_idx;
     int32_t backend_rc;
     uint32_t pas_step;
+    uint32_t cp_avail;
+    uint32_t cp_probed;
     uint32_t cp_protect_ok;
     uint32_t cp_protect_rc;
     uint32_t ctrl_before_init;
@@ -1187,12 +1190,35 @@ static inline int givp_scm_exchange(const struct givp_ops *ops, struct givp_stat
     return givp_scm_exchange4(ops, st, fn, info, a0, a1, a2, 0u);
 }
 
+/* Strictly read-only availability probe for QCOM_SCM_MP_VIDEO_VAR (0x02000c08). */
+static inline int givp_scm_probe_video_var(const struct givp_ops *ops,
+                                           struct givp_state *st)
+{
+    int rc;
+
+    if (!ops || !ops->scm_call || !ops->delay_us || !st) {
+        return GIVP_ERR_ARG;
+    }
+    if (st->quarantined || st->scm.quarantined) {
+        return GIVP_ERR_QUARANTINED;
+    }
+    if (st->cp_probed) {
+        return st->cp_avail ? GIVP_OK : GIVP_ERR_SCM_UNSUPPORTED;
+    }
+    rc = givp_scm_exchange(ops, st, GIVP_SMC_INFO_AVAIL_STD,
+                           GIVP_SCM_INFO_ONE_VAL,
+                           (uint64_t)GIVP_SMC_MP_VIDEO_VAR_ID, 0u, 0u);
+    if (rc != GIVP_OK) {
+        return rc;
+    }
+    st->cp_probed = 1u;
+    st->cp_avail = (st->last_secure_result != 0u) ? 1u : 0u;
+    return st->cp_avail ? GIVP_OK : GIVP_ERR_SCM_UNSUPPORTED;
+}
+
 /* Program SM8650 TrustZone VPU Content Protection (CP) boundaries via
- * QCOM_SCM_MP_VIDEO_VAR (0x42000c08, 4 VAL args in x2..x5). Must be called
- * after PAS_AUTH_AND_RESET(9) and before boot_firmware; without it, Iris v3.3
- * firmware rejects UC_REGION_ADDR=0x25800000 with CTRL_STATUS=0x4
- * (HFI_CTRL_ERROR_UC_REGION_NOT_SET). Matches OnePlus firmware.c:protect_cp_mem
- * and mainline Linux iris_firmware.c:iris_fw_load. */
+ * QCOM_SCM_MP_VIDEO_VAR (0x42000c08, 4 VAL args in x2..x5). Probes availability
+ * via INFO_IS_CALL_AVAIL first; never invokes 0x42000c08 if unavailable. */
 static inline int givp_scm_mem_protect_video_var(const struct givp_ops *ops,
                                                  struct givp_state *st,
                                                  uint32_t cp_start,
@@ -1209,6 +1235,12 @@ static inline int givp_scm_mem_protect_video_var(const struct givp_ops *ops,
         return GIVP_ERR_QUARANTINED;
     }
     st->pas_step = GIVP_STEP_CP_PROTECT;
+    rc = givp_scm_probe_video_var(ops, st);
+    if (rc != GIVP_OK) {
+        st->cp_protect_ok = 0u;
+        st->cp_protect_rc = (uint32_t)rc;
+        return rc;
+    }
     rc = givp_scm_exchange4(ops, st,
                             GIVP_SMC_MP_VIDEO_VAR,
                             GIVP_SCM_INFO_MP_VIDEO_VAR,
@@ -2024,10 +2056,9 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
         max_polls = GIVP_DEFAULT_BOOT_POLLS;
     }
 
-    /* Ensure controller-domain preset registers are applied before kicking HFI. */
-    givp_iris33_apply_presets(ops);
-
-    /* Snapshot wrapper hardware version, TZ CPU status, and pre-init CTRL_STATUS. */
+    /* Snapshot wrapper hardware version, TZ CPU status, and pre-init CTRL_STATUS.
+     * Avoid writing MVS0-domain presets (0x0b0088 / 0x0a013c) or pulsing
+     * AHB_BRIDGE_SYNC_RESET (0x0a0160) on an MVS0C-only boot path. */
     st->wrapper_hw_version = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_HW_VERSION);
     st->tz_cpu_status = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_TZ_CPU_STATUS);
     st->ctrl_before_init = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_STATUS);
@@ -2079,11 +2110,11 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
         return GIVP_ERR_HFI_BOOT_TMO;
     }
 
-    /* Enable Host->Xtensa software interrupt, unmask RPMh signaling, and
-     * synchronize AHB bridge (matching mainline iris_vpu_set_hwmode). */
+    /* Enable Host->Xtensa software interrupt & unmask RPMh signaling.
+     * Note: OnePlus msm_vidc_iris33.c does NOT pulse AHB_BRIDGE_SYNC_RESET
+     * (0x0a0160) during boot_firmware (only during MVS0 hardware power-off). */
     ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_H2XSOFTINTEN, GIVP_H2XSOFTINTEN_ENABLE);
     ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_X2RPMH, UINT32_C(0));
-    givp_iris33_pulse_ahb_bridge(ops);
     st->tz_cpu_status = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_TZ_CPU_STATUS);
     st->hfi_ready = 1u;
     st->phase = GIVP_PHASE_HFI_BOOTED;

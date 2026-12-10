@@ -18,10 +18,13 @@
  *   - bt.ext_scan: double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
  *     runs bounded 2000 ms BT 5.0/5.4 Extended Advertising passive scan (0x2041/0x2042, 1M+Coded PHY,
  *     zero RF TX) with legacy/extended scan-API mutual-exclusion reset guard.
- *   - bt.inquiry:  double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *   - bt.inquiry:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
  *     runs bounded Classic BR/EDR Inquiry (Write_Inquiry_Mode=2 EIR, HCI_Inquiry 0x0401 GIAC len=3)
  *     parsing 0x02/0x22/0x2F EIR reports with clean 0x01 completion or 0x0402 cancel.
- *   - bt.stop:     double opt-in (requires giulia_debug=1 AND giulia_bt>=2); cleanly quiesces
+ *   - bt.shim_test: double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *     runs the 9-step iOS 16 bluetoothd/BlueTool Broadcom-to-WCN7850 H4 translation shim proof
+ *     (0xFC2E/FC18/FC27/FC79/FC01 synthetic + live 0x0C03/1001/1009/2003 via IBS).
+ *   - bt.stop:      double opt-in (requires giulia_debug=1 AND giulia_bt>=2); cleanly quiesces
  *     WCN7850/GENI and restores BT_EN, GPIO 24..27 pinmux, and GCC SE6 vote/RCG2.
  *
  * All ARM64 MMIO uses strict non-writeback ldr/str inline asm for Gunyah EL2 ESR.ISV=1.
@@ -29,6 +32,7 @@
 /* GIULIA_BT_FW_CORE is embedded here by the profile generator. */
 /* GIULIA_BT_UART_CORE is embedded here by the profile generator. */
 /* GIULIA_BT_HCI_CORE is embedded here by the profile generator. */
+/* GIULIA_BT_H4_SHIM_CORE is embedded here by the profile generator. */
 
 extern unsigned long gVirtBase;
 extern const uint8_t gbt_mh_execute_header[] __asm("__mh_execute_header");
@@ -55,6 +59,9 @@ static struct {
     struct gbt_fw_view fw_view;
     struct gbt_ble_scan_result scan;
     struct gbt_bredr_inq_result inq;
+#ifdef GIULIA_BT_H4_SHIM_H
+    struct gbt_h4_shim shim;
+#endif
     uint8_t nvm_buf[GBT_NVM_SCRATCH_CAP];
     unsigned pending, mode;
     unsigned running;
@@ -564,6 +571,30 @@ static void gbt_log_qca_summary(const char *tag, int hci_err, int shut_err, uint
             q->bdaddr[2], q->bdaddr[1], q->bdaddr[0]);
 }
 
+static __attribute__((noinline)) void gbt_run_shim_test(void)
+{
+#ifdef GIULIA_BT_H4_SHIM_H
+    struct gbt_h4_shim_selftest_res res;
+    int err = gbt_h4_shim_run_ios16_selftest(&gbt_rt.shim, &gbt_hci_ops, 500000u, &res);
+    if (gbt_rt.shim.stats.resets_forwarded > 0u)
+        gbt_rt.le_scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+    printf("GIULIA BT: shim_test err=%d steps=%u/%u fail_step=%u vendor_syn=%u fwd_cmd=%u fwd_rst=%u evt=%u ibs_strip=%u bd_rw=%u hci_ver=0x%x lmp_sub=0x%x mfg=0x%x bdaddr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+        err, res.steps_passed, res.steps_total, res.failed_step,
+        gbt_rt.shim.stats.vendor_intercepted, gbt_rt.shim.stats.cmd_forwarded,
+        gbt_rt.shim.stats.resets_forwarded, gbt_rt.shim.stats.evt_forwarded,
+        gbt_rt.shim.stats.ibs_bytes_stripped, gbt_rt.shim.stats.bdaddr_rewritten,
+        (unsigned)res.local_ver.hci_ver, (unsigned)res.local_ver.lmp_subver,
+        (unsigned)res.local_ver.manufacturer,
+        res.bdaddr[5], res.bdaddr[4], res.bdaddr[3],
+        res.bdaddr[2], res.bdaddr[1], res.bdaddr[0]);
+    if (res.has_le_features)
+        gbt_log_le_features(res.le_local_features);
+    gbt_log_ibs_line("shim_test");
+#else
+    printf("GIULIA BT: shim_test not_embedded=1 (embed GIULIA_BT_H4_SHIM_CORE in scripts/ios16_terminal.py)\n");
+#endif
+}
+
 static void gbt_worker(void *unused, wait_result_t wait)
 {
     (void)unused; (void)wait;
@@ -813,6 +844,12 @@ probe_restore:
                 (unsigned)d->mfg_company_id, (unsigned)d->has_mfg,
                 (unsigned)d->has_eir, d->seen_count, d->has_name ? d->name : "-");
         }
+    } else if (gbt_rt.mode == 9u) {
+        if (!gbt_rt.running || !gbt_rt.uart.initialized) {
+            printf("GIULIA BT: shim_test rejected not_running=1 (run bt.start first)\n");
+            goto out;
+        }
+        gbt_run_shim_test();
     }
 out:
     __atomic_store_n(&gbt_rt.pending, 0u, __ATOMIC_RELEASE);
@@ -868,6 +905,13 @@ static int gbt_command(const char *cmd)
         }
         mode = 8u;
         mode_name = "inquiry";
+    } else if (!strcmp(cmd, "bt.shim_test")) {
+        if (!gs_enabled() || gbt_optin_level() < 2) {
+            printf("GIULIA BT: bt.shim_test requires giulia_debug=1 giulia_bt=2\n");
+            return 1;
+        }
+        mode = 9u;
+        mode_name = "shim_test";
     } else if (!strcmp(cmd, "bt.stop")) {
         if (!gs_enabled() || gbt_optin_level() < 2) {
             printf("GIULIA BT: bt.stop requires giulia_debug=1 giulia_bt=2\n");
@@ -876,7 +920,7 @@ static int gbt_command(const char *cmd)
         mode = 5u;
         mode_name = "stop";
     } else if (!strncmp(cmd, "bt.", 3)) {
-        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.ext_scan,bt.inquiry,bt.stop\n");
+        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.ext_scan,bt.inquiry,bt.shim_test,bt.stop\n");
         return 1;
     } else {
         return 0;

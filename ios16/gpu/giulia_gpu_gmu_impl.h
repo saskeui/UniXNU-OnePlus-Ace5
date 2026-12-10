@@ -2376,4 +2376,212 @@ int GiuliaGPU::a750BlitCommand()
           (unsigned)fillOk, (unsigned)copyOk);
     return (rc == GGU_OK && fillOk && copyOk) ? 0 : 1;
 }
+
+/* Explicit opt-in COM7 command `gpu.a750.compute`: Milestone G6 programmable
+ * Adreno 750v2 Shader Processor (SP) compute kernel proof:
+ *   Pass A ("core"):  1x1x1 WG x 64 threads, r0.x local_id, ldg.u32 + mul.u24
+ *                     + add.u + xor.b + stg.u32, immediate 64b bases.
+ *   Pass B ("const"): 4x1x1 WGs x 64 threads = 256 fibers, immutable shader +
+ *                     CP_LOAD_STATE6_FRAG (ST6_CONSTANTS) + WGIDCONSTID r48.x. */
+int GiuliaGPU::a750ComputeCommand()
+{
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 COMPUTE: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!hostPrepared || !firmwareVerified || !firmwareMap || !gpuTableMemory || !gpuRoot ||
+       mode < 3 || firmwarePowerState != GGPH_PREPARED) {
+        IOLog("GIULIA GPU A750 COMPUTE: rejected reason=power-or-host-not-prepared mode=%u prep=%u\n",
+              mode, (unsigned)(firmwarePowerState == GGPH_PREPARED));
+        return 1;
+    }
+    if(gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750 COMPUTE: rejected reason=faulted-or-poisoned flt=%u psn=%u\n",
+              (unsigned)gmuFaulted, (unsigned)platformPoisoned);
+        return 1;
+    }
+
+    bool wasOnline = isLiveOnline();
+    if(!wasOnline) {
+        if(a750OnlineCommand() != 0 || !isLiveOnline()) {
+            IOLog("GIULIA GPU A750 COMPUTE: result=fail err=-8 core_ok=0 const_ok=0 acceleration=0\n");
+            return 1;
+        }
+    }
+
+    struct ggu_context *ctx = (struct ggu_context *)IOMalloc(sizeof(*ctx));
+    struct gg_a750_kbo_table kbo;
+    memset(&kbo, 0, sizeof(kbo));
+    kbo.gpu = this;
+    struct ggu_bo_ops boOps = { &kbo, a750KboAlloc, a750KboFree };
+
+    int rc = GGU_ERR_NOMEM;
+    uint32_t coreOk = 0u, coreMis = GG_A750_CS_CORE_WORDS, coreW0 = 0u, coreWN = 0u, coreCrc = 0u;
+    uint32_t constOk = 0u, constMis = GG_A750_CS_CONST_WORDS, constW0 = 0u, constWN = 0u, constCrc = 0u;
+    uint32_t smmuGfsr = 0u, cb0Fsr = 0u, rbbmIrq = 0u, tlbAfter = 0u;
+    uint64_t cb0Far = 0u;
+    struct ggu_gem_new_rsp ibBo, shBo, srcBo, dstBo;
+    struct ggu_submit_ib_rsp coreSub, constSub;
+    struct ggu_wait_fence_rsp coreWait, constWait;
+    memset(&ibBo, 0, sizeof(ibBo));
+    memset(&shBo, 0, sizeof(shBo));
+    memset(&srcBo, 0, sizeof(srcBo));
+    memset(&dstBo, 0, sizeof(dstBo));
+    memset(&coreSub, 0, sizeof(coreSub));
+    memset(&constSub, 0, sizeof(constSub));
+    memset(&coreWait, 0, sizeof(coreWait));
+    memset(&constWait, 0, sizeof(constWait));
+
+    if(ctx) {
+        rc = ggu_ctx_init(ctx, 0x5300u, GG_A750_BLIT_VA_START, GG_A750_BLIT_VA_SIZE, GGU_PAGE_SIZE);
+        if(rc == GGU_OK) {
+            struct ggu_gem_new_req nreq;
+            memset(&nreq, 0, sizeof(nreq));
+            nreq.size = GG_A750_CS_BO_BYTES;
+            nreq.flags = GGU_BO_WC;
+            rc = ggu_gem_new(ctx, &boOps, &nreq, &ibBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &shBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &srcBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &dstBo);
+        }
+        if(rc == GGU_OK) {
+            IOBufferMemoryDescriptor *ibMem = a750KboGetMem(&kbo, ctx, ibBo.handle);
+            IOBufferMemoryDescriptor *shMem = a750KboGetMem(&kbo, ctx, shBo.handle);
+            IOBufferMemoryDescriptor *srcMem = a750KboGetMem(&kbo, ctx, srcBo.handle);
+            IOBufferMemoryDescriptor *dstMem = a750KboGetMem(&kbo, ctx, dstBo.handle);
+            uint32_t *ibWords = ibMem ? (uint32_t *)ibMem->getBytesNoCopy() : NULL;
+            uint32_t *shWords = shMem ? (uint32_t *)shMem->getBytesNoCopy() : NULL;
+            uint32_t *srcWords = srcMem ? (uint32_t *)srcMem->getBytesNoCopy() : NULL;
+            volatile uint32_t *dstWords = dstMem ? (volatile uint32_t *)dstMem->getBytesNoCopy() : NULL;
+            if(!ibWords || !shWords || !srcWords || !dstWords) {
+                rc = GGU_ERR_NOMEM;
+            } else {
+                /* Populate both A750 ir3 shader binaries into shader_bo (0x000 & 0x1000) */
+                rc = gg_a750_compute_build_core_shader(
+                    shWords, GG_A750_CS_SHADER_DWORDS,
+                    srcBo.iova, dstBo.iova,
+                    GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY);
+                if(rc == GGU_OK)
+                    rc = gg_a750_compute_build_const_shader(
+                        shWords + (GG_A750_CS_SHADER_B_OFFSET / 4u),
+                        GG_A750_CS_SHADER_DWORDS);
+                if(rc == GGU_OK && !giulia_gpu_cache_publish(shWords, GG_A750_CS_BO_BYTES))
+                    rc = GGU_ERR_IO;
+
+                /* Pass A ("core"): 1x1x1 WG x 64 threads, ldg + ALU + stg */
+                if(rc == GGU_OK) {
+                    uint32_t pos = 0u;
+                    for(uint32_t i = 0u; i < GG_A750_CS_CORE_WORDS; ++i) {
+                        srcWords[i] = gg_a750_compute_core_input(i);
+                        dstWords[i] = GG_A750_CS_SENTINEL_CORE;
+                    }
+                    rc = gg_a750_compute_build_core_ib1(ibWords, 512u, &pos, shBo.iova, 1);
+                    if(rc == GGU_OK &&
+                       (!giulia_gpu_cache_publish(srcWords, GG_A750_CS_BO_BYTES) ||
+                        !giulia_gpu_cache_publish((const void *)dstWords, GG_A750_CS_BO_BYTES) ||
+                        !giulia_gpu_cache_publish(ibWords, GG_A750_CS_BO_BYTES))) {
+                        rc = GGU_ERR_IO;
+                    }
+                    if(rc == GGU_OK) {
+                        gmuProbeBarrier();
+                        a750RingCheckpoint(NULL, "cs_core_submit", pos, (uint32_t)shBo.iova);
+                        rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
+                                                   &coreSub, &coreWait);
+                    }
+                    if(rc == GGU_OK) {
+                        gmuProbeBarrier();
+                        coreW0 = dstWords[0];
+                        coreWN = dstWords[GG_A750_CS_CORE_WORDS - 1u];
+                        coreOk = (uint32_t)gg_a750_compute_verify_core_vol(
+                            dstWords, GG_A750_CS_CORE_WORDS,
+                            GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY,
+                            &coreMis, NULL, NULL, &coreCrc);
+                        a750RingCheckpoint(NULL, "cs_core_done", coreOk, coreW0);
+                    }
+                }
+
+                /* Pass B ("const"): 4x1x1 WGs x 64 threads = 256 fibers, ST6_CONSTANTS + WGID */
+                if(rc == GGU_OK) {
+                    uint32_t pos = 0u;
+                    for(uint32_t i = 0u; i < GG_A750_CS_CONST_WORDS; ++i) {
+                        srcWords[i] = gg_a750_compute_const_input(i);
+                        dstWords[i] = GG_A750_CS_SENTINEL_CONST;
+                    }
+                    rc = gg_a750_compute_build_const_ib1(
+                        ibWords, 512u, &pos,
+                        shBo.iova + GG_A750_CS_SHADER_B_OFFSET,
+                        srcBo.iova, dstBo.iova,
+                        GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY, GG_A750_CS_ADD_BIAS, 0);
+                    if(rc == GGU_OK &&
+                       (!giulia_gpu_cache_publish(srcWords, GG_A750_CS_BO_BYTES) ||
+                        !giulia_gpu_cache_publish((const void *)dstWords, GG_A750_CS_BO_BYTES) ||
+                        !giulia_gpu_cache_publish(ibWords, GG_A750_CS_BO_BYTES))) {
+                        rc = GGU_ERR_IO;
+                    }
+                    if(rc == GGU_OK) {
+                        gmuProbeBarrier();
+                        a750RingCheckpoint(NULL, "cs_const_submit", pos,
+                                           (uint32_t)(shBo.iova + GG_A750_CS_SHADER_B_OFFSET));
+                        rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
+                                                   &constSub, &constWait);
+                    }
+                    if(rc == GGU_OK) {
+                        gmuProbeBarrier();
+                        constW0 = dstWords[0];
+                        constWN = dstWords[GG_A750_CS_CONST_WORDS - 1u];
+                        constOk = (uint32_t)gg_a750_compute_verify_const_vol(
+                            dstWords, GG_A750_CS_CONST_WORDS,
+                            GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY, GG_A750_CS_ADD_BIAS,
+                            &constMis, NULL, NULL, &constCrc);
+                        a750RingCheckpoint(NULL, "cs_const_done", constOk, constMis);
+                    }
+                }
+
+                if(rc == GGU_OK && (!coreOk || !constOk))
+                    rc = GGU_ERR_FAULT;
+            }
+        }
+
+        if(liveLock) {
+            IOLockLock(liveLock);
+            if(liveState && liveState->online) {
+                (void)gg_a750_ring_capture_ao(&liveState->ringOps, &liveState->lastDiag);
+                smmuGfsr = liveState->lastDiag.smmu_gfsr;
+                cb0Fsr = liveState->lastDiag.cb0_fsr;
+                cb0Far = liveState->lastDiag.cb0_far;
+                rbbmIrq = liveState->lastDiag.rbbm_int_0_status;
+                tlbAfter = liveState->cb0.tlb_flushes;
+            }
+            IOLockUnlock(liveLock);
+        }
+
+        (void)ggu_ctx_teardown(ctx, &boOps, NULL);
+        IOFree(ctx, sizeof(*ctx));
+    }
+
+    if(!wasOnline && isLiveOnline())
+        (void)a750OfflineCommand();
+
+    IOLog("GIULIA GPU A750 COMPUTE: bo ib=0x%llx sh=0x%llx src=0x%llx dst=0x%llx tlb=%u\n",
+          (unsigned long long)ibBo.iova, (unsigned long long)shBo.iova,
+          (unsigned long long)srcBo.iova, (unsigned long long)dstBo.iova, (unsigned)tlbAfter);
+    IOLog("GIULIA GPU A750 COMPUTE: core ok=%u mis=%u w0=%#x wN=%#x crc=%#x fence=%llu elapsed=%uus\n",
+          (unsigned)coreOk, (unsigned)coreMis, (unsigned)coreW0, (unsigned)coreWN,
+          (unsigned)coreCrc, (unsigned long long)coreSub.fence_seq64, (unsigned)coreWait.elapsed_us);
+    IOLog("GIULIA GPU A750 COMPUTE: const ok=%u mis=%u w0=%#x wN=%#x crc=%#x fence=%llu elapsed=%uus\n",
+          (unsigned)constOk, (unsigned)constMis, (unsigned)constW0, (unsigned)constWN,
+          (unsigned)constCrc, (unsigned long long)constSub.fence_seq64, (unsigned)constWait.elapsed_us);
+    IOLog("GIULIA GPU A750 COMPUTE: status smmu=%#x cb0=%#x far=%#llx irq=%#x kept_online=%u\n",
+          (unsigned)smmuGfsr, (unsigned)cb0Fsr, (unsigned long long)cb0Far,
+          (unsigned)rbbmIrq, (unsigned)(wasOnline && isLiveOnline()));
+    IOLog("GIULIA GPU A750 COMPUTE: result=%s err=%d core_ok=%u const_ok=%u acceleration=0\n",
+          (rc == GGU_OK && coreOk && constOk) ? "ok" : "fail", rc,
+          (unsigned)coreOk, (unsigned)constOk);
+    return (rc == GGU_OK && coreOk && constOk) ? 0 : 1;
+}
 #endif

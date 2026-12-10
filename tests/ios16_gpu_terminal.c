@@ -19,7 +19,7 @@ static void *requester(void *cookie)
 int main(void)
 {
     struct gg_terminal_mailbox m={0};
-    const char *bad[]={"gpu.status ","gpu.observe now","gpu.status\nping","gpu.observe;ping","gpu","gpu.start","GPU.status","gpu.cmddb now","gpu.cmddb;ping","gpu.gmu.probe now","gpu.gmu.probe\nping","gpu.a750.start now","gpu.a750.start;ping","gpu.a750.ring now","gpu.a750.ring;ping","gpu.a750.ib1 now","gpu.a750.ib1;ping","gpu.a750.online now","gpu.a750.online;ping","gpu.a750.offline now","gpu.a750.offline;ping","gpu.a750.blit now","gpu.a750.blit;ping","gpu.a750.uabi_smoke now","gpu.a750.uabi_smoke;ping","",NULL};
+    const char *bad[]={"gpu.status ","gpu.observe now","gpu.status\nping","gpu.observe;ping","gpu","gpu.start","GPU.status","gpu.cmddb now","gpu.cmddb;ping","gpu.gmu.probe now","gpu.gmu.probe\nping","gpu.a750.start now","gpu.a750.start;ping","gpu.a750.ring now","gpu.a750.ring;ping","gpu.a750.ib1 now","gpu.a750.ib1;ping","gpu.a750.online now","gpu.a750.online;ping","gpu.a750.offline now","gpu.a750.offline;ping","gpu.a750.blit now","gpu.a750.blit;ping","gpu.a750.uabi_smoke now","gpu.a750.uabi_smoke;ping","gpu.a750.compute now","gpu.a750.compute;ping","",NULL};
     unsigned i;
     assert(gg_terminal_command("gpu.status")==GGT_STATUS);
     assert(gg_terminal_command("gpu.observe")==GGT_OBSERVE);
@@ -32,7 +32,8 @@ int main(void)
     assert(gg_terminal_command("gpu.a750.offline")==GGT_A750_OFFLINE);
     assert(gg_terminal_command("gpu.a750.blit")==GGT_A750_BLIT);
     assert(gg_terminal_command("gpu.a750.uabi_smoke")==GGT_A750_UABI_SMOKE);
-    assert((GGT_HFI_COMMANDS & (GGT_CMDDB | GGT_GMU_PROBE | GGT_A750_START | GGT_A750_RING | GGT_A750_IB1 | GGT_A750_ONLINE | GGT_A750_OFFLINE | GGT_A750_BLIT | GGT_A750_UABI_SMOKE | GGT_STACK | GGT_SHARE)) == 0);
+    assert(gg_terminal_command("gpu.a750.compute")==GGT_A750_COMPUTE);
+    assert((GGT_HFI_COMMANDS & (GGT_CMDDB | GGT_GMU_PROBE | GGT_A750_START | GGT_A750_RING | GGT_A750_IB1 | GGT_A750_ONLINE | GGT_A750_OFFLINE | GGT_A750_BLIT | GGT_A750_UABI_SMOKE | GGT_A750_COMPUTE | GGT_STACK | GGT_SHARE)) == 0);
     for(i=0;i<sizeof(bad)/sizeof(bad[0]);++i)assert(!gg_terminal_command(bad[i]));
     assert(!gg_terminal_request(&m,GGT_STATUS));
     assert(gg_terminal_open(&m));assert(!gg_terminal_open(&m));
@@ -50,7 +51,8 @@ int main(void)
     assert(gg_terminal_request(&m,GGT_A750_OFFLINE));
     assert(gg_terminal_request(&m,GGT_A750_BLIT));
     assert(gg_terminal_request(&m,GGT_A750_UABI_SMOKE));
-    assert(gg_terminal_take(&m)==(GGT_STATUS|GGT_OBSERVE|GGT_CMDDB|GGT_GMU_PROBE|GGT_A750_START|GGT_A750_RING|GGT_A750_IB1|GGT_A750_ONLINE|GGT_A750_OFFLINE|GGT_A750_BLIT|GGT_A750_UABI_SMOKE));
+    assert(gg_terminal_request(&m,GGT_A750_COMPUTE));
+    assert(gg_terminal_take(&m)==(GGT_STATUS|GGT_OBSERVE|GGT_CMDDB|GGT_GMU_PROBE|GGT_A750_START|GGT_A750_RING|GGT_A750_IB1|GGT_A750_ONLINE|GGT_A750_OFFLINE|GGT_A750_BLIT|GGT_A750_UABI_SMOKE|GGT_A750_COMPUTE));
     assert(!gg_terminal_take(&m));
     assert(gg_terminal_request(&m,GGT_STATUS));
     assert(gg_terminal_close(&m)==GGT_STATUS);

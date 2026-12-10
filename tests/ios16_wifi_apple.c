@@ -73,7 +73,7 @@ static void query_mapping(void) {
     assert(gwi_query(&state,&q,output,&used,&cursor,100)==GWI_ARGUMENT && !used && output[0]==0xaa);
 
     static const unsigned types[]={GWI_CAPABILITIES,GWI_STATE,GWI_PHY_MODE,GWI_OP_MODE,
-        GWI_POWER,GWI_CHANNELS,GWI_DRIVER_VERSION,GWI_HARDWARE_VERSION,GWI_COUNTRY,GWI_RADIO_INFO};
+        GWI_POWER,GWI_CHANNELS,GWI_HW_CHANNELS,GWI_DRIVER_VERSION,GWI_HARDWARE_VERSION,GWI_COUNTRY,GWI_RADIO_INFO};
     for(unsigned i=0;i<sizeof(types)/sizeof(types[0]);i++) {
         q.type=types[i];size_t size=gwi_get_bytes(q.type);
         q.bytes=gwi_scalar(q.type)?0:size;q.data=q.bytes?input:NULL;
@@ -87,7 +87,7 @@ static void query_mapping(void) {
         case GWI_CAPABILITIES:for(size_t j=0;j<used;j++)assert(!output[j]);break;
         case GWI_PHY_MODE:assert(gwq_u32(output)==1 && gwq_u32(output+4)==0x0e && !gwq_u32(output+8));break;
         case GWI_POWER:assert(gwq_u32(output)==1 && gwq_u32(output+4)==1 && gwq_u32(output+8)==1);break;
-        case GWI_CHANNELS:assert(gwq_u32(output+4)==GWW_SCAN_CHANNELS);break;
+        case GWI_CHANNELS:case GWI_HW_CHANNELS:assert(gwq_u32(output+4)==GWW_SCAN_CHANNELS);break;
         case GWI_COUNTRY:assert(!memcmp(output,"CN",3));break;
         case GWI_RADIO_INFO:assert(gwq_u32(output)==1 && gwq_u32(output+4)==2);break;
         default:break;
@@ -99,6 +99,26 @@ static void query_mapping(void) {
         q.type=unassociated[i];q.bytes=gwi_scalar(q.type)?0:gwi_get_bytes(q.type);q.data=input;
         used=sizeof(output);memset(output,0xaa,sizeof(output));
         assert(gwi_query(&state,&q,output,&used,&cursor,100)==GWI_NOT_READY && !used && output[0]==0xaa);
+    }
+    /* 20H392 APPLE80211_IOC_HW_SUPPORTED_CHANNELS (254) matches GWI_CHANNELS (27)
+     * byte-for-byte (0x12d8 = 4824 B) and accepts both empty and full-sized GET payloads.
+     * Primary-interface virtual queries (96/97) and unverified layouts (106/207) stay unsupported. */
+    {
+        uint8_t ch27[GWI_CHANNELS_BYTES],ch254[GWI_CHANNELS_BYTES+4];
+        size_t n27=sizeof(ch27),n254=sizeof(ch254);
+        memset(ch27,0,sizeof(ch27));memset(ch254,0xaa,sizeof(ch254));
+        q.set=0;q.type=GWI_CHANNELS;q.bytes=GWI_CHANNELS_BYTES;q.data=input;
+        assert(gwi_query(&state,&q,ch27,&n27,&cursor,100)==GWI_OK && n27==GWI_CHANNELS_BYTES);
+        q.type=GWI_HW_CHANNELS;q.bytes=0;q.data=NULL;
+        assert(gwi_query(&state,&q,ch254,&n254,&cursor,100)==GWI_OK && n254==GWI_CHANNELS_BYTES);
+        assert(!memcmp(ch27,ch254,GWI_CHANNELS_BYTES) && ch254[GWI_CHANNELS_BYTES]==0xaa);
+        q.bytes=1;q.data=input;n254=sizeof(ch254);
+        assert(gwi_query(&state,&q,ch254,&n254,&cursor,100)==GWI_ARGUMENT && !n254);
+        static const unsigned unsupported_20h392[]={96u,97u,106u,207u};
+        for(unsigned i=0;i<sizeof(unsupported_20h392)/sizeof(unsupported_20h392[0]);i++) {
+            q.type=unsupported_20h392[i];q.bytes=0;q.data=NULL;n254=sizeof(ch254);
+            assert(gwi_query(&state,&q,ch254,&n254,&cursor,100)==GWI_UNSUPPORTED && !n254);
+        }
     }
     q.type=0xffff;q.bytes=0;used=sizeof(output);
     assert(gwi_query(&state,&q,output,&used,&cursor,100)==GWI_UNSUPPORTED && !used);

@@ -135,6 +135,7 @@ public:
     int a750OfflineCommand(){return 1;}
     int a750BlitCommand(){return 1;}
     int a750UabiSmokeCommand(){return 1;}
+    int a750ComputeCommand(){return 1;}
     int a750OfflineLocked(bool){return 0;}
     void a750WatchdogTick(){}
     /* HFI allocation glue compiled in the worker/stop methods: this fixture has

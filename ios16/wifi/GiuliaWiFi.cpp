@@ -97,7 +97,10 @@ struct giulia_wifi_runtime {
     IO80211Interface *service;unsigned stopping,worker_running;
     const char *error_domain,*operation;unsigned pci_trace,smmu_last_offset,smmu_last_value,smmu_seen,debug_wait;
     unsigned mhi_last_offset,mhi_last_value,mhi_seen;
-    unsigned post_en0_stage,ioctl_log_count,scan_log_count,idle_clean;
+    unsigned post_en0_stage,ioctl_log_count,scan_log_count,idle_clean,scan_dump_pending;
+    struct gwn_packet rx_deliver_scratch;
+    struct gns_packet sec_packet_scratch;
+    uint8_t sec_frame_scratch[GWT_MGMT_MAX];
 };
 /* Wi-Fi's APSS QMP session. Platform-enabled profiles also hold the common
  * mailbox lease from open through close; another AOP client cannot enter a
@@ -112,14 +115,131 @@ static struct {
     giulia_wifi_runtime *owner;
     struct qpt_state state;
 } gw_qmp;
-static unsigned gw_terminal_go,gw_terminal_waiting;
+static unsigned gw_terminal_go,gw_terminal_waiting,gw_terminal_busy;
+static giulia_wifi_runtime *gw_active_runtime;
+static unsigned gw_uc_open_count(void);
+static unsigned gw_uc_req_count(void);
+static giulia_wifi_runtime *gw_terminal_acquire(void) {
+    __atomic_fetch_add(&gw_terminal_busy,1u,__ATOMIC_ACQ_REL);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    giulia_wifi_runtime *r=__atomic_load_n(&gw_active_runtime,__ATOMIC_ACQUIRE);
+    if(!r || !r->lock){__atomic_fetch_sub(&gw_terminal_busy,1u,__ATOMIC_ACQ_REL);return NULL;}
+    return r;
+}
+static void gw_terminal_release(void) {
+    __atomic_fetch_sub(&gw_terminal_busy,1u,__ATOMIC_ACQ_REL);
+}
+static void gw_terminal_detach(giulia_wifi_runtime *r) {
+    giulia_wifi_runtime *expected=r;
+    (void)__atomic_compare_exchange_n(&gw_active_runtime,&expected,(giulia_wifi_runtime *)NULL,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    while(__atomic_load_n(&gw_terminal_busy,__ATOMIC_ACQUIRE))IOSleep(1);
+}
+static __attribute__((noinline)) int gw_terminal_queue_scan(giulia_wifi_runtime *r,unsigned active) {
+    if(!r || !r->lock || active>1)return 1;
+    int result=1;
+    IOLockLock(r->lock);
+    if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
+        if(r->join_pending || r->disconnect_pending || r->scan_pending || r->wmi.scanning ||
+           (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN))result=2;
+        else {
+            gwn_clear(&r->scan_request,sizeof(r->scan_request));
+            r->scan_request.active=active;
+            r->scan_pending=1;result=0;
+        }
+    }
+    IOLockUnlock(r->lock);
+    return result;
+}
+static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r,const char *source) {
+    if(!r || !r->lock)return;
+    struct {
+        uint8_t bssid[6];char ssid[33];uint8_t ssid_len;
+        uint16_t frequency,beacon,capability;int16_t rssi,noise;
+    } snap[16];
+    unsigned count=0,copied=0,scan_status=0,scan_ev=0,last_ev=0,last_rsn=0,ev_mis=0;
+    unsigned mgmt_ev=0,mgmt_bcn=0,mgmt_drop=0,mgmt_dr=0,last_len=0,last_freq=0,last_ch=0,last_snr=0,last_st=0,last_fc=0;
+    int last_rssi=0;uint32_t scan_id=0;
+    IOLockLock(r->lock);
+    count=r->wmi.bss_count;if(count>GWW_BSS_MAX)count=GWW_BSS_MAX;
+    copied=count>16u?16u:count;
+    scan_id=r->wmi.scan_id;scan_status=r->wmi.scan_status;
+    scan_ev=r->wmi.scan_events;last_ev=r->wmi.last_scan_event;last_rsn=r->wmi.last_scan_reason;ev_mis=r->wmi.scan_event_mismatches;
+    mgmt_ev=r->wmi.mgmt_rx_events;mgmt_bcn=r->wmi.mgmt_rx_beacons;mgmt_drop=r->wmi.mgmt_rx_drops;mgmt_dr=r->wmi.mgmt_rx_drop_reason;
+    last_len=r->wmi.mgmt_rx_last_len;last_freq=r->wmi.mgmt_rx_last_freq;last_ch=r->wmi.mgmt_rx_last_chan;
+    last_snr=r->wmi.mgmt_rx_last_snr;last_rssi=r->wmi.mgmt_rx_last_rssi;last_st=r->wmi.mgmt_rx_last_status;last_fc=r->wmi.mgmt_rx_last_fc;
+    for(unsigned i=0;i<copied;i++) {
+        const struct gww_bss *b=&r->wmi.bss[i];
+        gwq_copy(snap[i].bssid,b->bssid,6);
+        unsigned sl=b->ssid_len>32u?32u:b->ssid_len;
+        snap[i].ssid_len=(uint8_t)sl;
+        for(unsigned j=0;j<sl;j++){uint8_t ch=b->ssid[j];snap[i].ssid[j]=(ch>=0x20 && ch<=0x7e)?(char)ch:'?';}
+        snap[i].ssid[sl]=0;
+        snap[i].frequency=b->frequency;snap[i].beacon=b->beacon;snap[i].capability=b->capability;
+        snap[i].rssi=b->rssi;snap[i].noise=b->noise;
+    }
+    IOLockUnlock(r->lock);
+    IOLog("GIULIA WIFI BSS: source=%s count=%u shown=%u scan_id=%u status=%u\n",
+        source?source:"unknown",count,copied,scan_id,scan_status);
+    IOLog("GIULIA WIFI SCAN DIAG: ev=%u last=%u/%u mis=%u mgmt=%u bcn=%u drop=%u(r=%u) last=fc:0x%x,len:%u,ch:%u,freq:%u,snr:%u,rssi:%d,st:0x%x\n",
+        scan_ev,last_ev,last_rsn,ev_mis,mgmt_ev,mgmt_bcn,mgmt_drop,mgmt_dr,last_fc,last_len,last_ch,last_freq,last_snr,last_rssi,last_st);
+    for(unsigned i=0;i<copied;i++) {
+        const char *name=snap[i].ssid_len?snap[i].ssid:"<hidden>";
+        IOLog("GIULIA WIFI BSS: [%u] ch=%u freq=%u rssi=%d noise=%d bi=%u cap=0x%x bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%s\"\n",
+            i,gww_channel(snap[i].frequency),(unsigned)snap[i].frequency,(int)snap[i].rssi,(int)snap[i].noise,
+            (unsigned)snap[i].beacon,(unsigned)snap[i].capability,
+            (unsigned)snap[i].bssid[0],(unsigned)snap[i].bssid[1],(unsigned)snap[i].bssid[2],
+            (unsigned)snap[i].bssid[3],(unsigned)snap[i].bssid[4],(unsigned)snap[i].bssid[5],name);
+    }
+}
 extern "C" int giulia_wifi_terminal(const char *command) {
-    if(strcmp(command,"wifi.start") && strcmp(command,"wifi.status"))return 0;
+    if(strcmp(command,"wifi.start") && strcmp(command,"wifi.status") &&
+       strcmp(command,"wifi.scan") && strcmp(command,"wifi.scan_passive") && strcmp(command,"wifi.bss"))return 0;
     int enabled=0;PE_parse_boot_argn("giulia_debug",&enabled,sizeof(enabled));
     if(enabled!=1){IOLog("GIULIA WIFI: terminal control requires giulia_debug=1\n");return 1;}
-    if(!strcmp(command,"wifi.start"))__atomic_store_n(&gw_terminal_go,1u,__ATOMIC_RELEASE);
-    IOLog("GIULIA WIFI: terminal command=%s start_requested=%u waiting=%u\n",command,
-        __atomic_load_n(&gw_terminal_go,__ATOMIC_ACQUIRE),__atomic_load_n(&gw_terminal_waiting,__ATOMIC_ACQUIRE));
+    if(!strcmp(command,"wifi.start")) {
+        __atomic_store_n(&gw_terminal_go,1u,__ATOMIC_RELEASE);
+        IOLog("GIULIA WIFI: terminal command=%s start_requested=%u waiting=%u\n",command,
+            __atomic_load_n(&gw_terminal_go,__ATOMIC_ACQUIRE),__atomic_load_n(&gw_terminal_waiting,__ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if(!strcmp(command,"wifi.status")) {
+        IOLog("GIULIA WIFI: terminal command=%s start_requested=%u waiting=%u\n",command,
+            __atomic_load_n(&gw_terminal_go,__ATOMIC_ACQUIRE),__atomic_load_n(&gw_terminal_waiting,__ATOMIC_ACQUIRE));
+        giulia_wifi_runtime *r=gw_terminal_acquire();
+        if(r) {
+            unsigned ready,powered,stage,err,scanning,pending,bss,scan_st,tx_err,rx_drop;
+            unsigned ev,lev,lrsn,mis,mgmt,bcn,drop,dr,llen,lfreq,lch,lsnr,lst,lfc;
+            int lrssi;uint32_t scan_id;
+            IOLockLock(r->lock);
+            ready=r->ready;powered=r->powered;stage=r->stage;err=r->error;
+            scanning=r->wmi.scanning;pending=r->scan_pending;bss=r->wmi.bss_count;
+            scan_id=r->wmi.scan_id;scan_st=r->wmi.scan_status;
+            tx_err=r->net_tx_errors;rx_drop=r->net_rx_drops;
+            ev=r->wmi.scan_events;lev=r->wmi.last_scan_event;lrsn=r->wmi.last_scan_reason;mis=r->wmi.scan_event_mismatches;
+            mgmt=r->wmi.mgmt_rx_events;bcn=r->wmi.mgmt_rx_beacons;drop=r->wmi.mgmt_rx_drops;dr=r->wmi.mgmt_rx_drop_reason;
+            llen=r->wmi.mgmt_rx_last_len;lfreq=r->wmi.mgmt_rx_last_freq;lch=r->wmi.mgmt_rx_last_chan;
+            lsnr=r->wmi.mgmt_rx_last_snr;lrssi=r->wmi.mgmt_rx_last_rssi;lst=r->wmi.mgmt_rx_last_status;lfc=r->wmi.mgmt_rx_last_fc;
+            IOLockUnlock(r->lock);
+            IOLog("GIULIA WIFI STATUS: ready=%u powered=%u stage=%u err=%u scanning=%u pending=%u bss=%u scan_id=%u scan_st=%u tx_err=%u rx_drop=%u uc_open=%u uc_req=%u\n",
+                ready,powered,stage,err,scanning,pending,bss,scan_id,scan_st,tx_err,rx_drop,gw_uc_open_count(),gw_uc_req_count());
+            if(ev || mgmt)IOLog("GIULIA WIFI SCAN DIAG: ev=%u last=%u/%u mis=%u mgmt=%u bcn=%u drop=%u(r=%u) last=fc:0x%x,len:%u,ch:%u,freq:%u,snr:%u,rssi:%d,st:0x%x\n",
+                ev,lev,lrsn,mis,mgmt,bcn,drop,dr,lfc,llen,lch,lfreq,lsnr,lrssi,lst);
+            gw_terminal_release();
+        }
+        return 1;
+    }
+    giulia_wifi_runtime *r=gw_terminal_acquire();
+    if(!r){IOLog("GIULIA WIFI: terminal command=%s unavailable (no active runtime)\n",command);return 1;}
+    if(!strcmp(command,"wifi.bss")) {
+        gw_log_bss_snapshot(r,"terminal");
+    } else {
+        unsigned active=!strcmp(command,"wifi.scan")?1u:0u;
+        int qres=gw_terminal_queue_scan(r,active);
+        IOLog("GIULIA WIFI: terminal command=%s active=%u result=%d (%s)\n",
+            command,active,qres,qres==0?"queued":qres==2?"busy":"not-ready");
+    }
+    gw_terminal_release();
     return 1;
 }
 class IONetworkController : public IOService { OSDeclareDefaultStructors(IONetworkController); };
@@ -445,49 +565,58 @@ static __attribute__((noinline)) int gq_power(void *v,const struct gwq_pmu_param
 #endif
     if(!count)return 0;
     if(!params || count>16)return -2;
-    struct qpp_entry entries[16];struct qpp_plan plan={};
+    struct gw_qmp_scratch { struct qpp_entry entries[16]; struct qpp_plan plan; };
+    struct gw_qmp_scratch *sc=(struct gw_qmp_scratch *)IOMallocZeroData(sizeof(*sc));
+    if(!sc)return -5;
+    int ret=0;
     for(unsigned i=0;i<count;i++) {
-        for(unsigned j=0;j<32;j++)entries[i].name[j]=params[i].pin_name[j];
-        entries[i].wake_valid=params[i].wake_valid;entries[i].wake_mv=params[i].wake_mv;
-        entries[i].sleep_valid=params[i].sleep_valid;entries[i].sleep_mv=params[i].sleep_mv;
+        for(unsigned j=0;j<32;j++)sc->entries[i].name[j]=params[i].pin_name[j];
+        sc->entries[i].wake_valid=params[i].wake_valid;sc->entries[i].wake_mv=params[i].wake_mv;
+        sc->entries[i].sleep_valid=params[i].sleep_valid;sc->entries[i].sleep_mv=params[i].sleep_mv;
     }
-    int error=qpp_make(entries,count,&plan);
+    int error=qpp_make(sc->entries,count,&sc->plan);
     IOLog("GIULIA QMP: PMU plan result=%d count=%u commands=%u bad_entry=%u bad_rail=%u\n",
-        error,count,plan.command_count,plan.bad_entry,plan.bad_rail);
-    if(error)return 100+error;
-    if(!plan.command_count)return 0;
-    giulia_wifi_runtime *expected=NULL;
-    if(!__atomic_compare_exchange_n(&gw_qmp.owner,&expected,r,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return QPT_BUSY;
+        error,count,sc->plan.command_count,sc->plan.bad_entry,sc->plan.bad_rail);
+    if(error){ret=100+error;goto out;}
+    if(!sc->plan.command_count)goto out;
+    {
+        giulia_wifi_runtime *expected=NULL;
+        if(!__atomic_compare_exchange_n(&gw_qmp.owner,&expected,r,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){ret=QPT_BUSY;goto out;}
+    }
     gw_qmp.ram=gw_map_region(r,GWMAP_QMP);
     gw_qmp.ipcc=gw_map_region(r,GWMAP_IPCC);
-    if(!gw_qmp.ram || !gw_qmp.ipcc) {gqp_drop_owner(r);return -3;}
-    struct qpt_io io=gqp_io(r);
-    error=qpt_open(&io,&gw_qmp.state);
-    IOLog("GIULIA QMP: open result=%d phase=%u offset=0x%x size=0x%x last_reg=0x%x value=0x%x\n",
-        error,gw_qmp.state.phase,gw_qmp.state.offset,gw_qmp.state.size,gw_qmp.state.last_offset,gw_qmp.state.last_value);
-    if(error) {if(!gw_qmp.state.leased && !gw_qmp.state.owned)gqp_drop_owner(r);return error;}
-    for(unsigned i=0;i<plan.command_count;i++) {
-        const struct qpp_command *command=qpp_get_command(&plan,i);
-        if(!command)return -4;
-        IOLog("GIULIA QMP: send index=%u pdc=%s resource=%s parameter=%s mv=%u bytes=%u\n",
-            i,qpp_pdc(command->rail),qpp_resource(command->rail),command->sleep?"dwnval":"upval",command->mv,QPP_COMMAND_BYTES);
-        error=qpt_send(&io,&gw_qmp.state,command->words,QPP_COMMAND_BYTES);
-        IOLog("GIULIA QMP: send index=%u result=%d pending=%u phase=%u elapsed_us=%llu last_reg=0x%x value=0x%x\n",
-            i,error,gw_qmp.state.pending,gw_qmp.state.phase,(unsigned long long)gw_qmp.state.wait_elapsed_us,
-            gw_qmp.state.last_offset,gw_qmp.state.last_value);
-        if(error)return error;
+    if(!gw_qmp.ram || !gw_qmp.ipcc) {gqp_drop_owner(r);ret=-3;goto out;}
+    {
+        struct qpt_io io=gqp_io(r);
+        error=qpt_open(&io,&gw_qmp.state);
+        IOLog("GIULIA QMP: open result=%d phase=%u offset=0x%x size=0x%x last_reg=0x%x value=0x%x\n",
+            error,gw_qmp.state.phase,gw_qmp.state.offset,gw_qmp.state.size,gw_qmp.state.last_offset,gw_qmp.state.last_value);
+        if(error) {if(!gw_qmp.state.leased && !gw_qmp.state.owned)gqp_drop_owner(r);ret=error;goto out;}
+        for(unsigned i=0;i<sc->plan.command_count;i++) {
+            const struct qpp_command *command=qpp_get_command(&sc->plan,i);
+            if(!command){ret=-4;goto out;}
+            IOLog("GIULIA QMP: send index=%u pdc=%s resource=%s parameter=%s mv=%u bytes=%u\n",
+                i,qpp_pdc(command->rail),qpp_resource(command->rail),command->sleep?"dwnval":"upval",command->mv,QPP_COMMAND_BYTES);
+            error=qpt_send(&io,&gw_qmp.state,command->words,QPP_COMMAND_BYTES);
+            IOLog("GIULIA QMP: send index=%u result=%d pending=%u phase=%u elapsed_us=%llu last_reg=0x%x value=0x%x\n",
+                i,error,gw_qmp.state.pending,gw_qmp.state.phase,(unsigned long long)gw_qmp.state.wait_elapsed_us,
+                gw_qmp.state.last_offset,gw_qmp.state.last_value);
+            if(error){ret=error;goto out;}
+        }
+        IOLog("GIULIA QMP: PMU commands consumed=%u; voltage readback not provided by QMP\n",sc->plan.command_count);
+        /* The voltage vote survives channel close. Release the acknowledged
+         * mailbox session now so modem/audio can use AOP while Wi-Fi stays up. */
+        error=qpt_close(&io,&gw_qmp.state);
+        IOLog("GIULIA QMP: PMU session close result=%d phase=%u pending=%u\n",
+            error,gw_qmp.state.phase,gw_qmp.state.pending);
+        if(error || __atomic_load_n(&gw_qmp.lease,__ATOMIC_ACQUIRE)) {
+            r->qmp_retained=1;ret=error?error:QPT_OWNER_LOST;goto out;
+        }
+        gqp_drop_owner(r);
     }
-    IOLog("GIULIA QMP: PMU commands consumed=%u; voltage readback not provided by QMP\n",plan.command_count);
-    /* The voltage vote survives channel close. Release the acknowledged
-     * mailbox session now so modem/audio can use AOP while Wi-Fi stays up. */
-    error=qpt_close(&io,&gw_qmp.state);
-    IOLog("GIULIA QMP: PMU session close result=%d phase=%u pending=%u\n",
-        error,gw_qmp.state.phase,gw_qmp.state.pending);
-    if(error || __atomic_load_n(&gw_qmp.lease,__ATOMIC_ACQUIRE)) {
-        r->qmp_retained=1;return error?error:QPT_OWNER_LOST;
-    }
-    gqp_drop_owner(r);
-    return 0;
+out:
+    IOFreeData(sc,sizeof(*sc));
+    return ret;
 }
 static void gw_qmp_stop(giulia_wifi_runtime *r) {
     if(__atomic_load_n(&gw_qmp.owner,__ATOMIC_ACQUIRE)!=r)return;
@@ -528,6 +657,7 @@ static void gw_notice(void *v,unsigned status,uint32_t id){giulia_wifi_runtime *
     /* WMI dispatch owns the runtime lock. Defer BSD notification until the
      * worker has retired the RX descriptor and released that lock. */
     r->scan_notice_pending=1;r->scan_notice_status=status;r->scan_notice_id=id;
+    __atomic_store_n(&r->scan_dump_pending,1u,__ATOMIC_RELEASE);
     IOLog("GIULIA WIFI: scan id=%u status=%u BSS=%u\n",id,status,r->wmi.bss_count);
 }
 static int gw_handoff(void) {
@@ -764,7 +894,9 @@ static void gw_unpublish(giulia_wifi_runtime *r) {
     if(r->interface)(void)ifnet_detach(r->interface);
 }
 static void gw_worker(void *v,wait_result_t) {
-    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;r->error=(unsigned)gw_bringup(r);
+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
+    __atomic_store_n(&gw_active_runtime,r,__ATOMIC_RELEASE);
+    r->error=(unsigned)gw_bringup(r);
     if(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)){
         r->error_domain="WIFI_SETUP";r->operation="publish-interface";
         IOLockLock(r->lock);r->ready=1;r->powered=1;IOLockUnlock(r->lock);
@@ -780,6 +912,7 @@ static void gw_worker(void *v,wait_result_t) {
         if(r->post_en0_stage==2){r->post_en0_stage=3;IOLog("GIULIA WIFI: post-en0 pump ok err=%u\n",r->error);}
         IOLockUnlock(r->lock);
         gn_deliver(r);
+        if(__atomic_exchange_n(&r->scan_dump_pending,0u,__ATOMIC_ACQ_REL))gw_log_bss_snapshot(r,"scan-done");
         if(r->post_en0_stage==3){r->post_en0_stage=4;IOLog("GIULIA WIFI: post-en0 deliver ok\n");}
         IOSleep(5);
     }
@@ -810,6 +943,7 @@ static void gw_worker(void *v,wait_result_t) {
     r->owner->setProperty("GiuliaWiFiError",r->error,32);r->owner->setProperty("GiuliaWiFiStage",r->stage,32);
     r->owner->setProperty("GiuliaWiFiMappingError",r->mapping_error,32);
     IO80211Controller *owner=r->owner;
+    gw_terminal_detach(r);
     __atomic_store_n(&r->worker_running,0u,__ATOMIC_RELEASE);
     owner->release();thread_terminate(current_thread());
 }
@@ -976,6 +1110,8 @@ static void gw_free_request(uint8_t *p,size_t bytes) {
     if(p){gwn_clear(p,bytes);IOFreeData(p,bytes);}
 }
 static unsigned gw_uc_open_logs,gw_uc_req_logs;
+static unsigned gw_uc_open_count(void){return __atomic_load_n(&gw_uc_open_logs,__ATOMIC_RELAXED);}
+static unsigned gw_uc_req_count(void){return __atomic_load_n(&gw_uc_req_logs,__ATOMIC_RELAXED);}
 class GiuliaWiFiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(GiuliaWiFiUserClient);
     struct gwi_cursor cursor;
@@ -993,7 +1129,7 @@ bool GiuliaWiFiUserClient::initWithTask(task_t t,void *security,UInt32 type) {
     bool ok=type==0 && IOUserClient::initWithTask(t,security,type);
     if(ok){request_lock=IOLockAlloc();ok=request_lock!=NULL;}
     unsigned open_seq=__atomic_fetch_add(&gw_uc_open_logs,1u,__ATOMIC_RELAXED);
-    if(open_seq<4)IOLog("GIULIA WIFI UC: open seq=%u type=%u ok=%u\n",open_seq,(unsigned)type,(unsigned)ok);
+    if(open_seq<16)IOLog("GIULIA WIFI UC: open seq=%u type=%u ok=%u\n",open_seq,(unsigned)type,(unsigned)ok);
     return ok;
 }
 void GiuliaWiFiUserClient::free(void) {
@@ -1022,7 +1158,7 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
     if(selector==1 || selector==5) {
         if(a->structureInputSize || a->structureInputDescriptor || direct_capacity!=1 || !a->structureOutput || a->structureOutputDescriptor)return kIOReturnBadArgument;
         *(uint8_t *)a->structureOutput=selector==1?1:0;a->structureOutputSize=1;
-        if(req_seq<16)IOLog("GIULIA WIFI UC: req seq=%u sel=%u res=0x0 used=1\n",req_seq,(unsigned)selector);
+        if(req_seq<64)IOLog("GIULIA WIFI UC: req seq=%u sel=%u res=0x0 used=1\n",req_seq,(unsigned)selector);
         return kIOReturnSuccess; /* verified PF_SYSTEM notification fallback */
     }
     if(selector!=0)return kIOReturnUnsupported;
@@ -1038,7 +1174,7 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
          * (_wireCount == 0). readBytes() panics unless prepared first. */
         IOReturn prep=a->structureInputDescriptor->prepare(kIODirectionOut);
         if(prep!=kIOReturnSuccess){
-            if(req_seq<16)IOLog("GIULIA WIFI UC: input prepare fail seq=%u err=0x%x\n",req_seq,(unsigned)prep);
+            if(req_seq<64)IOLog("GIULIA WIFI UC: input prepare fail seq=%u err=0x%x\n",req_seq,(unsigned)prep);
             gw_free_request(input,n);return prep;
         }
         IOByteCount got=a->structureInputDescriptor->readBytes(0,input,n);
@@ -1059,7 +1195,7 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
         if(a->structureOutputDescriptor){
             IOReturn prep=a->structureOutputDescriptor->prepare(kIODirectionIn);
             if(prep!=kIOReturnSuccess){
-                if(req_seq<16)IOLog("GIULIA WIFI UC: output prepare fail seq=%u err=0x%x\n",req_seq,(unsigned)prep);
+                if(req_seq<64)IOLog("GIULIA WIFI UC: output prepare fail seq=%u err=0x%x\n",req_seq,(unsigned)prep);
                 result=prep;
             } else {
                 IOByteCount wrote=a->structureOutputDescriptor->writeBytes(0,buffer,used);
@@ -1077,8 +1213,8 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
         if(a->structureOutputDescriptor)a->structureOutputDescriptorSize=(uint32_t)used;
         else a->structureOutputSize=(uint32_t)used;
     }
-    if(req_seq<16)IOLog("GIULIA WIFI UC: req seq=%u sel=0 set=%u type=%u in=%lu out=%lu used=%lu md=%u:%u res=0x%x\n",
-        req_seq,q.set,q.type,(unsigned long)n,(unsigned long)out,(unsigned long)used,
+    if(req_seq<64)IOLog("GIULIA WIFI UC: req seq=%u sel=0 set=%u type=%u val=0x%x qb=%lu in=%lu out=%lu used=%lu md=%u:%u res=0x%x\n",
+        req_seq,q.set,q.type,q.value,(unsigned long)q.bytes,(unsigned long)n,(unsigned long)out,(unsigned long)used,
         (unsigned)(a->structureInputDescriptor!=NULL),(unsigned)(a->structureOutputDescriptor!=NULL),
         (unsigned)result);
     if(buffer)gw_free_request(buffer,out);gw_free_request(input,n);return result;

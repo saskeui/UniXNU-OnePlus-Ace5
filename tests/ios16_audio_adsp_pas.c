@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../ios16/audio/giulia_audio_adsp_pas.h"
+#include "../ios16/audio/giulia_audio_smmu.h"
+#include "../ios16/platform/giulia_platform_resources.h"
 
 /* ---------------- Synthetic GAFWPK1 pack fixture ---------------- */
 enum { TEST_PACK_BYTES = 5u * 4096u };
@@ -184,6 +186,8 @@ struct mock_adsp_hw {
     unsigned peer_extended_basic_rsp;
     unsigned peer_emit_evt_accepted;
     unsigned peer_bad_open_rsp_opcode;
+    const char *cp_log[64];
+    unsigned cp_log_len;
 };
 
 static void hw_barrier(void *cookie)
@@ -862,6 +866,9 @@ static void hw_checkpoint(void *cookie, const char *step, uint32_t a, uint32_t b
     struct mock_adsp_hw *hw = (struct mock_adsp_hw *)cookie;
     assert(step != NULL);
     (void)a;(void)b;
+    if (hw->cp_log_len < 64u) {
+        hw->cp_log[hw->cp_log_len++] = step;
+    }
     hw->checkpoints++;
 }
 
@@ -1395,7 +1402,7 @@ static void test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback(void)
     assert(strstr(line, "GIULIA AUDIO ADSP TONE: rc=0 step=0") != NULL);
     assert(strstr(line, "frames=72000 bufs=75/75") != NULL);
     assert(giulia_audio_adsp_format_tone_diag(&tone_rep, line, sizeof(line)) > 40u);
-    assert(strstr(line, "GIULIA AUDIO ADSP TONE GLINK: prm=1 pins=1 li=1") != NULL);
+    assert(strstr(line, "GIULIA AUDIO ADSP TONE GLINK: prm=1 pins=1 smmu=0 cb=0 fsr=0x0 li=1") != NULL);
     assert(strstr(line, "unm=0 terr=0") != NULL);
 
     /* 4. Clean stop after playback. */
@@ -1590,6 +1597,505 @@ static void test_wave11d_extended_gpr_evt_accepted_and_unmatched_diag(void)
     hw_destroy(&hw);
 }
 
+/* ---------------- Wave 12A Mock SM8650 apps_smmu@0x15000000 Fixture ---------------- */
+struct mock_apps_smmu {
+    uint32_t *regs;
+    uint64_t tables[GASM_TABLE_BYTES / 8u];
+    uint64_t table_pa;
+    struct gasm_state st;
+    unsigned writes;
+    unsigned cleans;
+    unsigned tlb_syncs;
+    unsigned map_calls;
+    unsigned unmap_calls;
+    int inject_tlb_timeout;
+    int inject_restore_fail_s2cr;
+    int inject_hijack_slot0;
+    uint32_t inject_fsr_on_unmap;
+    uint64_t inject_far_on_unmap;
+    int fail_smmu_map_rc;
+    int fail_smmu_unmap_rc;
+    unsigned unmap_before_free_ok;
+    struct mock_tone_dev *td_ref;
+    struct mock_adsp_hw *hw_ref;
+};
+
+static uint32_t msmmu_read32(void *cookie, uint32_t off)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+    assert(m && m->regs && (off & 3u) == 0u && off < GASM_SMMU_BYTES);
+    return m->regs[off / 4u];
+}
+
+static void msmmu_write32(void *cookie, uint32_t off, uint32_t val)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+    assert(m && m->regs && (off & 3u) == 0u && off < GASM_SMMU_BYTES);
+    m->writes++;
+    if (off >= 0x80000u) {
+        uint32_t cb_off = (off - 0x80000u) & 0xfffu;
+        if (cb_off == 0x00u) {
+            /* Emulate MMU-500 ASIDPNE (bit 12) readback-as-0 quirk seen on Ace 5. */
+            m->regs[off / 4u] = val & ~0x1000u;
+            return;
+        }
+        if (cb_off == 0x10u) {
+            /* Emulate MMU-500 TCR2.TBI[1:0] (bits 5..6) readback-as-1 quirk. */
+            m->regs[off / 4u] = val | 0x60u;
+            return;
+        }
+        if (cb_off == 0x58u) {
+            /* W1C CB_FSR semantics. */
+            m->regs[off / 4u] &= ~val;
+            return;
+        }
+        if (cb_off == 0x7f0u) {
+            m->tlb_syncs++;
+            m->regs[(off + 4u) / 4u] = m->inject_tlb_timeout ? 1u : 0u;
+            return;
+        }
+    }
+    if (m->inject_restore_fail_s2cr && off >= 0xc00u && off < 0xc00u + GASM_NUM_SMR * 4u &&
+        val == GASM_S2CR_FAULT) {
+        /* Refuse to fault S2CR to test quarantine. */
+        return;
+    }
+    m->regs[off / 4u] = val;
+}
+
+static void msmmu_delay_us(void *cookie, uint32_t us)
+{
+    (void)cookie;
+    (void)us;
+}
+
+static void msmmu_clean(void *cookie, void *va, size_t bytes)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+    assert(va == m->tables && bytes == GASM_TABLE_BYTES);
+    m->cleans++;
+}
+
+static void msmmu_init_ace5(struct mock_apps_smmu *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->regs = (uint32_t *)calloc(GASM_SMMU_BYTES / 4u, sizeof(uint32_t));
+    assert(m->regs != NULL);
+    m->table_pa = UINT64_C(0x8c2100000);
+
+    /* Exact live Ace 5 apps_smmu@0x15000000 IDR + boot SMRs (wave9f-wifi7-42field-live.log). */
+    m->regs[0x20u / 4u] = GASM_IDR0_EXPECTED;
+    m->regs[0x24u / 4u] = GASM_IDR1_EXPECTED;
+    m->regs[0x28u / 4u] = GASM_IDR2_EXPECTED;
+
+    /* Slots 0..5: Ace 5 boot firmware + UFS CB70. */
+    m->regs[(0x800u + 0u * 4u) / 4u] = 0x80000540u; m->regs[(0xc00u + 0u * 4u) / 4u] = 0x02000000u | 0u;
+    m->regs[(0x800u + 1u * 4u) / 4u] = 0x80000080u; m->regs[(0xc00u + 1u * 4u) / 4u] = 0x02000000u | 1u;
+    m->regs[(0x800u + 2u * 4u) / 4u] = 0x80000060u; m->regs[(0xc00u + 2u * 4u) / 4u] = 0x02000000u | 70u;
+    m->regs[(0x800u + 3u * 4u) / 4u] = 0x80000040u; m->regs[(0xc00u + 3u * 4u) / 4u] = 0x02000000u | 3u;
+    m->regs[(0x800u + 4u * 4u) / 4u] = 0x80021c00u; m->regs[(0xc00u + 4u * 4u) / 4u] = 0x02000000u | 4u;
+    m->regs[(0x800u + 5u * 4u) / 4u] = 0x80000480u; m->regs[(0xc00u + 5u * 4u) / 4u] = 0x02000000u | 5u;
+    m->regs[gasm_cb_off(70u) / 4u] = 0x00000127u; /* UFS CB70 active */
+
+    /* Slot 6: Simulate WiFi PCIe0 SID 0x1401 already active on CB69 (ASID 0x4745)! */
+    m->regs[(0x800u + 6u * 4u) / 4u] = 0x80001401u;
+    m->regs[(0xc00u + 6u * 4u) / 4u] = 0x02000000u | 69u;
+    m->regs[gasm_cb_off(69u) / 4u] = 0x00000127u;
+    m->regs[(gasm_cb_off(69u) + 0x24u) / 4u] = 0x4745u << 16;
+
+    /* Put a stale W1C fault bit on CB68 to confirm gasm_take() clears it before enable! */
+    m->regs[(gasm_cb_off(68u) + 0x58u) / 4u] = 0x00000402u;
+}
+
+static void msmmu_destroy(struct mock_apps_smmu *m)
+{
+    free(m->regs);
+    m->regs = NULL;
+}
+
+static struct gasm_io msmmu_io(struct mock_apps_smmu *m)
+{
+    struct gasm_io io = { m, msmmu_read32, msmmu_write32, msmmu_delay_us, msmmu_clean };
+    return io;
+}
+
+/* Walk 3-level 4 KiB LPAE Stage-1 page table (T0SZ=32) directly from mock hardware registers. */
+static int msmmu_walk_4k(const struct mock_apps_smmu *m, uint32_t cb, uint64_t iova,
+    uint64_t *pa_out, uint64_t *leaf_attr_out)
+{
+    uint32_t base = gasm_cb_off(cb);
+    uint64_t ttbr0 = (uint64_t)m->regs[(base + 0x20u) / 4u] |
+                     ((uint64_t)m->regs[(base + 0x24u) / 4u] << 32);
+    uint64_t root_pa = ttbr0 & UINT64_C(0x0000fffffffff000);
+    if (root_pa != m->table_pa || iova >= (UINT64_C(1) << 32)) {
+        return 0;
+    }
+    uint64_t l1 = m->tables[(iova >> 30) & 3ULL];
+    if ((l1 & 3ULL) != 3ULL || (l1 & UINT64_C(0x0000fffffffff000)) != m->table_pa + 0x1000ULL) {
+        return 0;
+    }
+    uint64_t l2 = m->tables[512u + ((iova >> 21) & 511ULL)];
+    if ((l2 & 3ULL) != 3ULL || (l2 & UINT64_C(0x0000fffffffff000)) != m->table_pa + 0x2000ULL) {
+        return 0;
+    }
+    uint64_t l3 = m->tables[1024u + ((iova >> 12) & 511ULL)];
+    if ((l3 & 3ULL) != 3ULL) {
+        return 0;
+    }
+    if (pa_out) {
+        *pa_out = (l3 & UINT64_C(0x0000fffffffff000)) | (iova & 0xfffULL);
+    }
+    if (leaf_attr_out) {
+        *leaf_attr_out = l3 & ~UINT64_C(0x0000fffffffff000);
+    }
+    return 1;
+}
+
+static int hw_has_checkpoint(const struct mock_adsp_hw *hw, const char *name)
+{
+    for (unsigned i = 0u; i < hw->cp_log_len; i++) {
+        if (strcmp(hw->cp_log[i], name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct mock_tone_smmu_bundle {
+    struct mock_tone_dev td;
+    struct mock_apps_smmu smmu;
+    uint64_t custom_dma_pa;
+    int saw_unmap_before_smmu;
+    int saw_smmu_before_dma_free;
+};
+
+static int bundle_dma_alloc(void *c, size_t bytes, uint8_t **cpu_out, uint64_t *pa_out)
+{
+    struct mock_tone_smmu_bundle *b = (struct mock_tone_smmu_bundle *)c;
+    assert(bytes == GAAP_TONE_DMA_BYTES);
+    b->td.dma_allocs++;
+    *cpu_out = b->td.dma_buf;
+    *pa_out = b->custom_dma_pa ? b->custom_dma_pa : UINT64_C(0xa0d030000);
+    return 0;
+}
+
+static void bundle_dma_free(void *c)
+{
+    struct mock_tone_smmu_bundle *b = (struct mock_tone_smmu_bundle *)c;
+    if (b->smmu.unmap_calls > 0u && b->smmu.st.active == 0u) {
+        b->saw_smmu_before_dma_free = 1;
+    }
+    b->td.dma_frees++;
+}
+
+static int bundle_dma_clean(void *c, const void *cpu, size_t bytes)
+{
+    return td_dma_clean(&((struct mock_tone_smmu_bundle *)c)->td, cpu, bytes);
+}
+
+static int bundle_amp_open(void *c)
+{
+    return td_amp_open(&((struct mock_tone_smmu_bundle *)c)->td);
+}
+
+static int bundle_amp_close(void *c)
+{
+    return td_amp_close(&((struct mock_tone_smmu_bundle *)c)->td);
+}
+
+static int bundle_i2s_pins_set(void *c, unsigned active)
+{
+    return td_i2s_pins_set(&((struct mock_tone_smmu_bundle *)c)->td, active);
+}
+
+static int bundle_smmu_map(void *c, uint64_t dma_pa, size_t bytes,
+    uint64_t *dsp_addr_out, uint32_t *cb_out, uint32_t *slots_out)
+{
+    struct mock_tone_smmu_bundle *b = (struct mock_tone_smmu_bundle *)c;
+    struct gasm_io io = msmmu_io(&b->smmu);
+    b->smmu.map_calls++;
+    if (b->smmu.fail_smmu_map_rc) {
+        return -1;
+    }
+    if (gasm_take(&io, &b->smmu.st, b->smmu.tables, b->smmu.table_pa, dma_pa,
+                  GASM_IOVA_BASE, bytes, dsp_addr_out) != GASM_OK) {
+        return -1;
+    }
+    *cb_out = b->smmu.st.cb;
+    *slots_out = ((b->smmu.st.slots[0] & 0xffffu) << 16) | (b->smmu.st.slots[1] & 0xffffu);
+    return 0;
+}
+
+static int bundle_smmu_unmap(void *c, uint32_t *fsr_out, uint64_t *far_out)
+{
+    struct mock_tone_smmu_bundle *b = (struct mock_tone_smmu_bundle *)c;
+    struct gasm_io io = msmmu_io(&b->smmu);
+    b->smmu.unmap_calls++;
+    if (b->smmu.hw_ref && b->smmu.hw_ref->peer_unmapped_seen > 0u) {
+        b->saw_unmap_before_smmu = 1;
+    }
+    if (b->smmu.inject_fsr_on_unmap) {
+        uint32_t base = gasm_cb_off(b->smmu.st.cb);
+        b->smmu.regs[(base + 0x58u) / 4u] = b->smmu.inject_fsr_on_unmap;
+        b->smmu.regs[(base + 0x60u) / 4u] = (uint32_t)(b->smmu.inject_far_on_unmap & 0xffffffffULL);
+        b->smmu.regs[(base + 0x64u) / 4u] = (uint32_t)(b->smmu.inject_far_on_unmap >> 32);
+    }
+    gasm_read_fault(&io, &b->smmu.st, fsr_out, far_out, NULL, NULL);
+    if (b->smmu.fail_smmu_unmap_rc) {
+        b->smmu.st.quarantined = 1u;
+        return -1;
+    }
+    return (gasm_restore(&io, &b->smmu.st) == GASM_OK) ? 0 : -1;
+}
+
+static void test_wave12a_apps_smmu_mapper_and_fault_injection(void)
+{
+    struct mock_apps_smmu m;
+    struct gasm_io io;
+    uint64_t dsp_addr = 0ULL;
+    uint64_t pa = 0ULL, attr = 0ULL;
+    uint32_t fsr = 0u, fsynr0 = 0u, fsynr1 = 0u;
+    uint64_t far = 0ULL;
+    const uint64_t dma_pa = UINT64_C(0xa0d030000); /* Exact Wave 11D Ace 5 36-bit DRAM PA! */
+
+    /* 1. Happy path: Ace 5 boot SMRs 0..5 + WiFi slot 6/CB69 -> Audio takes CB68, slots 7 & 8. */
+    msmmu_init_ace5(&m);
+    io = msmmu_io(&m);
+    assert(gasm_take(&io, &m.st, m.tables, m.table_pa, dma_pa,
+                     GASM_IOVA_BASE, GAAP_TONE_DMA_BYTES, &dsp_addr) == GASM_OK);
+    assert(dsp_addr == UINT64_C(0x110000000));
+    assert(m.st.cb == 68u && m.st.asid == 0x4844u);
+    assert(m.st.slots[0] == 7u && m.st.slots[1] == 8u);
+    assert(m.regs[(0x800u + 7u * 4u) / 4u] == 0x80801001u);
+    assert(m.regs[(0xc00u + 7u * 4u) / 4u] == (0x02000000u | 68u));
+    assert(m.regs[(0x800u + 8u * 4u) / 4u] == 0x80001061u);
+    assert(m.regs[(0xc00u + 8u * 4u) / 4u] == (0x02000000u | 68u));
+    assert(gasm_live(&io, &m.st) == 1);
+    assert(m.cleans == 1u && m.tlb_syncs == 1u);
+    /* Stale fault bit 0x2 on CB68 must have been cleared by gasm_take() while benign bit 0x400 remains! */
+    assert((m.regs[(gasm_cb_off(68u) + 0x58u) / 4u] & GASM_FSR_FAULT_MASK) == 0u);
+    /* Verify SMR0 matches BOTH 0x1001 & 0x1081, and never collides with WiFi 0x1401 or UFS 0x60. */
+    assert(gasm_smr_overlaps(GASM_AUDIO_SMR0, 0x1001u, 0u) == 1);
+    assert(gasm_smr_overlaps(GASM_AUDIO_SMR0, 0x1081u, 0u) == 1);
+    assert(gasm_smr_overlaps(GASM_AUDIO_SMR0, 0x1061u, 0u) == 0);
+    assert(gasm_smr_overlaps(GASM_AUDIO_SMR0, 0x1401u, 0u) == 0);
+    assert(gasm_smr_overlaps(GASM_AUDIO_SMR1, 0x1061u, 0u) == 1);
+    assert(gasm_smr_overlaps(GASM_AUDIO_SMR1, 0x1401u, 0u) == 0);
+
+    /* Walk 3-level 4 KiB LPAE tables: exact 4 pages mapped, ZERO over-mapping! */
+    for (unsigned p = 0u; p < 4u; p++) {
+        assert(msmmu_walk_4k(&m, 68u, GASM_IOVA_BASE + (uint64_t)p * 0x1000ULL + 0x234ULL,
+                             &pa, &attr) == 1);
+        assert(pa == dma_pa + (uint64_t)p * 0x1000ULL + 0x234ULL);
+        assert(attr == ((UINT64_C(3) << 53) | UINT64_C(0xf63)));
+    }
+    assert(msmmu_walk_4k(&m, 68u, GASM_IOVA_BASE - 0x1000ULL, &pa, &attr) == 0);
+    assert(msmmu_walk_4k(&m, 68u, GASM_IOVA_BASE + 0x4000ULL, &pa, &attr) == 0);
+    assert(msmmu_walk_4k(&m, 68u, GASM_IOVA_BASE + 0x5000ULL, &pa, &attr) == 0);
+
+    /* Fault register readout check. */
+    m.regs[(gasm_cb_off(68u) + 0x58u) / 4u] = 0x40000002u;
+    m.regs[(gasm_cb_off(68u) + 0x60u) / 4u] = 0x10004000u;
+    m.regs[(gasm_cb_off(68u) + 0x64u) / 4u] = 0x00000001u;
+    m.regs[(gasm_cb_off(68u) + 0x68u) / 4u] = 0x12345678u;
+    m.regs[(gasm_cb_off(68u) + 0x6cu) / 4u] = 0x00001001u;
+    gasm_read_fault(&io, &m.st, &fsr, &far, &fsynr0, &fsynr1);
+    assert(fsr == 0x40000002u && far == UINT64_C(0x110004000) &&
+           fsynr0 == 0x12345678u && fsynr1 == 0x1001u);
+
+    /* Clean restore leaves UFS CB70 & WiFi slot 6/CB69 untouched, clears slots 7 & 8 + CB68 SCTLR=0. */
+    assert(gasm_restore(&io, &m.st) == GASM_OK);
+    assert(m.st.active == 0u && m.st.changed == 0u && m.st.quarantined == 0u);
+    assert(m.regs[(0x800u + 7u * 4u) / 4u] == 0u && m.regs[(0xc00u + 7u * 4u) / 4u] == 0u);
+    assert(m.regs[(0x800u + 8u * 4u) / 4u] == 0u && m.regs[(0xc00u + 8u * 4u) / 4u] == 0u);
+    assert(m.regs[gasm_cb_off(68u) / 4u] == 0u);
+    assert(m.regs[(0x800u + 6u * 4u) / 4u] == 0x80001401u && m.regs[gasm_cb_off(69u) / 4u] == 0x127u);
+    assert(m.regs[(0x800u + 2u * 4u) / 4u] == 0x80000060u && m.regs[gasm_cb_off(70u) / 4u] == 0x127u);
+    msmmu_destroy(&m);
+
+    /* 2. Platform broker GPR_DMA_STREAM coexistence with WiFi (0x1401/0) and UFS (0x60/0). */
+    {
+        struct gpr_broker brk;
+        struct gpr_token tok_wifi, tok_a0, tok_a1, tok_dup;
+        const struct gpr_key k_wifi = { GPR_DMA_STREAM, 0u, 0x1401u, 0u, GASM_SMMU_PHYS, 0ULL };
+        const struct gpr_key k_a0 = { GPR_DMA_STREAM, 0u, GASM_AUDIO_SID0, GASM_AUDIO_MASK0, GASM_SMMU_PHYS, 0ULL };
+        const struct gpr_key k_a1 = { GPR_DMA_STREAM, 0u, GASM_AUDIO_SID1, GASM_AUDIO_MASK1, GASM_SMMU_PHYS, 0ULL };
+        const struct gpr_key k_1081 = { GPR_DMA_STREAM, 0u, 0x1081u, 0u, GASM_SMMU_PHYS, 0ULL };
+        int owner_wifi = 1, owner_audio = 2, owner_other = 3;
+        memset(&brk, 0, sizeof(brk));
+        assert(gpr_open_epoch(&brk, &owner_wifi, 1ULL) == GPR_OK);
+        assert(gpr_open_epoch(&brk, &owner_audio, 1ULL) == GPR_OK);
+        assert(gpr_open_epoch(&brk, &owner_other, 1ULL) == GPR_OK);
+        assert(gpr_claim(&brk, &k_wifi, &owner_wifi, 1ULL, 0u, 0ULL, &tok_wifi) == GPR_OK);
+        assert(gpr_claim(&brk, &k_a0, &owner_audio, 1ULL, 0u, 0ULL, &tok_a0) == GPR_OK);
+        assert(gpr_claim(&brk, &k_a1, &owner_audio, 1ULL, 0u, 0ULL, &tok_a1) == GPR_OK);
+        /* SID 0x1081 overlaps 0x1001/mask 0x80 -> broker MUST reject conflict! */
+        assert(gpr_claim(&brk, &k_1081, &owner_other, 1ULL, 0u, 0ULL, &tok_dup) == GPR_CONFLICT);
+        assert(gpr_release(&brk, &tok_a1, &owner_audio, 1ULL) == GPR_OK);
+        assert(gpr_release(&brk, &tok_a0, &owner_audio, 1ULL) == GPR_OK);
+        assert(gpr_retire_epoch(&brk, &owner_audio, 1ULL) == GPR_OK);
+    }
+
+    /* 3. Negative checks: overlapping SMR, bad IDR, table/DMA overlap, TLB timeout, hijack. */
+    msmmu_init_ace5(&m);
+    io = msmmu_io(&m);
+    m.regs[(0x800u + 9u * 4u) / 4u] = 0x80001081u; /* Overlaps SID0 0x1001/mask 0x80 */
+    assert(gasm_take(&io, &m.st, m.tables, m.table_pa, dma_pa,
+                     GASM_IOVA_BASE, GAAP_TONE_DMA_BYTES, &dsp_addr) == GASM_E_SHARED_STREAM);
+    assert(m.writes == 0u);
+    m.regs[(0x800u + 9u * 4u) / 4u] = 0u;
+
+    m.regs[0x20u / 4u] = 0xdeadbeefu;
+    assert(gasm_take(&io, &m.st, m.tables, m.table_pa, dma_pa,
+                     GASM_IOVA_BASE, GAAP_TONE_DMA_BYTES, &dsp_addr) == GASM_E_GEOMETRY);
+    assert(m.writes == 0u);
+    m.regs[0x20u / 4u] = GASM_IDR0_EXPECTED;
+
+    assert(gasm_take(&io, &m.st, m.tables, dma_pa, dma_pa,
+                     GASM_IOVA_BASE, GAAP_TONE_DMA_BYTES, &dsp_addr) == GASM_E_ARG);
+
+    /* TLB timeout during take -> returns GASM_E_TLB_TIMEOUT and quarantines because restore sync also fails. */
+    m.inject_tlb_timeout = 1;
+    assert(gasm_take(&io, &m.st, m.tables, m.table_pa, dma_pa,
+                     GASM_IOVA_BASE, GAAP_TONE_DMA_BYTES, &dsp_addr) == GASM_E_TLB_TIMEOUT);
+    assert(m.st.quarantined == 1u);
+    msmmu_destroy(&m);
+
+    /* Hijacked SMR slot during restore -> GASM_E_BUSY + quarantined! */
+    msmmu_init_ace5(&m);
+    io = msmmu_io(&m);
+    assert(gasm_take(&io, &m.st, m.tables, m.table_pa, dma_pa,
+                     GASM_IOVA_BASE, GAAP_TONE_DMA_BYTES, &dsp_addr) == GASM_OK);
+    m.regs[(0x800u + m.st.slots[0] * 4u) / 4u] = 0x80009999u;
+    assert(gasm_restore(&io, &m.st) == GASM_E_BUSY && m.st.quarantined == 1u);
+    msmmu_destroy(&m);
+}
+
+static void test_wave12a_tone_end_to_end_with_apps_smmu_and_pin_safety(void)
+{
+    struct mock_adsp_hw hw;
+    struct mock_tone_smmu_bundle *b =
+        (struct mock_tone_smmu_bundle *)calloc(1u, sizeof(*b));
+    struct gaap_ops ops;
+    struct gaap_tone_ops tops;
+    struct gaap_config cfg;
+    struct gaap_memmap mm = valid_ace5_memmap();
+    struct gaap_tone_report rep;
+    struct gaap_state *st = (struct gaap_state *)calloc(1u, sizeof(*st));
+    char line[384];
+    assert(b != NULL && st != NULL);
+
+    hw_init(&hw);
+    hw.emulate_glink_spf = 0;
+    hw.peer_mode_ace5_gpr = 1;
+    hw.emulate_smp2p_stop_ack = 1;
+    ops = hw_ops(&hw);
+    gaap_default_config(&cfg);
+    cfg.debug_enabled = 1u;
+    cfg.adsp_opt_in = 1u;
+    cfg.ready_timeout_ms = 50u;
+    cfg.glink_timeout_ms = 200u;
+    assert(gaap_start(&ops, &cfg, &mm, test_pack, sizeof(test_pack), st) == GAAP_OK);
+
+    /* Case 1: Full 1.5s tone playback backed by live-faithful apps_smmu@0x15000000! */
+    td_init(&b->td);
+    msmmu_init_ace5(&b->smmu);
+    b->custom_dma_pa = UINT64_C(0xa0d030000);
+    b->smmu.td_ref = &b->td;
+    b->smmu.hw_ref = &hw;
+    b->saw_unmap_before_smmu = 0;
+    b->saw_smmu_before_dma_free = 0;
+    memset(&tops, 0, sizeof(tops));
+    tops.cookie = b;
+    tops.dma_alloc = bundle_dma_alloc;
+    tops.dma_free = bundle_dma_free;
+    tops.dma_clean = bundle_dma_clean;
+    tops.smmu_map = bundle_smmu_map;
+    tops.smmu_unmap = bundle_smmu_unmap;
+    tops.amp_open = bundle_amp_open;
+    tops.amp_close = bundle_amp_close;
+    tops.i2s_pins_set = bundle_i2s_pins_set;
+    tops.amp_io.cookie = &b->td;
+    tops.amp_io.read_reg16 = td_amp_read16;
+    tops.amp_io.write_reg16 = td_amp_write16;
+    tops.amp_io.set_reset = td_amp_set_reset;
+    tops.amp_io.delay_us = td_amp_delay_us;
+
+    hw.cp_log_len = 0u;
+    assert(gaap_play_tone(&ops, &tops, st, &rep) == GAAP_OK);
+    assert(rep.rc == GAAP_OK && rep.teardown_rc == GAAP_OK);
+    /* ADSP MUST receive SMMU dsp_addr (0x1_1000_0000), NEVER raw 36-bit XNU DRAM PA! */
+    assert(hw.peer_mapped_pa == UINT64_C(0x110000000));
+    assert(hw.peer_mapped_size == GAAP_TONE_DMA_BYTES);
+    assert(hw.peer_wr_bufs_seen == 75u && rep.bufs_completed == 75u);
+    assert(rep.smmu_mapped == 1u && rep.smmu_cb == 68u && rep.smmu_restored == 1u &&
+           (rep.smmu_fsr & GASM_FSR_FAULT_MASK) == 0u && rep.smmu_fsr == 0x400u &&
+           rep.dma_pinned == 0u);
+    assert(b->smmu.map_calls == 1u && b->smmu.unmap_calls == 1u && b->td.dma_frees == 1u);
+    /* Strict teardown order: SHMEM_UNMAP -> smmu_unmap -> dma_free! */
+    assert(b->saw_unmap_before_smmu == 1 && b->saw_smmu_before_dma_free == 1);
+    assert(b->smmu.st.active == 0u && b->smmu.st.changed == 0u);
+    /* Verify every Wave 12A per-stage checkpoint fired! */
+    assert(hw_has_checkpoint(&hw, "tone_smmu_ok"));
+    assert(hw_has_checkpoint(&hw, "tone_buf0_sent"));
+    assert(hw_has_checkpoint(&hw, "tone_buf0_done"));
+    assert(hw_has_checkpoint(&hw, "tone_stream_done"));
+    assert(hw_has_checkpoint(&hw, "tone_amp_mute"));
+    assert(hw_has_checkpoint(&hw, "tone_graph_stop"));
+    assert(hw_has_checkpoint(&hw, "tone_graph_close"));
+    assert(hw_has_checkpoint(&hw, "tone_prm_rel"));
+    assert(hw_has_checkpoint(&hw, "tone_unmap"));
+    assert(hw_has_checkpoint(&hw, "tone_smmu_restore"));
+    assert(giulia_audio_adsp_format_tone_diag(&rep, line, sizeof(line)) > 50u);
+    assert(strstr(line, "smmu=1 cb=68 fsr=0x400") != NULL);
+    msmmu_destroy(&b->smmu);
+
+    /* Case 2: Mismatched smmu_map without smmu_unmap rejected at gate! */
+    tops.smmu_unmap = NULL;
+    assert(gaap_play_tone(&ops, &tops, st, &rep) == GAAP_E_ARG);
+    assert(rep.failed_step == GAAP_TONE_STEP_GATE);
+    tops.smmu_unmap = bundle_smmu_unmap;
+
+    /* Case 3: SHMEM_UNMAP drops response -> BOTH smmu_unmap AND dma_free MUST be skipped (pinned)! */
+    td_init(&b->td);
+    msmmu_init_ace5(&b->smmu);
+    b->smmu.hw_ref = &hw;
+    hw.peer_drop_unmap_rsp = 1;
+    tops.duration_frames = 1920u;
+    assert(gaap_play_tone(&ops, &tops, st, &rep) == GAAP_E_GPR_TIMEOUT);
+    assert(rep.failed_step == GAAP_TONE_STEP_TEARDOWN && rep.shmem_mapped == 1u &&
+           rep.shmem_unmapped == 0u && rep.smmu_mapped == 1u && rep.smmu_restored == 0u &&
+           rep.dma_pinned == 1u && st->tone_dma_pinned == 1u);
+    assert(b->smmu.map_calls == 1u && b->smmu.unmap_calls == 0u && b->td.dma_frees == 0u);
+    {
+        struct gasm_io io = msmmu_io(&b->smmu);
+        assert(gasm_live(&io, &b->smmu.st) == 1); /* SMMU stays mapped while ADSP holds shmem! */
+    }
+    msmmu_destroy(&b->smmu);
+
+    /* Case 4: SHMEM_UNMAP succeeds, but smmu_unmap fails/quarantines -> DMA stays pinned! */
+    st->tone_dma_pinned = 0u;
+    hw.peer_drop_unmap_rsp = 0;
+    td_init(&b->td);
+    msmmu_init_ace5(&b->smmu);
+    b->smmu.hw_ref = &hw;
+    b->smmu.fail_smmu_unmap_rc = 1;
+    b->smmu.inject_fsr_on_unmap = 0x40000002u;
+    b->smmu.inject_far_on_unmap = UINT64_C(0x110000000);
+    assert(gaap_play_tone(&ops, &tops, st, &rep) == GAAP_E_DMA_ALLOC);
+    assert(rep.failed_step == GAAP_TONE_STEP_TEARDOWN && rep.shmem_unmapped == 1u &&
+           rep.smmu_restored == 0u && rep.smmu_fsr == 0x40000002u &&
+           rep.dma_pinned == 1u && st->tone_dma_pinned == 1u);
+    assert(b->smmu.unmap_calls == 1u && b->td.dma_frees == 0u);
+    assert(giulia_audio_adsp_format_tone_diag(&rep, line, sizeof(line)) > 50u);
+    assert(strstr(line, "smmu=1 cb=68 fsr=0x40000002") != NULL);
+    msmmu_destroy(&b->smmu);
+
+    free(b);
+    free(st);
+    hw_destroy(&hw);
+}
+
 int main(int argc, char **argv)
 {
     build_test_pack();
@@ -1621,6 +2127,8 @@ int main(int argc, char **argv)
     test_tone_error_paths_mandatory_mute_hard_reset_and_dma_pin();
     test_spf_unanswered_inflight_retry_and_fresh_followup();
     test_wave11d_extended_gpr_evt_accepted_and_unmatched_diag();
-    puts("SM8650 ADSP PAS 36+1, 4096-resume shutdown, SMP2P stop-ack, 20-intent GLINK/SPF, and 1.5s tone playback checks passed");
+    test_wave12a_apps_smmu_mapper_and_fault_injection();
+    test_wave12a_tone_end_to_end_with_apps_smmu_and_pin_safety();
+    puts("SM8650 ADSP PAS 36+1, 4096-resume shutdown, SMP2P stop-ack, 20-intent GLINK/SPF, apps_smmu, and 1.5s tone playback checks passed");
     return 0;
 }

@@ -158,6 +158,96 @@ static uint32_t g_sim_uche_buf[4096];
 static uint64_t g_sim_uche_dst_iova = 0;
 static bool g_sim_uche_dirty = false;
 static uint32_t g_sim_marker = 0;
+static uint32_t g_sim_cs_consts[256];
+static uint64_t g_sim_cs_uche_addrs[512];
+static uint32_t g_sim_cs_uche_vals[512];
+static uint32_t g_sim_cs_uche_cnt = 0;
+
+static uint32_t sim_ir3_ms(const uint32_t *gpr, uint32_t ms)
+{
+    uint32_t kind = (ms >> 11) & 7u;
+    if (kind == 0u) return gpr[ms & 0xffu];
+    assert(kind == 4u);
+    uint32_t imm = ms & 0x7ffu;
+    return (imm & 0x400u) ? (imm | 0xfffff800u) : imm;
+}
+
+static void sim_exec_a750_cs(uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    assert(g_sim_marker == 8u && gy == 1u && gz == 1u);
+    assert(g_sim_2d_regs[0xa9bbu] == 0x100u && g_sim_2d_regs[0xa9cdu] == 0x101u);
+    assert(g_sim_2d_regs[0xa9b0u] == 0x80000200u && g_sim_2d_regs[0xa9b1u] == 1u);
+    assert(g_sim_2d_regs[0xa9dbu] == 0x444008fcu && g_sim_2d_regs[0xa9c3u] == 0xfcu);
+    uint64_t sh_base = (uint64_t)g_sim_2d_regs[0xa9b4u] | ((uint64_t)g_sim_2d_regs[0xa9b5u] << 32);
+    uint32_t instrlen = g_sim_2d_regs[0xa9bcu];
+    uint32_t nd0 = g_sim_2d_regs[0xa9d4u];
+    uint32_t wie0 = g_sim_2d_regs[0xa9c2u];
+    uint32_t local_x = ((nd0 >> 2) & 0x3ffu) + 1u;
+    uint32_t wgid_reg = wie0 & 0xffu;
+    uint32_t lid_reg = (wie0 >> 24) & 0xffu;
+    assert(g_sim_2d_regs[0xa9d5u] == local_x * gx && g_sim_2d_regs[0xa9dcu] == gx);
+    assert(g_sim_2d_regs[0xa9dfu] == ((local_x - 1u) << 2));
+    for (uint32_t wg = 0u; wg < gx; ++wg) {
+        for (uint32_t lid = 0u; lid < local_x; ++lid) {
+            uint32_t gpr[256]{};
+            if (lid_reg != 0xfcu) gpr[lid_reg] = lid;
+            if (wgid_reg != 0xfcu) gpr[wgid_reg] = wg;
+            bool ended = false;
+            for (uint32_t pc = 0u; pc < instrlen * 16u && !ended; ++pc) {
+                uint8_t *sp = sim_cb0_walk(sh_base + (uint64_t)pc * 8u, 8u);
+                assert(sp != nullptr);
+                uint32_t lo = 0u, hi = 0u;
+                memcpy(&lo, sp, 4u);
+                memcpy(&hi, sp + 4u, 4u);
+                uint64_t insn = (uint64_t)lo | ((uint64_t)hi << 32);
+                uint32_t cat = (uint32_t)((insn >> 61) & 7u);
+                if (cat == 0u) {
+                    uint32_t opc = (uint32_t)((insn >> 55) & 0xfu);
+                    if (opc == 6u) ended = true;
+                    else assert(opc == 0u);
+                } else if (cat == 1u) {
+                    uint32_t sk = (uint32_t)((insn >> 53) & 3u);
+                    uint32_t dst = (uint32_t)((insn >> 32) & 0xffu);
+                    if (sk == 2u) gpr[dst] = (uint32_t)(insn & 0xffffffffu);
+                    else { assert(sk == 1u); gpr[dst] = g_sim_cs_consts[insn & 0xffu]; }
+                } else if (cat == 2u) {
+                    uint32_t opc = (uint32_t)((insn >> 53) & 0x3fu);
+                    uint32_t dst = (uint32_t)((insn >> 32) & 0xffu);
+                    uint32_t a = sim_ir3_ms(gpr, (uint32_t)(insn & 0xffffu));
+                    uint32_t b = sim_ir3_ms(gpr, (uint32_t)((insn >> 16) & 0xffffu));
+                    if (opc == 0x10u) gpr[dst] = a + b;
+                    else if (opc == 0x1fu) gpr[dst] = a ^ b;
+                    else if (opc == 0x36u) gpr[dst] = a << (b & 31u);
+                    else if (opc == 0x30u) gpr[dst] = (a & 0x00ffffffu) * (b & 0x00ffffffu);
+                    else assert(0);
+                } else if (cat == 6u) {
+                    uint32_t opc = (uint32_t)((insn >> 54) & 0x1fu);
+                    if (opc == 0u) {
+                        uint32_t ar = (uint32_t)((insn >> 14) & 0xffu);
+                        uint32_t dst = (uint32_t)((insn >> 32) & 0xffu);
+                        uint64_t va = (uint64_t)gpr[ar] | ((uint64_t)gpr[ar + 1u] << 32);
+                        uint8_t *rp = sim_cb0_walk(va, 4u);
+                        assert(rp != nullptr);
+                        memcpy(&gpr[dst], rp, 4u);
+                    } else if (opc == 3u) {
+                        uint32_t ar = (uint32_t)((insn >> 41) & 0xffu);
+                        uint32_t vr = (uint32_t)((insn >> 1) & 0xffu);
+                        uint64_t va = (uint64_t)gpr[ar] | ((uint64_t)gpr[ar + 1u] << 32);
+                        assert(g_sim_cs_uche_cnt < 512u);
+                        g_sim_cs_uche_addrs[g_sim_cs_uche_cnt] = va;
+                        g_sim_cs_uche_vals[g_sim_cs_uche_cnt] = gpr[vr];
+                        ++g_sim_cs_uche_cnt;
+                    } else {
+                        assert(0);
+                    }
+                } else {
+                    assert(0);
+                }
+            }
+            assert(ended);
+        }
+    }
+}
 
 static void sim_exec_live_rb0()
 {
@@ -252,6 +342,24 @@ static void sim_exec_live_rb0()
                         }
                     }
                     g_sim_ccu_dirty = true;
+                } else if (iop == 0x34u && icnt >= 3u) { /* CP_LOAD_STATE6_FRAG */
+                    uint32_t w0 = 0u;
+                    memcpy(&w0, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                    uint32_t dst_off = w0 & 0x3fffu;
+                    uint32_t st = (w0 >> 14) & 3u, ssrc = (w0 >> 16) & 3u, sb = (w0 >> 18) & 0xfu;
+                    uint32_t nu = (w0 >> 22) & 0x3ffu;
+                    assert(st == 1u && ssrc == 0u && sb == 0xdu && icnt == 3u + nu * 4u);
+                    for (uint32_t k = 0u; k < nu * 4u; ++k) {
+                        uint32_t cv = 0u;
+                        memcpy(&cv, sim_cb0_walk(ib + (uint64_t)(pos + 4u + k) * 4u, 4u), 4u);
+                        g_sim_cs_consts[dst_off * 4u + k] = cv;
+                    }
+                } else if (iop == 0x33u && icnt == 4u) { /* CP_EXEC_CS */
+                    uint32_t gx = 0u, gy = 0u, gz = 0u;
+                    memcpy(&gx, sim_cb0_walk(ib + (uint64_t)(pos + 2u) * 4u, 4u), 4u);
+                    memcpy(&gy, sim_cb0_walk(ib + (uint64_t)(pos + 3u) * 4u, 4u), 4u);
+                    memcpy(&gz, sim_cb0_walk(ib + (uint64_t)(pos + 4u) * 4u, 4u), 4u);
+                    sim_exec_a750_cs(gx, gy, gz);
                 } else if (iop == 0x46u && icnt == 1u) {
                     uint32_t ev = 0u;
                     memcpy(&ev, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
@@ -260,13 +368,23 @@ static void sim_exec_live_rb0()
                         g_sim_uche_dst_iova = g_sim_ccu_dst_iova;
                         g_sim_ccu_dirty = false;
                         g_sim_uche_dirty = true;
-                    } else if ((ev & 0xffu) == 0x31u && g_sim_uche_dirty) { /* CACHE_CLEAN */
-                        for (uint32_t k = 0u; k < 4096u; ++k) {
-                            uint8_t *dp = sim_cb0_walk(g_sim_uche_dst_iova + (uint64_t)k * 4u, 4u);
-                            assert(dp != nullptr);
-                            memcpy(dp, &g_sim_uche_buf[k], 4u);
+                    } else if ((ev & 0xffu) == 0x31u) { /* CACHE_CLEAN */
+                        if (g_sim_uche_dirty) {
+                            for (uint32_t k = 0u; k < 4096u; ++k) {
+                                uint8_t *dp = sim_cb0_walk(g_sim_uche_dst_iova + (uint64_t)k * 4u, 4u);
+                                assert(dp != nullptr);
+                                memcpy(dp, &g_sim_uche_buf[k], 4u);
+                            }
+                            g_sim_uche_dirty = false;
                         }
-                        g_sim_uche_dirty = false;
+                        if (g_sim_cs_uche_cnt > 0u) {
+                            for (uint32_t k = 0u; k < g_sim_cs_uche_cnt; ++k) {
+                                uint8_t *dp = sim_cb0_walk(g_sim_cs_uche_addrs[k], 4u);
+                                assert(dp != nullptr);
+                                memcpy(dp, &g_sim_cs_uche_vals[k], 4u);
+                            }
+                            g_sim_cs_uche_cnt = 0u;
+                        }
                     }
                 }
                 pos += 1u + icnt;
@@ -554,6 +672,7 @@ static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_a750_blit.h"
+#include "giulia_gpu_a750_compute.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_fence_provider.h"
 #include "giulia_gpu_platform.h"
@@ -603,6 +722,7 @@ struct GiuliaGPU : public IOService {
     int a750OfflineCommand();
     int a750BlitCommand();
     int a750UabiSmokeCommand();
+    int a750ComputeCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     using IOService::newUserClient;
@@ -1310,6 +1430,45 @@ int main()
         assert(gpu.a750OfflineCommand() == 0);
         assert(!gpu.isLiveOnline());
 
+        /* 18. Milestone G6 gpu.a750.compute: strict gate + standalone (offline->online->offline)
+         *     + already-online (kept_online=1) running Pass A (64 fibers) & Pass B (256 fibers) */
+        g_debug_bootarg = 0;
+        g_logs.clear();
+        assert(gpu.a750ComputeCommand() == 1);
+        assert(has_log("GIULIA GPU A750 COMPUTE: rejected reason=debug-bootarg-required"));
+        g_debug_bootarg = 1;
+
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_logs.clear();
+        assert(gpu.a750ComputeCommand() == 0);
+        assert(!gpu.isLiveOnline());
+        assert(has_log("GIULIA GPU A750 COMPUTE: bo ib=0x43a00000 sh=0x43a04000 src=0x43a08000 dst=0x43a0c000"));
+        assert(has_log("GIULIA GPU A750 COMPUTE: core ok=1 mis=0"));
+        assert(has_log("GIULIA GPU A750 COMPUTE: const ok=1 mis=0"));
+        assert(has_log("kept_online=0"));
+        assert(has_log("GIULIA GPU A750 COMPUTE: result=ok err=0 core_ok=1 const_ok=1 acceleration=0"));
+        assert(g_live_bufs == 0 && g_live_descs == 0 && g_live_maps == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0);
+
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.isLiveOnline());
+        g_logs.clear();
+        assert(gpu.a750ComputeCommand() == 0);
+        assert(gpu.isLiveOnline());
+        assert(has_log("kept_online=1"));
+        assert(has_log("GIULIA GPU A750 COMPUTE: result=ok err=0 core_ok=1 const_ok=1 acceleration=0"));
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(!gpu.isLiveOnline());
+
         g_smoke_gpu = nullptr;
         IOLockFree(gpu.liveLock);
         gpu.liveLock = nullptr;
@@ -1342,6 +1501,7 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_a750_blit.h"
+#include "giulia_gpu_a750_compute.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
@@ -1510,7 +1670,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -1535,6 +1695,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750OfflineCommand', start_body)
         self.assertNotIn('a750BlitCommand', start_body)
         self.assertNotIn('a750UabiSmokeCommand', start_body)
+        self.assertNotIn('a750ComputeCommand', start_body)
 
 
 if __name__ == '__main__':

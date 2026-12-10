@@ -349,12 +349,21 @@ static void descriptor_io() {
     assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && !out.wireCount && allocations.empty());
     out.shortWrite=false;out.bytes.resize(0x3c001);
     assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && allocations.empty());
-    // OOL output > 4096 bytes (GWI_CHANNELS = 4824 B) must report length via structureOutputDescriptorSize only.
+    // OOL output > 4096 bytes (GWI_CHANNELS = 4824 B and GWI_HW_CHANNELS = 254)
+    // must report length via structureOutputDescriptorSize only.
     in.bytes=envelope(false,GWI_CHANNELS,GWI_CHANNELS_BYTES);out.bytes.assign(GWI_CHANNELS_BYTES,0xa5);
     a.structureOutputDescriptorSize=GWI_CHANNELS_BYTES;
     assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==0);
     assert(a.structureOutputSize==0 && a.structureOutputDescriptorSize==GWI_CHANNELS_BYTES && gwq_u32(out.bytes.data()+4)==GWW_SCAN_CHANNELS);
     assert(!in.wireCount && !out.wireCount);
+    std::vector<uint8_t> expectedChannels=out.bytes;
+    for(size_t reqBytes:{size_t(0),size_t(GWI_CHANNELS_BYTES)}) {
+        in.bytes=envelope(false,GWI_HW_CHANNELS,reqBytes);out.bytes.assign(GWI_CHANNELS_BYTES,0x5a);
+        a.structureOutputDescriptorSize=GWI_CHANNELS_BYTES;
+        assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==0);
+        assert(a.structureOutputSize==0 && a.structureOutputDescriptorSize==GWI_CHANNELS_BYTES && out.bytes==expectedChannels);
+        assert(!in.wireCount && !out.wireCount);
+    }
     f.runtime.wmi.bss_count=2;
     for(unsigned i=0;i<2;i++) {
         auto &b=f.runtime.wmi.bss[i];b.frequency=2412;b.ssid_len=1;b.ssid[0]='A'+i;
@@ -538,6 +547,41 @@ static void concurrent_client_requests() {
     assert(!first.wireCount && !second.wireCount && first.bytes[0x61]=='A' && second.bytes[0x61]=='B');
 }
 
+static void terminal_scan_and_bss() {
+    Fixture f;auto &r=f.runtime;
+    assert(gw_terminal_queue_scan(nullptr,1)==1);
+    assert(gw_terminal_queue_scan(&r,2)==1);
+    assert(gw_terminal_queue_scan(&r,1)==1); // network_available == 0 -> not ready
+    r.network_available=1;r.powered=0;assert(gw_terminal_queue_scan(&r,1)==1);
+    r.powered=1;r.ready=0;assert(gw_terminal_queue_scan(&r,1)==1);
+    r.ready=1;r.stopping=1;assert(gw_terminal_queue_scan(&r,1)==1);
+    r.stopping=0;r.wmi.scanning=1;assert(gw_terminal_queue_scan(&r,1)==2);
+    r.wmi.scanning=0;r.join_pending=1;assert(gw_terminal_queue_scan(&r,1)==2);
+    r.join_pending=0;
+    // Active broadcast scan queued cleanly; duplicate while pending returns busy (2).
+    assert(gw_terminal_queue_scan(&r,1)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==1 && !r.scan_request.ssid_count &&
+           !r.scan_request.bssid_count && !r.scan_request.frequency_count);
+    assert(gw_terminal_queue_scan(&r,0)==2);
+    // Passive scan queued cleanly after clearing pending.
+    r.scan_pending=0;assert(gw_terminal_queue_scan(&r,0)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0);
+    assert(!f.lock.locked);
+    // BSS snapshot handles empty, hidden, non-printable and >16 entries without holding lock or overflowing.
+    gw_log_bss_snapshot(&r,"empty");assert(!f.lock.locked);
+    r.wmi.bss_count=20;r.wmi.scan_id=0xa005;
+    for(unsigned i=0;i<20;i++) {
+        auto &b=r.wmi.bss[i];
+        b.frequency=(uint16_t)(i%2?5180:2412);b.rssi=(int16_t)(-40-(int)i);b.noise=-127;b.beacon=100;b.capability=0x11;
+        b.bssid[0]=2;b.bssid[5]=(uint8_t)i;
+        if(i==0){b.ssid_len=0;}
+        else if(i==1){b.ssid_len=4;b.ssid[0]='A';b.ssid[1]=0x01;b.ssid[2]=0x7f;b.ssid[3]='Z';}
+        else {b.ssid_len=3;b.ssid[0]='A';b.ssid[1]='P';b.ssid[2]=(uint8_t)('0'+(i%10));}
+    }
+    gw_log_bss_snapshot(&r,"terminal");assert(!f.lock.locked);
+    gw_notice(&r,0,0xa005);assert(r.scan_dump_pending==1 && r.scan_notice_pending==1);
+}
+
 #include "ios16_wifi_network_runtime.inc"
 #include "ios16_wifi_network_rsn.inc"
 #include "ios16_wifi_network_security.inc"
@@ -549,7 +593,7 @@ int main() {
     mhi_aperture();
     service_lifecycle();
     selectors_and_validation();query_lengths_and_failures();descriptor_io();scan_and_power();
-    concurrent_client_requests();
+    concurrent_client_requests();terminal_scan_and_bss();
     network_dma_mapping();network_queries();network_packets();network_shutdown();network_ioctls();network_extended_queries();network_native_abi();
     network_rsn_bridge();
     network_security_bridge();

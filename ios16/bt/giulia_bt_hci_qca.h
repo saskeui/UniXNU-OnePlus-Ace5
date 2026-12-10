@@ -19,6 +19,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* HCI H4 packet indicators & QCA in-band sleep (IBS) control bytes. */
 #define GBT_H4_CMD                    0x01u
 #define GBT_H4_ACL                    0x02u
@@ -2221,4 +2225,8 @@ static inline int gbt_qca_bringup(const struct gbt_hci_io *io,
     st->error = GBT_HCI_OK;
     return GBT_HCI_OK;
 }
+
+#ifdef __cplusplus
+}
+#endif
 #endif

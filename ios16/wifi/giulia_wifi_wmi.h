@@ -58,6 +58,10 @@ struct gww_state {
     void *mem_context;
     int (*mem_alloc)(void *,size_t,uint64_t *,void **);
     void (*mem_clean)(void *,const void *,size_t);
+    unsigned scan_events,last_scan_event,last_scan_reason,scan_event_mismatches;
+    unsigned mgmt_rx_events,mgmt_rx_beacons,mgmt_rx_drops,mgmt_rx_drop_reason;
+    unsigned mgmt_rx_last_len,mgmt_rx_last_freq,mgmt_rx_last_chan,mgmt_rx_last_snr,mgmt_rx_last_status,mgmt_rx_last_fc;
+    int mgmt_rx_last_rssi;
     struct gww_bss bss[GWW_BSS_MAX];
 };
 static inline int gww_service(const struct gww_state *s,unsigned bit) {
@@ -150,13 +154,20 @@ static inline int gww_scan_match(const struct gww_scan_request *q,unsigned frequ
 /* Over-the-air frames are untrusted: bad IE chains cannot partially replace
  * a previously valid BSS. Hidden SSIDs remain hidden until really observed. */
 static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const uint8_t *frame,size_t n,unsigned freq,int rssi) {
-    if(!s->scanning || n<36 || n>36+GWW_IE_MAX || !gww_channel(freq) ||
-        (frame[0]!=0x80 && frame[0]!=0x50) || (frame[1]&0x40) || (frame[16]&1))return;
-    unsigned nonzero=0;for(unsigned i=16;i<22;i++)nonzero|=frame[i];if(!nonzero)return;
+    if(!s->scanning || !frame || !n)return;
+    unsigned is_bcn=frame[0]==0x80 || frame[0]==0x50;
+    if(!is_bcn)return;
+    s->mgmt_rx_beacons++;
+    if(n<36 || n>36+GWW_IE_MAX){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=1;return;}
+    if(!gww_channel(freq)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=2;return;}
+    if((frame[1]&0x40) || (frame[16]&1)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
+    unsigned nonzero=0;for(unsigned i=16;i<22;i++)nonzero|=frame[i];
+    if(!nonzero){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
     unsigned ssid_seen=0,ssid_len=0,rate_count=0;const uint8_t *ssid=NULL;uint8_t rates[16]={0};
     for(size_t off=36;off<n;) {
-        if(n-off<2 || frame[off+1]>n-off-2)return;unsigned id=frame[off],z=frame[off+1];const uint8_t *v=frame+off+2;
-        if(id==0){if(ssid_seen++ || z>32)return;ssid_len=z;ssid=v;}
+        if(n-off<2 || frame[off+1]>n-off-2){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}
+        unsigned id=frame[off],z=frame[off+1];const uint8_t *v=frame+off+2;
+        if(id==0){if(ssid_seen++ || z>32){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}ssid_len=z;ssid=v;}
         if(id==1 || id==50)for(unsigned i=0;i<z && rate_count<16;i++)rates[rate_count++]=v[i];
         off+=2+z;
     }
@@ -165,11 +176,11 @@ static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const 
      * actually observed name or satisfy a directed-name filter. */
     unsigned named=0;for(unsigned i=0;i<ssid_len;i++)named|=ssid[i];
     if(!named)ssid_len=0;
-    if(!ssid_seen || !gww_scan_match(&s->scan_request,freq,frame+16,ssid,ssid_len))return;
+    if(!ssid_seen || !gww_scan_match(&s->scan_request,freq,frame+16,ssid,ssid_len)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=5;return;}
     unsigned index=s->bss_count;
     for(unsigned i=0;i<s->bss_count;i++) {unsigned same=1;for(unsigned j=0;j<6;j++)same&=s->bss[i].bssid[j]==frame[16+j];
         if(same && s->bss[i].frequency==freq){index=i;break;} }
-    if(index==GWW_BSS_MAX)return;
+    if(index==GWW_BSS_MAX){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=6;return;}
     if(index==s->bss_count)s->bss_count++;
     struct gww_bss *b=&s->bss[index];
     /* Retain the complete actually observed named response during this scan.
@@ -248,8 +259,10 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         if(v[24]&1)return gww_fail(s,GWW_FIRMWARE);s->fw_ready=1;
     } else if(event==0x3001) {
         v=gww_field(p,n,36,&z);if(!v || z<28)return gww_fail(s,GWW_FRAME);
-        if(!s->scanning || gwq_u32(v+16)!=s->scan_id || gwq_u32(v+12)!=0xa001 || gwq_u32(v+20)!=0)return 0;
         unsigned kind=gwq_u32(v),reason=gwq_u32(v+4);
+        if(!s->scanning)return 0;
+        s->scan_events++;s->last_scan_event=kind;s->last_scan_reason=reason;
+        if(gwq_u32(v+16)!=s->scan_id || gwq_u32(v+12)!=0xa001 || gwq_u32(v+20)!=0){s->scan_event_mismatches++;return 0;}
         /* wmi_scan_event_type is a single enum value, not a received mask.
          * ath12k_scan_event keeps PREEMPTED/RESTARTED alive: firmware still
          * owns that scan and may resume it. A normal COMPLETED before STARTED
@@ -261,10 +274,25 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         else if(kind==16 || (kind==64 && !s->scan_started))gww_complete(s,io,GWW_FIRMWARE);
     } else if(event==0x7001) {
         v=gww_field(p,n,44,&z);if(!v || z<68)return gww_fail(s,GWW_FRAME);
-        unsigned len=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);int rssi=(int32_t)gwq_u32(v+44);
+        unsigned chan=gwq_u32(v),snr=gwq_u32(v+4),len=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);
+        int rssi=(int32_t)gwq_u32(v+44);
+        /* Match Linux v6.12 ath12k_mgmt_rx_event: derive 2.4/5 GHz frequency
+         * from channel when chan_freq is omitted, and fall back to snr + (-95)
+         * when firmware leaves ev->rssi non-negative. */
+        if(!freq) {
+            if(chan>=1 && chan<=13)freq=2407u+chan*5u;
+            else if(chan>=36 && chan<=165)freq=5000u+chan*5u;
+        }
+        if(rssi>=0 && snr>0 && snr<=95)rssi=(int)snr-95;
         const uint8_t *bytes=gww_first_field(p,n,17,&z);
         if(!bytes || len>z)return gww_fail(s,GWW_FRAME);
+        if(s->scanning) {
+            s->mgmt_rx_events++;s->mgmt_rx_last_len=len;s->mgmt_rx_last_freq=freq;
+            s->mgmt_rx_last_chan=chan;s->mgmt_rx_last_snr=snr;s->mgmt_rx_last_rssi=rssi;
+            s->mgmt_rx_last_status=status;s->mgmt_rx_last_fc=len?bytes[0]:0;
+        }
         if(!status)gww_beacon(s,io,bytes,len,freq,rssi);
+        else if(s->scanning && len && (bytes[0]==0x80 || bytes[0]==0x50)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=7;}
     }
     if(event==0x3a001 || event==0x3a003)(void)gwreg_receive(&s->regulatory,event,p,n);
     if(s->event)s->event(s->event_context,event,p,n);
@@ -527,6 +555,10 @@ static inline int gww_scan_begin(struct gww_state *s,const struct gww_io *io,con
     for(unsigned i=0;i<q.bssid_count;i++,off+=8)gwq_copy(cmd+off,q.bssids[i],6);
     gww_tlv(cmd+off,17,0);off+=4;
     s->scan_request=q;s->scan_id=id;s->scan_reg_generation=s->regulatory.generation;s->scan_failure=0;s->scan_cancel_pending=0;
+    s->scan_events=s->last_scan_event=s->last_scan_reason=s->scan_event_mismatches=0;
+    s->mgmt_rx_events=s->mgmt_rx_beacons=s->mgmt_rx_drops=s->mgmt_rx_drop_reason=0;
+    s->mgmt_rx_last_len=s->mgmt_rx_last_freq=s->mgmt_rx_last_chan=s->mgmt_rx_last_snr=s->mgmt_rx_last_status=s->mgmt_rx_last_fc=0;
+    s->mgmt_rx_last_rssi=0;
     s->bss_count=0;for(unsigned i=0;i<GWW_BSS_MAX;i++)s->bss[i].ssid_len=0;
     s->scanning=1;s->scan_started=0;s->scan_deadline=io->now_ms(io->context)+20000;
     int e=gww_send(s,io,s->endpoint,cmd,off);if(e)gww_complete(s,io,(unsigned)e);return e;

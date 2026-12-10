@@ -17,9 +17,9 @@ from ios16_screen import ScreenWire, ScreenStore, ScreenViewer, ScreenControl
 
 DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
-                   'wifi.start','wifi.status','reboot.fastboot','reboot.status',
+                   'wifi.start','wifi.status','wifi.scan','wifi.scan_passive','wifi.bss','reboot.fastboot','reboot.status',
                    'haptics.status',
-                   'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.stop',
+                   'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.stop',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status','idle.ret.probe',
                    'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe','platform.vpu.status','platform.vpu.start','platform.cam.probe',
@@ -28,7 +28,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.status','modem.mpss.start','modem.mpss.stop',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uabi_smoke','gpu.a750.blit','gpu.a750.compute','gpu.cmddb','gpu.stack','gpu.share',
                    'usb.ncm.status','usb.ncm.txtest','usb.ncm.ping','usb.ncm.ipv4','usb.ncm.renotify',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
@@ -53,6 +53,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   info uptime memory ps bootargs display usb ufs features
   help / ping / status / replay / sample (GUI sampler)
   wifi.status / wifi.start   inspect/release an opted-in pre-DMA wait
+  wifi.scan / wifi.scan_passive / wifi.bss  opt-in WCN7850 live OTA scan & cached BSS dump (giulia_debug=1)
   gpu.status              retained GPU preparation/last-observation state
   gpu.observe             queue gated read-only power/SMMU observation
   gpu.hfi.pin             retain diagnostic DMA buffers until reboot (mode 3)
@@ -67,6 +68,9 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.a750.ib1            opt-in Adreno 750v2 G5A CP_INDIRECT_BUFFER IB1 + scratch BO proof (after gpu.a750.start)
   gpu.a750.online         opt-in Adreno 750v2 G5B persistent live RB0+CB0 bring-up for GiuliaGPUUserClient (giulia_debug=1)
   gpu.a750.offline        opt-in Adreno 750v2 G5B clean CP halt + CB0 restore teardown (giulia_debug=1)
+  gpu.a750.uabi_smoke     opt-in Adreno 750v2 G5B UABI BO + IB1 fence smoke test (giulia_debug=1)
+  gpu.a750.blit           opt-in Adreno 750v2 G5C hardware 2D solid fill + texture copy verification (giulia_debug=1)
+  gpu.a750.compute        opt-in Adreno 750v2 G6 programmable SP ir3 compute shader verification (giulia_debug=1)
   usb.ncm.status          USB CDC-NCM en1 480 Mbps Ethernet link/ring/counter status (giulia_usb_ncm=1)
   audio.status           audio stage + read-only SIA9177 I2C4 GCC/TLMM pinmux probe (writes=0)
   audio.map              firmware/source board metadata; does not map MMIO
@@ -91,6 +95,9 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   bt.start                opt-in WCN7850 3.2 Mbps __BT_FW rampatch+NVM boot & HCI resync (requires giulia_debug=1 giulia_bt>=2)
   bt.info                 opt-in live HCI version/BD_ADDR/LE 5.4 feature & IBS wake query after bt.start (giulia_debug=1 giulia_bt>=2)
   bt.scan                 opt-in 2s passive BLE scan after bt.start (zero RF TX; requires giulia_debug=1 giulia_bt>=2)
+  bt.ext_scan             opt-in 2s BLE 5.4 Extended Advertising passive scan (1M+Coded; requires giulia_debug=1 giulia_bt>=2)
+  bt.inquiry              opt-in Classic BR/EDR Mode-2 EIR inquiry (requires giulia_debug=1 giulia_bt>=2)
+  bt.shim_test            opt-in 9-step iOS 16 bluetoothd Broadcom->WCN7850 H4 shim live selftest (giulia_debug=1 giulia_bt>=2)
   bt.stop                 opt-in clean WCN7850 quiesce & BT_EN/pinmux/GCC restore (requires giulia_debug=1 giulia_bt>=2)
   screen.start            live screen with mouse/keyboard controls in browser
   screen.stop             stop screen transfer (logs and commands continue)

@@ -120,7 +120,10 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
         '/* GIULIA_BT_UART_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/bt/giulia_bt_geni_uart.h').read_text())).replace(
         '/* GIULIA_BT_HCI_CORE is embedded here by the profile generator. */',
-        kernel_source((root/'ios16/bt/giulia_bt_hci_qca.h').read_text()))
+        kernel_source((root/'ios16/bt/giulia_bt_hci_qca.h').read_text())).replace(
+        '/* GIULIA_BT_H4_SHIM_CORE is embedded here by the profile generator. */',
+        kernel_source((root/'ios16/bt/giulia_bt_h4_shim.h').read_text()).replace(
+            '#ifndef GIULIA_BT_HCI_QCA_H\n#include "giulia_bt_hci_qca.h"\n#endif\n', ''))
     screen = kernel_source((root/'ios16/terminal/giulia_screen.inc').read_text()).replace(
         '/* GIULIA_SCREEN_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/terminal/giulia_screen.h').read_text()).replace('#include <stdint.h>\n','').replace('#include <stddef.h>\n',''))

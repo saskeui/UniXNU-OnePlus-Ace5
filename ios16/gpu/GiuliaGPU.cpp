@@ -53,6 +53,7 @@ extern "C" { extern unsigned long gPhysBase, gPhysSize, gVirtBase; }
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_a750_blit.h"
+#include "giulia_gpu_a750_compute.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "../platform/giulia_platform_power.h"
@@ -267,6 +268,7 @@ class GiuliaGPU : public IOService {
     int a750OfflineCommand();
     int a750BlitCommand();
     int a750UabiSmokeCommand();
+    int a750ComputeCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
@@ -904,6 +906,7 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_A750_OFFLINE)self->a750OfflineCommand();
         if(requests&GGT_A750_BLIT)self->a750BlitCommand();
         if(requests&GGT_A750_UABI_SMOKE)self->a750UabiSmokeCommand();
+        if(requests&GGT_A750_COMPUTE)self->a750ComputeCommand();
         if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();

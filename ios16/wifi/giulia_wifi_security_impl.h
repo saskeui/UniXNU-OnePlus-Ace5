@@ -56,16 +56,17 @@ static __attribute__((noinline)) void gns_tick(giulia_wifi_runtime *r) {
         gwn_clear(s->ptk,sizeof(s->ptk));s->pending_ptk=0;return;
     }
     for(unsigned budget=0;budget<GNS_QUEUE_COUNT*2 && s->count;budget++) {
-        struct gns_packet packet=s->packets[s->tail];gwn_clear(&s->packets[s->tail],sizeof(packet));
+        r->sec_packet_scratch=s->packets[s->tail];gwn_clear(&s->packets[s->tail],sizeof(r->sec_packet_scratch));
         s->tail=(s->tail+1)%GNS_QUEUE_COUNT;s->count--;
-        if(packet.kind==1) {
-            if(r->station.phase==GWT_AUTH_WAIT)(void)gsa_receive(&s->sae,r->station.request.bss.bssid,packet.data,packet.bytes);
-        } else if(packet.frequency==r->station.request.bss.frequency) {
-            uint8_t frame[GWT_MGMT_MAX];size_t bytes=sizeof(frame);
-            if(!gpm_filter(&s->pmf,packet.data,packet.bytes,packet.status,frame,&bytes))gwt_mgmt(&r->station,frame,bytes,packet.frequency);
-            gwn_clear(frame,sizeof(frame));
+        if(r->sec_packet_scratch.kind==1) {
+            if(r->station.phase==GWT_AUTH_WAIT)(void)gsa_receive(&s->sae,r->station.request.bss.bssid,r->sec_packet_scratch.data,r->sec_packet_scratch.bytes);
+        } else if(r->sec_packet_scratch.frequency==r->station.request.bss.frequency) {
+            size_t bytes=sizeof(r->sec_frame_scratch);
+            if(!gpm_filter(&s->pmf,r->sec_packet_scratch.data,r->sec_packet_scratch.bytes,r->sec_packet_scratch.status,r->sec_frame_scratch,&bytes))
+                gwt_mgmt(&r->station,r->sec_frame_scratch,bytes,r->sec_packet_scratch.frequency);
+            gwn_clear(r->sec_frame_scratch,sizeof(r->sec_frame_scratch));
         }
-        gwn_clear(&packet,sizeof(packet));
+        gwn_clear(&r->sec_packet_scratch,sizeof(r->sec_packet_scratch));
         if(r->station.phase==GWT_STOPPING)break;
     }
     if(r->station.phase==GWT_AUTH_WAIT && r->station.request.security==GWT_WPA3_SAE) {

@@ -213,6 +213,7 @@ struct mock_hw {
     int fail_init_image;
     int fail_mem_setup;
     int fail_auth_reset;
+    int fail_cp_avail;
     int fail_cp_protect;
     int fail_shutdown;
     int fail_wc_chunk_at;
@@ -253,7 +254,6 @@ struct mock_hw {
     uint32_t reg_intr_mask;
     uint32_t reg_intr_status;
     int ctrl_polls;
-    uint32_t pad_tail;
 };
 
 static void mock_hw_init(struct mock_hw *hw, uint8_t *carveout_mem, struct givp_hfi_ring *ring)
@@ -384,7 +384,11 @@ static int mock_scm_call(void *cookie, struct ggs_regs *r)
     r->x[0] = 0u;
     r->x[1] = 0u;
     if (fn == GIVP_SMC_INFO_AVAIL_FAST || fn == GIVP_SMC_INFO_AVAIL_STD) {
-        r->x[1] = 1u;
+        if (fn == GIVP_SMC_INFO_AVAIL_STD && r->x[2] == GIVP_SMC_MP_VIDEO_VAR_ID && hw->fail_cp_avail) {
+            r->x[1] = 0u;
+        } else {
+            r->x[1] = 1u;
+        }
     } else if (fn == (GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_IS_SUPPORTED)) {
         r->x[1] = hw->fail_pas_supported ? 0u : ((r->x[2] == GIVP_PAS_ID_IRIS_VPU) ? 1u : 0u);
     } else if (fn == (GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_INIT_IMAGE)) {
@@ -780,13 +784,10 @@ static void test_full_cold_boot_and_pc_prep(void)
     CHECK(hw.last_cmd_pkt_type == GIVP_HFI_CMD_INIT && hw.last_cmd_num_pkts == 8u,
           "HFI_CMD_INIT + 7 SM8650 UBWC 4.0 packets enqueued");
     CHECK(st.wrapper_hw_version == UINT32_C(0x30300001), "WRAPPER_HW_VERSION read");
-    CHECK(st.cp_protect_ok == 1u && hw.cp_protect_calls == 1u,
-          "QCOM_SCM_MP_VIDEO_VAR(0, 0x25800000, 0x01000000, 0x24800000) invoked");
-    CHECK(hw.reg_core_clk_cfg == 0u && hw.reg_preset_a013c == GIVP_PRESET_A013C_VALUE,
-          "Iris v3.3 controller presets (0xb0088=0, 0xa013c=0x99) applied");
-    CHECK(hw.ahb_bridge_writes == 3u && hw.ahb_bridge_seq[0] == 3u
-          && hw.ahb_bridge_seq[1] == 2u && hw.ahb_bridge_seq[2] == 0u,
-          "AHB_BRIDGE_SYNC_RESET pulsed 3->2->0 after HFI_CTRL_READY");
+    CHECK(st.cp_probed == 1u && st.cp_avail == 1u && st.cp_protect_ok == 1u && hw.cp_protect_calls == 1u,
+          "QCOM_SCM_MP_VIDEO_VAR probed and invoked with exact SM8650 CP bounds");
+    CHECK(hw.reg_core_clk_cfg == UINT32_C(0x11) && hw.reg_preset_a013c == 0u && hw.ahb_bridge_writes == 0u,
+          "safe MVS0C-only boot never writes MVS0-domain presets (0xb0088/0xa013c) or AHB bridge reset (0xa0160)");
     CHECK(st.uc_addr_rb == ring.qtbl_iova && st.uc_size_rb == ring.uc_region_size,
           "UC_REGION_ADDR/SIZE readback captured");
     CHECK(st.hfi_ready == 1u && st.hfi_sys_init_ack == 1u, "HFI ready & SYS_INIT acked");
@@ -933,6 +934,19 @@ static void test_rollback_and_quarantine_paths(void)
           "QCOM_SCM_MP_VIDEO_VAR failure detected at CP_PROTECT step");
     CHECK(st.rollback_attempted == 1u && st.rollback_ok == 1u && st.fail_scm_x[1] == 1u,
           "CP protect failure rolled back via PAS_SHUTDOWN(9) and preserved fail_scm_x");
+
+    /* Case 6b: QCOM_SCM_MP_VIDEO_VAR unavailable via INFO_IS_CALL_AVAIL -> never invoked. */
+    init_test_ring(&ring, slab, sfr);
+    mock_hw_init(&hw, NULL, &ring);
+    hw.fail_cp_avail = 1;
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    rc = givp_cold_boot_and_init(&ops, &st, &ring, pack, pack_len, pack_sha, NULL, NULL);
+    CHECK(rc == GIVP_ERR_SCM_UNSUPPORTED && st.cp_probed == 1u && st.cp_avail == 0u
+          && hw.cp_protect_calls == 0u,
+          "unavailable QCOM_SCM_MP_VIDEO_VAR rejected cleanly without invoking 0x42000c08");
+    CHECK(st.rollback_attempted == 1u && st.rollback_ok == 1u,
+          "unavailable CP protect rolled back PAS 9 cleanly");
 
     /* Case 7: Optional 4 KiB HFI_MMAP_ADDR v1 page initialized & written to MMAP_ADDR. */
     {

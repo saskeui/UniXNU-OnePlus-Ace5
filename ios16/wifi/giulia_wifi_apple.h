@@ -25,7 +25,7 @@ enum gwi_type {
     GWI_RSSI=16,GWI_NOISE=17,GWI_INT_MIT=18,GWI_POWER=19,GWI_ASSOCIATE_RESULT=21,
     GWI_DEVICE_NAME=23,GWI_CHANNELS=27,GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
     GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,GWI_CURRENT_NETWORK=103,
-    GWI_ASSOCIATE_RESULT_EXTENDED=371
+    GWI_HW_CHANNELS=254,GWI_ASSOCIATE_RESULT_EXTENDED=371
 };
 enum gwi_status { GWI_OK,GWI_ARGUMENT,GWI_UNSUPPORTED,GWI_NOT_READY,GWI_BUSY,GWI_END };
 struct gwi_cursor { unsigned index;uint32_t generation; };
@@ -99,7 +99,7 @@ static inline size_t gwi_get_bytes(unsigned type) {
     case GWI_PHY_MODE:return 12;
     case GWI_RSSI:case GWI_NOISE:return 52;
     case GWI_POWER:return GWI_POWER_BYTES;
-    case GWI_CHANNELS:return GWI_CHANNELS_BYTES;
+    case GWI_CHANNELS:case GWI_HW_CHANNELS:return GWI_CHANNELS_BYTES;
     case GWI_DRIVER_VERSION:case GWI_HARDWARE_VERSION:return GWI_VERSION_BYTES;
     case GWI_COUNTRY:return 3;
     case GWI_RADIO_INFO:return 8;
@@ -161,10 +161,14 @@ static inline int gwi_query(struct gwi_state *s,const struct gwi_request *q,
     if(!required)return GWI_UNSUPPORTED;
     /* Apple80211Bind builds its first DRIVER_VERSION GET directly with an
      * empty payload and 256-byte output (20H392 0x1d3ed4ef8..0x1d3ed4f7c).
-     * The generic GET path supplies the 256-byte payload instead. */
-    unsigned bind_version=q->type==GWI_DRIVER_VERSION && !q->bytes;
+     * 20H392 wifid also queries APPLE80211_IOC_HW_SUPPORTED_CHANNELS (254)
+     * with the exact same 0x12d8 (4824 B) apple80211_sup_channel_data output
+     * as GWI_CHANNELS (27). Accept both empty and full-sized GET envelopes for
+     * 254. Virtual-interface queries (96/97) and unverified 20H392 layouts
+     * (106 RSSI_BOUNDS, 207 CHANNELS_INFO 10016 B) stay GWI_UNSUPPORTED. */
+    unsigned allow_empty=(q->type==GWI_DRIVER_VERSION || q->type==GWI_HW_CHANNELS) && !q->bytes;
     if(capacity>GWI_GET_CAPACITY || capacity<required || !out ||
-       (!bind_version && q->bytes!=(gwi_scalar(q->type)?0:required)))return GWI_ARGUMENT;
+       (!allow_empty && q->bytes!=(gwi_scalar(q->type)?0:required)))return GWI_ARGUMENT;
     switch(q->type) {
     case GWI_SSID:case GWI_CHANNEL:case GWI_BSSID:case GWI_RSSI:case GWI_NOISE:
     case GWI_ASSOCIATE_RESULT:case GWI_ASSOCIATION_STATUS:case GWI_CURRENT_NETWORK:case GWI_ASSOCIATE_RESULT_EXTENDED:case GWI_POWERSAVE:
@@ -193,7 +197,7 @@ static inline int gwi_query(struct gwi_state *s,const struct gwi_request *q,
     case GWI_OP_MODE:gwq_w32(out,1);break;
     case GWI_POWER:gwq_w32(out,1);gwq_w32(out+4,1);gwq_w32(out+8,s->powered);break;
     case GWI_DEVICE_NAME:gwi_string(out,required,"OnePlus Ace 5 WCN7850");break;
-    case GWI_CHANNELS:(void)gwi_channels(out,required);break;
+    case GWI_CHANNELS:case GWI_HW_CHANNELS:(void)gwi_channels(out,required);break;
     case GWI_DRIVER_VERSION:gwi_string(out,required,"Giulia WCN7850 iOS16 passive-scan 1");break;
     case GWI_HARDWARE_VERSION:gwi_string(out,required,"Qualcomm WCN7850");break;
     case GWI_COUNTRY:out[0]='C';out[1]='N';break;

@@ -36,8 +36,9 @@ static int gn_begin_scan(giulia_wifi_runtime *r,unsigned kind,struct gww_scan_re
     if(!error){r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;}
     if(r->scan_log_count<8) {
         r->scan_log_count++;
+        unsigned ch=!error?r->wmi.scan_request.frequency_count:q->frequency_count;
         IOLog("GIULIA WIFI: scan begin seq=%u kind=%u active=%u ch=%u ssid=%u bssid=%u err=%d id=%u\n",
-            r->scan_log_count,kind,q->active,q->frequency_count,q->ssid_count,q->bssid_count,error,r->wmi.scan_id);
+            r->scan_log_count,kind,q->active,ch,q->ssid_count,q->bssid_count,error,r->wmi.scan_id);
     }
     return error;
 }

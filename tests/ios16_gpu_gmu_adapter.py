@@ -62,6 +62,7 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_a750_blit.h"
+#include "giulia_gpu_a750_compute.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
@@ -102,6 +103,7 @@ struct GiuliaGPU {
     int a750OfflineCommand();
     int a750BlitCommand();
     int a750UabiSmokeCommand();
+    int a750ComputeCommand();
     int a750OfflineLocked(bool);
     void a750WatchdogTick();
     bool isLiveOnline() const;

@@ -641,8 +641,6 @@ static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
                 offset == GMSP_VIDEOCC_MVS0_CFG_RCGR ||
                 offset == GMSP_VIDEOCC_MVS0C_GDSCR ||
                 offset == GMSP_VIDEOCC_MVS0C_CBCR ||
-                offset == GMSP_VIDEOCC_MVS0_GDSCR ||
-                offset == GMSP_VIDEOCC_MVS0_CBCR ||
                 offset == GMSP_VIDEOCC_AHB_CBCR ||
                 offset == GMSP_VIDEOCC_XO_CBCR) ? 1 : 0;
     }
@@ -1312,6 +1310,8 @@ static void giulia_platform_vpu_start_run(void)
         giulia_media_rw_write32,
         giulia_media_rw_delay_us
     };
+    IOLog("GIULIA VPU: step=pwr_mvs0c\n");
+    IOSleep(5);
     int pwrRc = gmsp_vpu_power_acquire(&pwrIo, &ctx->pwr);
     if (pwrRc != GMSP_OK) {
         platformVpuLastState.phase = GIVP_PHASE_FAILED;
@@ -1324,6 +1324,10 @@ static void giulia_platform_vpu_start_run(void)
         giulia_vpu_fw_release(&fw);
         return;
     }
+    IOLog("GIULIA VPU: step=pwr_mvs0c_ok mvs0_ro=0x%x/0x%x xo8124=0x%x\n",
+        (unsigned)ctx->pwr.ro_mvs0_gdscr, (unsigned)ctx->pwr.ro_mvs0_cbcr,
+        (unsigned)ctx->pwr.ro_xo_clk_cbcr);
+    IOSleep(5);
 
     if (giulia_rw_aperture_open(&ctx->iris_rw, GIVP_IRIS_MMIO_PHYS, GIVP_IRIS_MMIO_BYTES, 1u) != 0) {
         platformVpuLastState.phase = GIVP_PHASE_FAILED;
@@ -1390,6 +1394,8 @@ static void giulia_platform_vpu_start_run(void)
     givp_memzero(&ring, sizeof(ring));
     int smmuRc = GIVP_SMMU_ERR_ARG;
     int smmuOk = 0;
+    IOLog("GIULIA VPU: step=smmu\n");
+    IOSleep(5);
     if (hfiVa && sfrVa && tblVa && hfiPa != 0u && sfrPa != 0u && tblPa != 0u &&
         giulia_rw_aperture_open(&ctx->smmu_rw, GIVP_APPS_SMMU_PHYS, GIVP_APPS_SMMU_BYTES, 1u) == 0) {
         struct givp_smmu_map_spec smmuSpec;
@@ -1419,6 +1425,9 @@ static void giulia_platform_vpu_start_run(void)
             smmuOk = 1;
         }
     }
+    IOLog("GIULIA VPU: step=smmu_done ok=%d rc=%d cb=%u slot=%u\n",
+        smmuOk, smmuRc, (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot);
+    IOSleep(5);
 
     const struct givp_ops vpuOps = {
         ctx,
@@ -1435,9 +1444,6 @@ static void giulia_platform_vpu_start_run(void)
         giulia_vpu_live_mmio_write32
     };
 
-    /* Apply SM8650 Iris v3.3 controller preset registers before PAS auth & reset. */
-    givp_iris33_apply_presets(&vpuOps);
-
     /* Phase 1: Always execute PAS 9 cold-boot & TrustZone authentication, even if
      * apps_smmu attach is unavailable, so live silicon independently verifies PAS 9. */
     int bootRc = GIVP_ERR_STATE;
@@ -1446,40 +1452,80 @@ static void giulia_platform_vpu_start_run(void)
     int imgRc = -1;
     int pcRc = -1;
     int sdRc = -1;
+    uint32_t clkCfgRo = 0u;
     uint32_t hfiPeakReady = 0u, hfiPeakInit = 0u, hfiPeakPc = 0u;
     char sfrMsg[49];
     givp_memzero(sfrMsg, sizeof(sfrMsg));
     sfrMsg[0] = '-';
 
+    IOLog("GIULIA VPU: step=pas9_boot\n");
+    IOSleep(5);
     ctx->vpu_active = 1u;
     bootRc = givp_pas_boot(&vpuOps, &platformVpuLastState,
         fw.pack, fw.bytes, givp_stock_pack_sha256, &pol);
     if (bootRc == GIVP_OK) {
-        /* Program SM8650 TZ Content Protection boundaries (QCOM_SCM_MP_VIDEO_VAR)
-         * immediately after PAS_AUTH_AND_RESET(9) and before boot_firmware. */
-        cpRc = givp_scm_mem_protect_video_var(&vpuOps, &platformVpuLastState,
-            GIVP_CP_START_SM8650, GIVP_CP_SIZE_SM8650,
-            GIVP_CP_NONPIXEL_START_SM8650, GIVP_CP_NONPIXEL_SIZE_SM8650);
-
         platformVpuLastState.wrapper_hw_version =
             giulia_vpu_live_mmio_read32(ctx, GIVP_REG_WRAPPER_HW_VERSION);
         platformVpuLastState.ctrl_status =
             giulia_vpu_live_mmio_read32(ctx, GIVP_REG_CTRL_STATUS);
         platformVpuLastState.tz_cpu_status =
             giulia_vpu_live_mmio_read32(ctx, GIVP_REG_WRAPPER_TZ_CPU_STATUS);
+        clkCfgRo = giulia_vpu_live_mmio_read32(ctx, GIVP_REG_WRAPPER_CORE_CLK_CFG);
+        IOLog("GIULIA VPU: step=pas9_ok hw=0x%x ctrl=0x%x tz=0x%x clkcfg=0x%x\n",
+            (unsigned)platformVpuLastState.wrapper_hw_version,
+            (unsigned)platformVpuLastState.ctrl_status,
+            (unsigned)platformVpuLastState.tz_cpu_status,
+            (unsigned)clkCfgRo);
+        IOSleep(5);
+
+        /* Probe QCOM_SCM_MP_VIDEO_VAR availability before calling 0x42000c08. */
+        int cpAvailRc = givp_scm_probe_video_var(&vpuOps, &platformVpuLastState);
+        IOLog("GIULIA VPU: step=cp_video_var avail=%u probe_rc=%d\n",
+            (unsigned)platformVpuLastState.cp_avail, cpAvailRc);
+        IOSleep(5);
+        cpRc = givp_scm_mem_protect_video_var(&vpuOps, &platformVpuLastState,
+            GIVP_CP_START_SM8650, GIVP_CP_SIZE_SM8650,
+            GIVP_CP_NONPIXEL_START_SM8650, GIVP_CP_NONPIXEL_SIZE_SM8650);
+        IOLog("GIULIA VPU: step=cp_done rc=%d ok=%u x=0x%llx,0x%llx\n",
+            cpRc, (unsigned)platformVpuLastState.cp_protect_ok,
+            (unsigned long long)platformVpuLastState.cp_scm_x[0],
+            (unsigned long long)platformVpuLastState.cp_scm_x[1]);
+        IOSleep(5);
 
         /* Phase 2: Full HFIv2 bring-up when apps_smmu SID 0x1940 mapped 0x25800000/0x25820000. */
         if (smmuOk) {
+            IOLog("GIULIA VPU: step=hfi_boot\n");
+            IOSleep(5);
             hfiRc = givp_hfi_init_queues(&vpuOps, &pol, &ring, &platformVpuLastState);
             if (hfiRc == GIVP_OK) {
                 hfiRc = givp_hfi_boot_firmware(&vpuOps, &ring, &platformVpuLastState, 4000u);
             }
+            IOLog("GIULIA VPU: step=hfi_boot_done rc=%d pre=0x%x ctrl=0x%x uc=0x%x/0x%x\n",
+                hfiRc, (unsigned)platformVpuLastState.ctrl_before_init,
+                (unsigned)platformVpuLastState.ctrl_status,
+                (unsigned)platformVpuLastState.uc_addr_rb,
+                (unsigned)platformVpuLastState.uc_size_rb);
+            IOSleep(5);
             if (hfiRc == GIVP_OK) {
+                IOLog("GIULIA VPU: step=sys_init\n");
+                IOSleep(5);
                 hfiRc = givp_hfi_sys_init(&vpuOps, &ring, NULL, &platformVpuLastState, 2000u);
+                IOLog("GIULIA VPU: step=sys_init_done rc=%d ack=%u\n",
+                    hfiRc, (unsigned)platformVpuLastState.hfi_sys_init_ack);
+                IOSleep(5);
             }
             if (hfiRc == GIVP_OK) {
+                IOLog("GIULIA VPU: step=img_ver\n");
+                IOSleep(5);
                 imgRc = givp_hfi_get_image_version(&vpuOps, &ring, &platformVpuLastState, 2000u);
+                IOLog("GIULIA VPU: step=img_ver_done rc=%d ver=%s\n",
+                    imgRc,
+                    platformVpuLastState.fw_image_version[0]
+                        ? platformVpuLastState.fw_image_version : "-");
+                IOSleep(5);
                 pcRc = givp_hfi_sys_pc_prep(&vpuOps, &ring, &platformVpuLastState, 100u);
+                IOLog("GIULIA VPU: step=pc_prep_done rc=%d\n", pcRc);
+                IOSleep(5);
             }
             hfiPeakReady = platformVpuLastState.hfi_ready;
             hfiPeakInit  = platformVpuLastState.hfi_sys_init_ack;
@@ -1494,12 +1540,19 @@ static void giulia_platform_vpu_start_run(void)
                 sfrMsg[sn] = '\0';
             }
         }
+        IOLog("GIULIA VPU: step=shutdown\n");
+        IOSleep(5);
         sdRc = givp_pas_shutdown(&vpuOps, &platformVpuLastState);
         if (sdRc == GIVP_OK && !platformVpuLastState.vpu_running && !platformVpuLastState.quarantined) {
             ctx->vpu_active = 0u;
         }
-    } else if (!platformVpuLastState.vpu_running && !platformVpuLastState.quarantined) {
-        ctx->vpu_active = 0u;
+    } else {
+        IOLog("GIULIA VPU: step=pas9_fail rc=%d step_id=%u\n",
+            bootRc, (unsigned)platformVpuLastState.pas_step);
+        IOSleep(5);
+        if (!platformVpuLastState.vpu_running && !platformVpuLastState.quarantined) {
+            ctx->vpu_active = 0u;
+        }
     }
 
     int smmuDetachRc = GIVP_SMMU_OK;
@@ -1534,14 +1587,13 @@ static void giulia_platform_vpu_start_run(void)
     if (giulia_iris_vpu_format_status(&platformVpuLastState, line, sizeof(line)) > 0u) {
         IOLog("%s\n", line);
     }
-    IOLog("GIULIA VPU: start_detail boot_rc=%d cp_rc=%d hfi_rc=%d img_rc=%d pc_rc=%d sd_rc=%d smmu=%d/%d cb=%u slot=%u step=%u mvs0=%u/%u peak=%u/%u/%u restored=%u/%u\n",
-        bootRc, cpRc, hfiRc, imgRc, pcRc, sdRc, smmuOk, smmuRc,
+    IOLog("GIULIA VPU: start_detail boot_rc=%d cp=%u/%d hfi_rc=%d img_rc=%d pc_rc=%d sd_rc=%d smmu=%d/%d cb=%u slot=%u step=%u peak=%u/%u/%u restored=%u/%u\n",
+        bootRc, (unsigned)platformVpuLastState.cp_avail, cpRc, hfiRc, imgRc, pcRc, sdRc, smmuOk, smmuRc,
         (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot,
         (unsigned)platformVpuLastState.pas_step,
-        (unsigned)ctx->pwr.mvs0_gdsc_on, (unsigned)ctx->pwr.mvs0_clk_on,
         (unsigned)hfiPeakReady, (unsigned)hfiPeakInit, (unsigned)hfiPeakPc,
         (unsigned)(ctx->pwr.restore_failed ? 0u : 1u), smmuRestored);
-    IOLog("GIULIA VPU: boot_detail pa(mdt=0x%llx,hfi=0x%llx,sfr=0x%llx) iova=0x%x/0x%x/0x%x ctrl_pre=0x%x ci=0x%x uc_rb=0x%x/0x%x cp_x=0x%llx,0x%llx x=0x%llx,0x%llx wr=%u/%u/%u\n",
+    IOLog("GIULIA VPU: boot_detail pa(mdt=0x%llx,hfi=0x%llx,sfr=0x%llx) iova=0x%x/0x%x/0x%x ctrl_pre=0x%x ci=0x%x uc_rb=0x%x/0x%x clk=0x%x cp_x=0x%llx,0x%llx x=0x%llx,0x%llx wr=%u/%u/%u\n",
         (unsigned long long)ctx->last_mdt_pa,
         (unsigned long long)hfiPa, (unsigned long long)sfrPa,
         (unsigned)ring.qtbl_iova, (unsigned)ring.sfr_iova, (unsigned)ring.mmap_iova,
@@ -1549,6 +1601,7 @@ static void giulia_platform_vpu_start_run(void)
         (unsigned)platformVpuLastState.ctrl_init_rb,
         (unsigned)platformVpuLastState.uc_addr_rb,
         (unsigned)platformVpuLastState.uc_size_rb,
+        (unsigned)clkCfgRo,
         (unsigned long long)platformVpuLastState.cp_scm_x[0],
         (unsigned long long)platformVpuLastState.cp_scm_x[1],
         (unsigned long long)scmX[0], (unsigned long long)scmX[1],

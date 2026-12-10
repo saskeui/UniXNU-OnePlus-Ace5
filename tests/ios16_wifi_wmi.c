@@ -297,4 +297,29 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         gww_tlv(leg+60,18,16);gww_tlv(leg+64,937,12);gwq_w32(leg+68,2402|(2482u<<16));gwq_w32(leg+72,40|(20u<<16));
         assert(!gwreg_receive(&reg,0x3a001,leg,sizeof(leg)) && !reg.valid && reg.last_reason==GWREG_REASON_RULE_HDR);
     }
+    /* WMI_MGMT_RX_EVENTID (0x7001) ath12k fallback: derive 2.4/5 GHz frequency
+     * from channel when chan_freq==0, derive rssi from snr-95 when rssi>=0,
+     * and track scan/mgmt diagnostic counters accurately. */
+    {
+        f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(!gww_set_country_cn(&f->s,&f->io));
+        assert(!gww_scan(&f->s,&f->io));
+        /* Mismatched scan event increments scan_event_mismatches without ending scan. */
+        scan_event(f,1,0,f->s.scan_id+5);assert(f->s.scan_events==1 && f->s.scan_event_mismatches==1 && f->s.scanning);
+        /* 2.4 GHz channel=6 (2437 MHz), chan_freq=0, rssi=0, snr=37 -> rssi=-58. */
+        uint8_t b[160]={0};gwq_w32(b,0x7001);gww_tlv(b+4,44,68);
+        gwq_w32(b+8+0,6);gwq_w32(b+8+4,37);gwq_w32(b+8+16,44);gwq_w32(b+8+44,0);gwq_w32(b+8+64,0);
+        gww_tlv(b+76,17,44);uint8_t *fr=b+80;fr[0]=0x80;fr[16]=2;fr[21]=0x31;gwq_w16(fr+32,100);gwq_w16(fr+34,0x11);
+        fr[36]=0;fr[37]=3;memcpy(fr+38,"2G6",3);fr[41]=1;fr[42]=1;fr[43]=0x82;
+        assert(!rx(f,1,b,124));
+        assert(f->s.bss_count==1 && f->s.bss[0].frequency==2437 && f->s.bss[0].rssi==-58);
+        assert(f->s.mgmt_rx_events==1 && f->s.mgmt_rx_beacons==1 && !f->s.mgmt_rx_drops);
+        /* 5 GHz channel=149 (5745 MHz), chan_freq=0, rssi=0, snr=41 -> rssi=-54. */
+        gwq_w32(b+8+0,149);gwq_w32(b+8+4,41);fr[21]=0x32;memcpy(fr+38,"5G9",3);
+        assert(!rx(f,1,b,124));
+        assert(f->s.bss_count==2 && f->s.bss[1].frequency==5745 && f->s.bss[1].rssi==-54);
+        /* Non-zero status beacon records drop reason 7 without adding BSS. */
+        gwq_w32(b+8+20,1);fr[21]=0x33;
+        assert(!rx(f,1,b,124) && f->s.bss_count==2 && f->s.mgmt_rx_drops==1 && f->s.mgmt_rx_drop_reason==7);
+        free(f);
+    }
     puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

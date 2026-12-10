@@ -60,6 +60,8 @@ mapping = "".join(function(signature) for signature in [
     "static errno_t gn_output(",
     "static errno_t gn_ioctl(",
     "static void gw_notice(",
+    "static __attribute__((noinline)) int gw_terminal_queue_scan(",
+    "static __attribute__((noinline)) void gw_log_bss_snapshot(",
 ])
 # Host RAM-only barrier substitution; address validation and loads/stores stay
 # unchanged. The real kernel keeps its AArch64 device barriers.

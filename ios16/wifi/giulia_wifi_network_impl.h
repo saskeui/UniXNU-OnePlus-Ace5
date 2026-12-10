@@ -169,6 +169,9 @@ static void gn_disable(giulia_wifi_runtime *r) {
     r->retry_at=r->next_roam_scan=r->join_deadline=0;
     gwn_clear(&r->tx_queue,sizeof(r->tx_queue));gwn_clear(&r->rx_queue,sizeof(r->rx_queue));
     gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
+    gwn_clear(&r->rx_deliver_scratch,sizeof(r->rx_deliver_scratch));
+    gwn_clear(&r->sec_packet_scratch,sizeof(r->sec_packet_scratch));
+    gwn_clear(r->sec_frame_scratch,sizeof(r->sec_frame_scratch));
 }
 static __attribute__((noinline)) int gn_begin_rsn(giulia_wifi_runtime *r) {
     uint8_t association[192];size_t association_bytes=gwt_assoc_frame(&r->station,association);
@@ -232,7 +235,7 @@ static void gn_event(unsigned code,const void *body,size_t bytes) {
     uint8_t data[16+152]={0};if(bytes>152 || (bytes && !body))return;
     gwq_copy(data,"en0",4);if(bytes)gwq_copy(data+16,body,bytes);
     struct kev_msg event;bzero(&event,sizeof(event));event.vendor_code=1;event.kev_class=6;event.kev_subclass=1;event.event_code=code;
-    event.dv[0].data_ptr=data;event.dv[0].data_length=16+bytes;(void)kev_post_msg(&event);
+    event.dv[0].data_ptr=data;event.dv[0].data_length=(uint32_t)(16+bytes);(void)kev_post_msg(&event);
 }
 /* Called without the runtime lock: the network stack may synchronously
  * call output/ioctl back into this driver while consuming an input packet. */
@@ -267,19 +270,18 @@ static __attribute__((noinline)) void gn_deliver(giulia_wifi_runtime *r) {
         if(result==GWN_RESULT_SUCCESS && security){uint32_t status=0;gn_event(20,&status,sizeof(status));}
     }
     for(unsigned budget=0;budget<32;budget++) {
-        struct gwn_packet packet;
         IOLockLock(r->lock);const struct gwn_packet *p=gwn_front(&r->rx_queue);
         if(!p){IOLockUnlock(r->lock);break;}
         if(!r->powered || !r->dp.authorized || r->disconnect_pending){gwn_clear(&r->rx_queue,sizeof(r->rx_queue));IOLockUnlock(r->lock);break;}
-        packet=*p;gwn_pop(&r->rx_queue);IOLockUnlock(r->lock);
-        if(!r->interface)continue;
+        r->rx_deliver_scratch=*p;gwn_pop(&r->rx_queue);IOLockUnlock(r->lock);
+        if(!r->interface){gwn_clear(&r->rx_deliver_scratch,sizeof(r->rx_deliver_scratch));continue;}
         mbuf_t m=NULL;unsigned chunks=1;
-        if(mbuf_allocpacket(MBUF_DONTWAIT,packet.bytes,&chunks,&m))continue;
-        if(mbuf_copyback(m,0,packet.bytes,packet.data,MBUF_DONTWAIT)){mbuf_freem(m);continue;}
+        if(mbuf_allocpacket(MBUF_DONTWAIT,r->rx_deliver_scratch.bytes,&chunks,&m))continue;
+        if(mbuf_copyback(m,0,r->rx_deliver_scratch.bytes,r->rx_deliver_scratch.data,MBUF_DONTWAIT)){mbuf_freem(m);continue;}
         (void)mbuf_pkthdr_setrcvif(m,r->interface);mbuf_pkthdr_setheader(m,mbuf_data(m));
-        if(packet.data[0]==255 && packet.data[1]==255 && packet.data[2]==255 &&
-           packet.data[3]==255 && packet.data[4]==255 && packet.data[5]==255)(void)mbuf_setflags_mask(m,MBUF_BCAST,MBUF_BCAST);
-        else if(packet.data[0]&1)(void)mbuf_setflags_mask(m,MBUF_MCAST,MBUF_MCAST);
+        if(r->rx_deliver_scratch.data[0]==255 && r->rx_deliver_scratch.data[1]==255 && r->rx_deliver_scratch.data[2]==255 &&
+           r->rx_deliver_scratch.data[3]==255 && r->rx_deliver_scratch.data[4]==255 && r->rx_deliver_scratch.data[5]==255)(void)mbuf_setflags_mask(m,MBUF_BCAST,MBUF_BCAST);
+        else if(r->rx_deliver_scratch.data[0]&1)(void)mbuf_setflags_mask(m,MBUF_MCAST,MBUF_MCAST);
         mbuf_adj(m,14);(void)ifnet_input(r->interface,m,NULL);
     }
 }
