@@ -57,6 +57,8 @@ struct gwm_state {
     uint32_t stage,error,soc,major,bhi,bhie,chdb,erdb,ee,bhi_status,bhie_status;
     uint32_t last_register,last_value,sequence;
     uint32_t mhi_status,bhi_ee,bhi_errcode,bhi_errdbg[3],rddm_status,rddm_armed;
+    uint32_t rddm_bt[6],rddm_frame[4];
+    unsigned rddm_bt_count,rddm_elf_phnum;
     char rddm_sfr[GWM_RDDM_SFR_MAX];
     unsigned bus_master,quarantined,running;
     unsigned ev_cons[2],ev_free[2],cmd_wp,cmd_pending,cmd_slot,cmd_channel,cmd_result;
@@ -69,6 +71,8 @@ static inline void gwm_copy(void *to,const void *from,size_t n)
 { volatile unsigned char *d=(volatile unsigned char *)to;const volatile unsigned char *s=(const volatile unsigned char *)from;while(n--) *d++=*s++; }
 static inline void gwm_zero(void *p,size_t n)
 { volatile unsigned char *d=(volatile unsigned char *)p;while(n--) *d++=0; }
+static inline uint16_t gwm_u16(const volatile unsigned char *p)
+{ return (uint16_t)((uint16_t)p[0]|((uint16_t)p[1]<<8)); }
 static inline uint32_t gwm_u32(const volatile unsigned char *p)
 { return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 static inline uint64_t gwm_u64(const volatile unsigned char *p)
@@ -157,6 +161,97 @@ static inline void gwm_extract_sfr(const volatile unsigned char *buf,size_t len,
         out[o]=0;
     }
 }
+static inline int gwm_parse_hex32(const char *p,const char **end_out,uint32_t *out)
+{
+    if(!p || p[0]!='0' || (p[1]!='x' && p[1]!='X')) return 0;
+    p+=2;uint32_t v=0;unsigned n=0;
+    while(*p && n<8) {
+        unsigned d;
+        if(*p>='0' && *p<='9') d=(unsigned)(*p-'0');
+        else if(*p>='a' && *p<='f') d=(unsigned)(*p-'a'+10);
+        else if(*p>='A' && *p<='F') d=(unsigned)(*p-'A'+10);
+        else break;
+        v=(v<<4)|d;p++;n++;
+    }
+    if(!n) return 0;
+    if(end_out) *end_out=p;
+    *out=v;return 1;
+}
+static inline int gwm_rddm_va_u32(const volatile unsigned char *buf,size_t len,
+                                  uint32_t phoff,uint32_t phentsz,uint32_t phnum,
+                                  uint32_t va,uint32_t *out)
+{
+    for(uint32_t i=0;i<phnum;i++) {
+        size_t ph=(size_t)phoff+(size_t)i*phentsz;
+        if(gwm_u32(buf+ph)!=1u) continue;
+        uint32_t p_off=gwm_u32(buf+ph+4),p_vaddr=gwm_u32(buf+ph+8),p_filesz=gwm_u32(buf+ph+16);
+        if(p_filesz<4u || p_off>len || p_filesz>len-p_off) continue;
+        if(va<p_vaddr || va-p_vaddr>p_filesz-4u) continue;
+        *out=gwm_u32(buf+p_off+(va-p_vaddr));return 1;
+    }
+    return 0;
+}
+/* Walk Hexagon allocframe [prev_fp, lr] chain inside an ELF32 BHIe RDDM dump
+ * starting from the LR reported in "Asserted in:0x<pc>:0x<lr>". */
+static inline void gwm_extract_rddm_bt(const volatile unsigned char *buf,size_t len,struct gwm_state *s)
+{
+    s->rddm_bt_count=0;s->rddm_elf_phnum=0;
+    for(unsigned i=0;i<6;i++) s->rddm_bt[i]=0;
+    for(unsigned i=0;i<4;i++) s->rddm_frame[i]=0;
+    if(!buf || len<16) return;
+    for(unsigned i=0;i<4;i++) s->rddm_frame[i]=gwm_u32(buf+(size_t)i*4u);
+    if(len<52 || buf[0]!=0x7fu || buf[1]!='E' || buf[2]!='L' || buf[3]!='F' ||
+       buf[4]!=1u || buf[5]!=1u) return;
+    uint32_t phoff=gwm_u32(buf+28),phentsz=gwm_u16(buf+42),phnum=gwm_u16(buf+44);
+    if(phentsz<32u || !phnum || phnum>64u || phoff>len ||
+       (size_t)phnum*phentsz>len-phoff) return;
+    s->rddm_elf_phnum=phnum;
+    uint32_t target_pc=0,target_lr=0;
+    const char *p=s->rddm_sfr;
+    size_t sfr_pos=0;
+    while(sfr_pos+12u<sizeof(s->rddm_sfr) && p[sfr_pos] &&
+          !gwm_match_volatile((const volatile unsigned char *)(p+sfr_pos),sizeof(s->rddm_sfr)-sfr_pos,"Asserted in:"))
+        sfr_pos++;
+    if(sfr_pos+12u>=sizeof(s->rddm_sfr) || !p[sfr_pos]) return;
+    const char *q=p+sfr_pos+12u;
+    if(!gwm_parse_hex32(q,&q,&target_pc) || *q!=':' ||
+       !gwm_parse_hex32(q+1,&q,&target_lr) || !target_lr || (target_lr&3u)) return;
+    unsigned char lr_lo=(unsigned char)(target_lr&0xffu);
+    for(uint32_t i=0;i<phnum;i++) {
+        size_t ph=(size_t)phoff+(size_t)i*phentsz;
+        if(gwm_u32(buf+ph)!=1u) continue;
+        uint32_t p_off=gwm_u32(buf+ph+4),p_vaddr=gwm_u32(buf+ph+8);
+        uint32_t p_filesz=gwm_u32(buf+ph+16),p_flags=gwm_u32(buf+ph+24);
+        if(!(p_flags&2u) || p_filesz<8u || p_off>len || p_filesz>len-p_off) continue;
+        uint32_t align=(8u-(p_vaddr&7u))&7u;
+        for(uint32_t off=align;off<=p_filesz-8u;off+=8u) {
+            if(buf[p_off+off+4u]!=lr_lo) continue;
+            if(gwm_u32(buf+p_off+off+4u)!=target_lr) continue;
+            uint32_t cur_va=p_vaddr+off;
+            uint32_t prev_fp=gwm_u32(buf+p_off+off);
+            if((prev_fp&7u) || prev_fp<=cur_va || prev_fp-cur_va>0x1000u) continue;
+            uint32_t caller_lr=0;
+            if(!gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,prev_fp+4u,&caller_lr)) continue;
+            if(caller_lr<0x01000000u || caller_lr>=0x02000000u || (caller_lr&3u)) continue;
+            uint32_t fp=prev_fp;
+            for(unsigned depth=0;depth<6;depth++) {
+                uint32_t nfp=0,nlr=0;
+                if(!gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,fp,&nfp) ||
+                   !gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,fp+4u,&nlr)) break;
+                if(nlr<0x01000000u || nlr>=0x02000000u || (nlr&3u)) break;
+                s->rddm_bt[s->rddm_bt_count++]=nlr;
+                if((nfp&7u) || nfp<=fp || nfp-fp>0x2000u) break;
+                fp=nfp;
+            }
+            if(off>=16u) {
+                for(unsigned k=0;k<4;k++) s->rddm_frame[k]=gwm_u32(buf+p_off+off-16u+k*4u);
+            } else {
+                for(unsigned k=0;k<4;k++) (void)gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,prev_fp+8u+k*4u,&s->rddm_frame[k]);
+            }
+            return;
+        }
+    }
+}
 /* Arm BHIe RXVEC for 7.5 MiB RDDM capture (Ace 5 DT qcom,wlan-ramdump-dynamic)
  * inside the unused upper MHI slice [0xa00000..0x1180000) before CE at 0x1200000. */
 static inline void gwm_arm_rddm(const struct gwm_io *b,struct gwm_state *s,size_t fw_bytes)
@@ -199,8 +294,9 @@ static inline void gwm_snapshot(const struct gwm_io *b,struct gwm_state *s)
             b->delay(b->context,1000);
         }
         if((s->rddm_status>>30)==2) {
-            gwm_sync(b,GWM_RDDM_DATA,GWM_RDDM_SCAN_BYTES,0);
+            gwm_sync(b,GWM_RDDM_DATA,GWM_RDDM_BYTES,0);
             gwm_extract_sfr(b->memory+GWM_RDDM_DATA,GWM_RDDM_SCAN_BYTES,s->rddm_sfr,sizeof(s->rddm_sfr));
+            gwm_extract_rddm_bt(b->memory+GWM_RDDM_DATA,GWM_RDDM_BYTES,s);
         }
     }
     s->last_register=saved_reg;s->last_value=saved_val;

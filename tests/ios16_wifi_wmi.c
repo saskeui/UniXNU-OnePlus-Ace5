@@ -17,7 +17,7 @@ static void mock_clean(void *v,const void *p,size_t n) {
     f->mem_clean_calls++;
 }
 static size_t hardware_modes(uint8_t *b,unsigned modes,unsigned num_phy) {
-    memset(b,0,1024);gwq_w32(b,0x4009);gww_tlv(b+4,428,76);gww_tlv(b+84,530,8);gwq_w32(b+88,modes);
+    memset(b,0,1024);gwq_w32(b,0x4009);gww_tlv(b+4,428,76);gwq_w32(b+8+28,4u);gww_tlv(b+84,530,8);gwq_w32(b+88,modes);
     size_t at=96;gww_tlv(b+at,18,modes*16);at+=4;
     for(unsigned i=0;i<modes;i++) {
         gww_tlv(b+at,529,12);gwq_w32(b+at+4,i);gwq_w32(b+at+8,i==0?1u:3u);at+=16;
@@ -119,9 +119,26 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
         for(unsigned i=0;i<6;i++)assert(gwq_u32(cmd+8+4*i)==f->fw_abi[i]);
         assert(gwq_u32(cmd+32)==expected_chunks);
         assert(gwq_u16(cmd+36)==GWW_RESOURCE_CONFIG_BYTES-4u);
-        assert(gwq_u32(cmd+36+24)==64u && gwq_u32(cmd+36+252)==3u);
+        assert(gwq_u32(cmd+36+24)==64u && gwq_u32(cmd+36+252)==4u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,bmiss_offload_max_vdev))==4u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,gtk_offload_max_vdev))==3u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,num_msdu_desc))==1056u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,beacon_tx_offload_max_vdev))==4u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,num_wow_filters))==0u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,num_keep_alive_pattern))==6u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,max_tdls_concurrent_sleep_sta))==1u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,max_tdls_concurrent_buffer_sta))==1u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,num_ocb_vdevs))==1u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,num_ocb_channels))==2u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,num_ocb_schedules))==2u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,bpf_instruction_size))==2048u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,max_num_dbs_scan_duty_cycle))==7u);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,twt_ap_pdev_count))==(f->ready_num_phy?f->ready_num_phy:2u));
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,twt_ap_sta_count))==32u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,max_bssid_indicator))==4u);
+        assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,max_rnr_neighbours))==16u);
+        assert(gwq_u32(cmd+36+292)==8u && gwq_u32(cmd+36+296)==2u);
+        assert(gwq_u32(cmd+36+328)==2u && gwq_u32(cmd+36+332)==2u);
         assert(gwq_u32(cmd+36+32)==3);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,rx_decap_mode))==1);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,flag1))==((1u<<30)|32u));
@@ -165,7 +182,7 @@ static void beacon(struct fixture *f,int corrupt){
     assert(!rx(f,1,b,124));
 }
 int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(f->s.vdev&&f->s.fw_ready&&f->encap_params==2);
-    assert(f->s.hw_valid&&f->s.service_ext&&!f->s.pdev&&!f->s.pmac&&f->s.fw_pdev==1&&f->s.num_phy==2);assert(gww_service(&f->s,117)&&gww_service(&f->s,79));
+    assert(f->s.hw_valid&&f->s.service_ext&&!f->s.pdev&&!f->s.pmac&&f->s.fw_pdev==1&&f->s.num_phy==2&&f->s.max_bssid_indicator==4);assert(gww_service(&f->s,117)&&gww_service(&f->s,79));
     assert(!gww_set_country_cn(&f->s,&f->io) && f->s.regulatory.valid && !f->country_pending && f->time>=3);
     unsigned sent=f->sent;assert(!gww_set_country_cn(&f->s,&f->io) && f->sent==sent);
     assert(!gww_scan(&f->s,&f->io));assert(gww_scan(&f->s,&f->io)==GWW_BUSY);beacon(f,1);assert(!f->s.bss_count);beacon(f,0);
