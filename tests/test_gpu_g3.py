@@ -399,7 +399,7 @@ struct IOLock;
 struct ggf_provider;
 typedef void *thread_t;
 
-class GiuliaGPUMirror : public IOService {
+struct GiuliaGPUMirror : public IOService {
     struct ggr_report bootGunyah;
     bool bootGunyahCaptured;
     struct ggown_state *gunyahOwner;
