@@ -175,6 +175,8 @@ struct mock_adsp_hw {
     unsigned peer_closed_seen;
     unsigned peer_unmapped_seen;
     unsigned peer_extra_intent_batches;
+    unsigned peer_drop_spf_queries;
+    unsigned peer_open_sibling_channels;
 };
 
 static void hw_barrier(void *cookie)
@@ -383,6 +385,11 @@ static void hw_peer_handle_gpr_pkt(struct mock_adsp_hw *hw, const uint8_t *pkt, 
 
     if (op == GAT_SPF_GET) {
         uint32_t st = 1u;
+        if (hw->peer_drop_spf_queries > 0u) {
+            /* Reproduce live Ace 5 t=2ms behavior: RX_DONE_W_REUSE sent, no GPR reply while audio_pd boots. */
+            hw->peer_drop_spf_queries--;
+            return;
+        }
         if (hw->spf_not_ready_replies > 0u) {
             hw->spf_not_ready_replies--;
             st = 0u;
@@ -522,7 +529,14 @@ static void hw_peer_process_ace5_glink(struct mock_adsp_hw *hw)
             hw_peer_push_rx(hw, 1u, 1u, 0u, NULL, 0u);
         } else if (cmd == 2u) {
             frame = gat_align8(8u + (size_t)(p2 & 0xffffu));
+            if (hw->peer_open_sibling_channels) {
+                hw_peer_push_rx(hw, 2u, 1u, 7u, (const uint8_t *)"IPCRTR", 7u);
+                hw_peer_push_rx(hw, 2u, 2u, 19u, (const uint8_t *)"PMIC_RTR_ADSP_APPS", 19u);
+            }
             hw_peer_push_rx(hw, 2u, 9u, 10u, (const uint8_t *)"adsp_apps", 10u);
+            if (hw->peer_open_sibling_channels) {
+                hw_peer_push_rx(hw, 2u, 10u, 20u, (const uint8_t *)"PMIC_LOGS_ADSP_APPS", 20u);
+            }
             hw_peer_push_rx(hw, 4u, cid, 0u, NULL, 0u);
             /* Advertise Ace 5 remote intent batches (1 + extra_batches) x 20 x 512 B! */
             {
@@ -1326,6 +1340,66 @@ static void test_tone_error_paths_mandatory_mute_hard_reset_and_dma_pin(void)
     hw_destroy(&hw);
 }
 
+static void test_spf_unanswered_inflight_retry_and_fresh_followup(void)
+{
+    struct mock_adsp_hw hw;
+    struct gaap_ops ops;
+    struct gaap_config cfg;
+    struct gaap_memmap mm = valid_ace5_memmap();
+    struct gaap_spf_report spf_rep;
+    struct gaap_state *st = (struct gaap_state *)calloc(1u, sizeof(*st));
+    char line[384];
+    assert(st != NULL);
+
+    /* Case 1: Early t=2ms queries consumed via RX_DONE_W_REUSE without reply while audio_pd boots ->
+     * gaap_spf_handshake times out unanswered query every 200 ms and succeeds on 3rd query! */
+    hw_init(&hw);
+    hw.emulate_glink_spf = 0;
+    hw.peer_mode_ace5_gpr = 1;
+    hw.peer_open_sibling_channels = 1;
+    hw.peer_drop_spf_queries = 2u;
+    ops = hw_ops(&hw);
+    gaap_default_config(&cfg);
+    cfg.debug_enabled = 1u;
+    cfg.adsp_opt_in = 1u;
+    cfg.ready_timeout_ms = 50u;
+    cfg.glink_timeout_ms = 1000u;
+
+    assert(gaap_start(&ops, &cfg, &mm, test_pack, sizeof(test_pack), st) == GAAP_OK);
+    assert(st->spf_ready == 1u && st->spf_status == 1u && st->spf_queries_sent == 3u);
+    assert(st->transport.spf_pending == 0u && st->transport.open_ch_count == 4u);
+    hw_destroy(&hw);
+
+    /* Case 2: All queries during start timeout unanswered -> follow-up audio.adsp.spf MUST send
+     * fresh query (q>=1, never stuck at q=0) and populate chs + raw hdr diagnostics! */
+    memset(st, 0, sizeof(*st));
+    hw_init(&hw);
+    hw.emulate_glink_spf = 0;
+    hw.peer_mode_ace5_gpr = 1;
+    hw.peer_open_sibling_channels = 1;
+    hw.peer_drop_spf_queries = 100u;
+    ops = hw_ops(&hw);
+    cfg.glink_timeout_ms = 260u;
+
+    assert(gaap_start(&ops, &cfg, &mm, test_pack, sizeof(test_pack), st) == GAAP_OK);
+    assert(st->spf_ready == 0u && st->spf_queries_sent >= 2u && st->transport.spf_pending == 0u);
+
+    /* Now ADSP audio_pd is ready: follow-up audio.adsp.spf sends fresh query and succeeds! */
+    hw.peer_drop_spf_queries = 0u;
+    assert(gaap_spf_handshake(&ops, st, 500u, &spf_rep) == GAAP_OK);
+    assert(spf_rep.rc == GAAP_OK && spf_rep.spf_ready == 1u && spf_rep.queries_sent == 1u);
+    assert(spf_rep.rx_data_cmds == 1u && spf_rep.last_rx_data_len == 28u &&
+           spf_rep.open_ch_count == 4u && spf_rep.rcid == 9u && spf_rep.last_rx_hdr[0] == 0x1c60u);
+    assert(giulia_audio_adsp_format_spf(&spf_rep, line, sizeof(line)) > 60u);
+    assert(strstr(line, "rxd=1 li=1 rcid=9") != NULL);
+    assert(giulia_audio_adsp_format_spf_diag(&spf_rep, line, sizeof(line)) > 40u);
+    assert(strstr(line, "GIULIA AUDIO ADSP GLINK: open_n=4 chs=IPCRTR,PMIC_RTR_ADSP_APPS,adsp_apps,PMIC_LOGS_ADSP_APPS") != NULL);
+    assert(strstr(line, "rx_len=28 hdr=0x1c60") != NULL);
+
+    free(st);
+    hw_destroy(&hw);
+}
+
 int main(int argc, char **argv)
 {
     build_test_pack();
@@ -1355,6 +1429,7 @@ int main(int argc, char **argv)
     test_pas_shutdown_100_interrupted_resumes_and_smp2p_stop_ack();
     test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback();
     test_tone_error_paths_mandatory_mute_hard_reset_and_dma_pin();
+    test_spf_unanswered_inflight_retry_and_fresh_followup();
     puts("SM8650 ADSP PAS 36+1, 4096-resume shutdown, SMP2P stop-ack, 20-intent GLINK/SPF, and 1.5s tone playback checks passed");
     return 0;
 }

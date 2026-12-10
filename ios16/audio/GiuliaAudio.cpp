@@ -1272,6 +1272,13 @@ void GiuliaAudio::runAdspStart()
         rc,gaap_stage_name(adspPas->stage),(unsigned)adspPas->pas36_auth,(unsigned)adspPas->pas1_auth,
         (unsigned)adspPas->smp2p_ready,(unsigned)adspPas->glink_channel_ready,
         (unsigned)adspPas->spf_ready,(unsigned)adspPas->rollback_ok,(unsigned)adspPas->quarantined);
+    if(rc==GAAP_OK && adspPas->transport.open_ch_count>0u) {
+        IOLog("GIULIA AUDIO ADSP GLINK: open_n=%u chs=%s q_tot=%u rxd=%u\n",
+            (unsigned)adspPas->transport.open_ch_count,
+            adspPas->transport.ch_names[0]?adspPas->transport.ch_names:"-",
+            (unsigned)adspPas->spf_queries_sent,
+            (unsigned)adspPas->transport.rx_data_cmds);
+    }
     reportAdspStatus();
 #else
     IOLog("GIULIA AUDIO ADSP: start unavailable in host shim writes=0\n");
@@ -1316,6 +1323,8 @@ void GiuliaAudio::runAdspSpf()
     char line[384];
     (void)gaap_spf_handshake(&ops,adspPas,GAAP_DEFAULT_GLINK_MS,&rep);
     if(giulia_audio_adsp_format_spf(&rep,line,sizeof(line))>0u)
+        IOLog("%s\n",line);
+    if(giulia_audio_adsp_format_spf_diag(&rep,line,sizeof(line))>0u)
         IOLog("%s\n",line);
     reportAdspStatus();
 #else

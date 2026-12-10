@@ -84,7 +84,9 @@ static inline int gwreg_receive(struct gwreg_state *s,unsigned event,const uint8
     candidate.country[0]='C';candidate.country[1]='N';candidate.count=n2+n5;
     for(unsigned band=0;band<2;band++) {
         candidate.min_bw[band]=gwq_u32(header+32+band*8);candidate.max_bw[band]=gwq_u32(header+36+band*8);
-        if((band?n5:n2) && (!candidate.min_bw[band] || candidate.min_bw[band]>candidate.max_bw[band]))
+        /* Firmware regdb.bin leaves min_bw=0 on domains without a floor (e.g.
+         * live Ace 5 CN 2.4 GHz reports min_bw=0, max_bw=40); match ath12k. */
+        if((band?n5:n2) && (!candidate.max_bw[band] || candidate.min_bw[band]>candidate.max_bw[band]))
             return gwreg_fail_at(s,GWREG_REASON_BW,band,(candidate.min_bw[band]<<16)|(candidate.max_bw[band]&0xffffu));
     }
     for(unsigned i=0;i<array_count;i++) {

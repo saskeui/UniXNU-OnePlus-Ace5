@@ -327,11 +327,50 @@ static void test_large_intent_burst_and_best_fit(void)
     peer(&f,5,9,1u,batch,8u);
     assert(gat_poll(&f.t,8)==GAT_LIMIT&&f.t.last_rx_cmd==5u&&f.t.last_rx_p2==1u);
 }
+static void test_spf_cancel_ext_hdr_and_diagnostics(void)
+{
+    struct fixture f;uint8_t ext[32],weird[32];
+    connected(&f);
+    /* Multiple unrelated GLINK_CMD_OPEN names are recorded safely in ch_names. */
+    peer(&f,2,2,7u,(const uint8_t *)"IPCRTR",7u);
+    peer(&f,2,3,20u,(const uint8_t *)"PMIC_LOGS_ADSP_APPS",20u);
+    drain(&f);
+    assert(f.t.open_ch_count==3u);
+    assert(strstr(f.t.ch_names,"adsp_apps")!=NULL);
+    assert(strstr(f.t.ch_names,"IPCRTR")!=NULL);
+    assert(strstr(f.t.ch_names,"PMIC_LOGS_ADSP_APPS")!=NULL);
+
+    /* Unmatched TX_DATA packet still records rx_data_cmds and raw 32-byte header words. */
+    remote_intent(&f,200u);
+    assert(gat_spf_query(&f.t,500u)==GAT_OK&&f.t.spf_pending==1u);
+    memset(weird,0,sizeof(weird));
+    gat_put32(weird+0u,(32u<<8)|(6u<<4));weird[4]=3u;weird[5]=2u;
+    gat_put32(weird+8u,0x40bdu);gat_put32(weird+12u,0x2010u);
+    gat_put32(weird+16u,999u);gat_put32(weird+20u,0x03001000u);
+    gat_put32(weird+24u,0x11223344u);gat_put32(weird+28u,0x55667788u);
+    peer_data(&f,9,weird,32u,0u);drain(&f);
+    assert(f.t.spf_pending==1u&&f.t.rx_data_cmds==1u&&f.t.last_rx_data_len==32u);
+    assert(f.t.last_rx_hdr[0]==0x2060u&&f.t.last_rx_hdr[5]==0x03001000u&&f.t.last_rx_hdr[6]==0x11223344u);
+
+    /* gat_spf_cancel clears unanswered pending query so next token can be sent. */
+    gat_spf_cancel(&f.t);
+    assert(f.t.spf_pending==0u&&f.t.spf_received==0u);
+    remote_intent(&f,201u);
+    assert(gat_spf_query(&f.t,501u)==GAT_OK&&f.t.spf_pending==1u);
+
+    /* Extended GPR header (hdr_size=7 words = 28 B, total=32 B, payload at +28) matches gpr-lite.c. */
+    memset(ext,0,sizeof(ext));
+    gat_put32(ext+0u,(32u<<8)|(7u<<4));ext[4]=3u;ext[5]=2u;
+    gat_put32(ext+8u,1u);gat_put32(ext+12u,3u);gat_put32(ext+16u,501u);
+    gat_put32(ext+20u,GAT_SPF_RESPONSE);gat_put32(ext+24u,0xdeadbeefu);gat_put32(ext+28u,1u);
+    peer_data(&f,9,ext,32u,0u);drain(&f);
+    assert(f.t.spf_ready==1u&&f.t.spf_status==1u&&f.t.spf_pending==0u&&f.t.rx_data_cmds==2u);
+}
 int main(void)
 {
     test_protocol();test_wire_bounds();test_smem();test_smp2p();
     test_global_partition();test_fresh_ready();test_output_lengths_and_priority();
     test_spf_errors();test_bounded_malformed_frames();test_notification_faults();
-    test_large_intent_burst_and_best_fit();
+    test_large_intent_burst_and_best_fit();test_spf_cancel_ext_hdr_and_diagnostics();
     puts("audio transport: SMEM, SMP2P, GLINK and token-correlated SPF tests passed");return 0;
 }

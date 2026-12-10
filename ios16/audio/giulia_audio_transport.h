@@ -16,6 +16,7 @@
 
 #define GAT_PACKET_MAX 4096u
 #define GAT_INTENTS_MAX 256u
+#define GAT_CH_NAMES_BYTES 128u
 #define GAT_SMEM_DESC 478u
 #define GAT_SMEM_TX 479u
 #define GAT_SMEM_RX 480u
@@ -253,6 +254,9 @@ struct gat_transport {
     uint8_t packet[GAT_PACKET_MAX];size_t packet_bytes,remaining;
     uint32_t spf_token,spf_status,spf_error;unsigned spf_pending,spf_received,spf_ready;
     uint32_t rx_frames,rx_cmd_mask,last_rx_cmd,last_rx_cid,last_rx_p2,max_intent_bytes;
+    uint32_t rx_data_cmds,open_ch_count,last_rx_data_len,_diag_pad;
+    uint32_t last_rx_hdr[8];
+    char ch_names[GAT_CH_NAMES_BYTES];
 };
 /* Atomic aligned little-endian index accesses. Supported targets are LE ARM64
  * and LE host tests. A byte-at-a-time read could tear an index at rollover. */
@@ -356,17 +360,46 @@ static inline int gat_send(struct gat_transport *t,const uint8_t *data,size_t by
     }
     return GAT_WAIT;
 }
+static inline void gat_spf_cancel(struct gat_transport *t)
+{
+    if(!t)return;
+    t->spf_pending=0;t->spf_received=0;
+}
 static inline void gat_spf_receive(struct gat_transport *t,const uint8_t *b,size_t n)
 {
     if(!t->spf_pending||n<24)return;
     uint32_t h=gat_le32(b),hs=((h>>4)&15u)*4u,op=gat_le32(b+20);
-    if((h&15u)||hs!=24||h>>8!=n||b[4]!=3||b[5]!=2||gat_le32(b+8)!=1||
+    if((h&15u)||hs<24u||hs>n||h>>8!=n||b[4]!=3||b[5]!=2||gat_le32(b+8)!=1||
        gat_le32(b+12)!=3||gat_le32(b+16)!=t->spf_token)return;
-    if(op==GAT_SPF_RESPONSE&&n==28) {
-        t->spf_status=gat_le32(b+24);t->spf_received=1;t->spf_pending=0;
+    if(op==GAT_SPF_RESPONSE&&n==hs+4u) {
+        t->spf_status=gat_le32(b+hs);t->spf_received=1;t->spf_pending=0;
         t->spf_ready=t->spf_status==1;
-    } else if(op==GAT_GPR_BASIC_RESPONSE&&n==32&&gat_le32(b+24)==GAT_SPF_GET) {
-        t->spf_error=gat_le32(b+28);t->spf_received=1;t->spf_pending=0;t->spf_ready=0;
+    } else if(op==GAT_GPR_BASIC_RESPONSE&&n==hs+8u&&gat_le32(b+hs)==GAT_SPF_GET) {
+        t->spf_error=gat_le32(b+hs+4u);t->spf_received=1;t->spf_pending=0;t->spf_ready=0;
+    }
+}
+static inline void gat_record_ch_name(struct gat_transport *t,const uint8_t *name,size_t len)
+{
+    size_t pos=0;
+    while(pos+1u<GAT_CH_NAMES_BYTES&&t->ch_names[pos])pos++;
+    if(pos+1u>=GAT_CH_NAMES_BYTES)return;
+    if(pos>0u)t->ch_names[pos++]=',';
+    for(size_t i=0;i<len&&name[i]&&pos+1u<GAT_CH_NAMES_BYTES;i++) {
+        uint8_t c=name[i];
+        t->ch_names[pos++]=(c>=32u&&c<=126u&&c!=',')?(char)c:'.';
+    }
+    t->ch_names[pos]='\0';
+}
+static inline void gat_record_rx_hdr(struct gat_transport *t,const uint8_t *b,size_t n)
+{
+    t->last_rx_data_len=(uint32_t)n;
+    for(unsigned w=0;w<8u;w++) {
+        uint32_t v=0;
+        for(unsigned k=0;k<4u;k++) {
+            size_t idx=(size_t)w*4u+(size_t)k;
+            if(idx<n)v|=((uint32_t)b[idx])<<(8u*k);
+        }
+        t->last_rx_hdr[w]=v;
     }
 }
 static inline int gat_spf_query(struct gat_transport *t,uint32_t token)
@@ -428,6 +461,8 @@ static inline int gat_poll_one(struct gat_transport *t)
     case 2: {
         uint8_t name[256];gat_peek(&t->rx,8,name,p2);
         if(!cid||name[p2-1])return GAT_PROTOCOL;
+        t->open_ch_count++;
+        gat_record_ch_name(t,name,(size_t)(p2-1u));
         static const uint8_t expected[]="adsp_apps";unsigned match=p2==sizeof(expected);
         if(match)for(size_t i=0;i<sizeof(expected);i++)if(name[i]!=expected[i])match=0;
         if(match) {
@@ -492,6 +527,7 @@ static inline int gat_poll_one(struct gat_transport *t)
         break;
     case 9:case 12:
         if(t->remote_open&&cid==t->rcid) {
+            t->rx_data_cmds++;
             if(!gat_channel_ready(t)||!t->local_intent||p2!=t->liid||!chunk||
                chunk>GAT_PACKET_MAX-t->packet_bytes||left>GAT_PACKET_MAX-t->packet_bytes-chunk||
                (cmd==9&&t->packet_bytes)||(cmd==12&&!t->packet_bytes)||
@@ -500,6 +536,7 @@ static inline int gat_poll_one(struct gat_transport *t)
             t->packet_bytes+=chunk;t->remaining=left;
             if(!left) {
                 r=gat_command(t,6,t->lcid,t->liid);if(r!=GAT_OK)return r;
+                gat_record_rx_hdr(t,t->packet,t->packet_bytes);
                 gat_spf_receive(t,t->packet,t->packet_bytes);
                 if(t->ops.packet)t->ops.packet(t->ctx,t->packet,t->packet_bytes);
                 t->packet_bytes=0;t->local_intent=0;

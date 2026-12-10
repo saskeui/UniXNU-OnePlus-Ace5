@@ -95,10 +95,12 @@
 #define GAAP_IPCC_ADSP_SMP2P        ((3u << 16) | 2u)
 #define GAAP_HWLOCK_TIMEOUT_US      1000000u
 #define GAAP_DEFAULT_READY_MS       5000u
-#define GAAP_DEFAULT_GLINK_MS       2000u
+#define GAAP_DEFAULT_GLINK_MS       3000u
 #define GAAP_SMC_INTERRUPT_RESUMES  4096u
 #define GAAP_SMP2P_STOP_TIMEOUT_MS  1000u
 #define GAAP_SPF_RETRY_INTERVAL_MS  50u
+#define GAAP_SPF_INFLIGHT_TIMEOUT_MS 200u
+#define GAAP_SPF_HANDSHAKE_MAX_MS   10000u
 #define GAAP_GPR_CMD_TIMEOUT_MS     1500u
 #define GAAP_TONE_DMA_SLOTS         4u
 #define GAAP_TONE_DMA_SLOT_STRIDE   4096u
@@ -338,6 +340,11 @@ struct gaap_spf_report {
     uint32_t last_rx_cid;
     uint32_t last_rx_p2;
     uint32_t max_intent_bytes;
+    uint32_t rx_data_cmds;
+    uint32_t open_ch_count;
+    uint32_t last_rx_data_len;
+    uint32_t rcid;
+    uint32_t last_rx_hdr[8];
     uint8_t rx_attached;
     uint8_t glink_ready;
     uint8_t spf_ready;
@@ -346,6 +353,7 @@ struct gaap_spf_report {
     uint8_t open_ack;
     uint8_t remote_open;
     uint8_t local_intent;
+    char ch_names[GAT_CH_NAMES_BYTES];
 };
 
 struct gaap_tone_ops {
@@ -1136,10 +1144,12 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
     uint32_t limit_ms;
     uint32_t ms = 0u;
     uint32_t retry_wait = 0u;
+    uint32_t inflight_ms = 0u;
     uint32_t next_token;
     uint32_t queries_here = 0u;
     int query_in_flight = 0;
     int rc = GAAP_E_SPF_NOT_READY;
+    unsigned wi;
 
     gaap_zero(&rep, sizeof(rep));
     if (!ops || !gaap_ops_valid(ops) || !st) {
@@ -1165,8 +1175,8 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
     }
 
     limit_ms = timeout_ms ? timeout_ms : GAAP_DEFAULT_GLINK_MS;
-    if (limit_ms > 5000u) {
-        limit_ms = 5000u;
+    if (limit_ms > GAAP_SPF_HANDSHAKE_MAX_MS) {
+        limit_ms = GAAP_SPF_HANDSHAKE_MAX_MS;
     }
     next_token = (st->spf_token == 0u || st->spf_token == 0xffffffffu) ? 1u : (st->spf_token + 1u);
 
@@ -1176,11 +1186,9 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
     st->transport.ops.packet = gaap_t_packet;
     st->transport.ctx = &tctx;
 
-    if (!st->transport.spf_pending) {
-        st->transport.spf_received = 0u;
-    } else {
-        query_in_flight = 1;
-    }
+    /* Always clear any stale unanswered query from an earlier handshake so
+     * follow-up audio.adsp.spf / audio.adsp.tone calls always transmit fresh queries. */
+    gat_spf_cancel(&st->transport);
 
     gaap_checkpoint(ops, "glink_start", limit_ms, next_token);
     for (ms = 0u; ms < limit_ms; ms++) {
@@ -1226,7 +1234,10 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
                         st->spf_queries_sent++;
                         queries_here++;
                         query_in_flight = 1;
-                        gaap_checkpoint(ops, "spf_query_sent", next_token, ms);
+                        inflight_ms = 0u;
+                        if (queries_here == 1u || (queries_here % 5u) == 0u) {
+                            gaap_checkpoint(ops, "spf_query_sent", next_token, ms);
+                        }
                     } else if (qr < 0) {
                         st->glink_last_err = qr;
                         rc = GAAP_E_GLINK;
@@ -1237,6 +1248,7 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
         }
         if (query_in_flight && st->transport.spf_received) {
             query_in_flight = 0;
+            inflight_ms = 0u;
             st->spf_status = st->transport.spf_status;
             st->spf_error = st->transport.spf_error;
             st->spf_ready = (uint8_t)(st->transport.spf_ready != 0u);
@@ -1250,15 +1262,27 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
                 break;
             }
             /* SPF returned status==0 (not ready yet): retry after 50 ms with new token. */
-            st->transport.spf_received = 0u;
+            gat_spf_cancel(&st->transport);
             next_token = (st->spf_token == 0xffffffffu) ? 1u : (st->spf_token + 1u);
             retry_wait = GAAP_SPF_RETRY_INTERVAL_MS;
+        } else if (query_in_flight && inflight_ms >= GAAP_SPF_INFLIGHT_TIMEOUT_MS) {
+            /* Unanswered early query (e.g. audio_pd/APM still booting): cancel & retry with next token. */
+            gat_spf_cancel(&st->transport);
+            query_in_flight = 0;
+            inflight_ms = 0u;
+            next_token = (st->spf_token == 0xffffffffu) ? 1u : (st->spf_token + 1u);
         }
         if (ops->delay_ms(ops->cookie, 1u) != 0) {
             break;
         }
+        if (query_in_flight) {
+            inflight_ms++;
+        }
     }
 
+    if (query_in_flight) {
+        gat_spf_cancel(&st->transport);
+    }
     st->glink_remote_intents = gaap_count_remote_intents(&st->transport);
     st->glink_last_err = st->transport.error;
     st->transport.ctx = NULL;
@@ -1283,6 +1307,17 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
     rep.last_rx_cid = st->transport.last_rx_cid;
     rep.last_rx_p2 = st->transport.last_rx_p2;
     rep.max_intent_bytes = st->transport.max_intent_bytes;
+    rep.rx_data_cmds = st->transport.rx_data_cmds;
+    rep.open_ch_count = st->transport.open_ch_count;
+    rep.last_rx_data_len = st->transport.last_rx_data_len;
+    rep.rcid = (uint32_t)st->transport.rcid;
+    for (wi = 0u; wi < 8u; wi++) {
+        rep.last_rx_hdr[wi] = st->transport.last_rx_hdr[wi];
+    }
+    for (wi = 0u; wi < GAT_CH_NAMES_BYTES; wi++) {
+        rep.ch_names[wi] = st->transport.ch_names[wi];
+    }
+    rep.ch_names[GAT_CH_NAMES_BYTES - 1u] = '\0';
     rep.rx_attached = st->glink_rx_attached;
     rep.glink_ready = st->glink_channel_ready;
     rep.spf_ready = st->spf_ready;
@@ -2555,6 +2590,12 @@ static inline size_t giulia_audio_adsp_format_spf(
     gspp_fmt_u64(&f, r ? r->rx_bytes : 0u);
     gspp_fmt_puts(&f, " rx_pkts=");
     gspp_fmt_u64(&f, r ? r->rx_pkts : 0u);
+    gspp_fmt_puts(&f, " rxd=");
+    gspp_fmt_u64(&f, r ? r->rx_data_cmds : 0u);
+    gspp_fmt_puts(&f, " li=");
+    gspp_fmt_u64(&f, r ? r->local_intent : 0u);
+    gspp_fmt_puts(&f, " rcid=");
+    gspp_fmt_u64(&f, r ? r->rcid : 0u);
     gspp_fmt_puts(&f, " rx_f=");
     gspp_fmt_u64(&f, r ? r->rx_frames : 0u);
     gspp_fmt_puts(&f, " intents=");
@@ -2583,6 +2624,32 @@ static inline size_t giulia_audio_adsp_format_spf(
     gspp_fmt_hex64(&f, r ? r->last_gpr_opcode : 0u);
     gspp_fmt_puts(&f, " ms=");
     gspp_fmt_u64(&f, r ? r->elapsed_ms : 0u);
+    return gspp_fmt_finish(&f);
+}
+
+static inline size_t giulia_audio_adsp_format_spf_diag(
+    const struct gaap_spf_report *r, char *buf, size_t cap)
+{
+    struct gspp_fmt f = { buf, cap, 0u };
+    unsigned wi;
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    gspp_fmt_puts(&f, "GIULIA AUDIO ADSP GLINK: open_n=");
+    gspp_fmt_u64(&f, r ? r->open_ch_count : 0u);
+    gspp_fmt_puts(&f, " chs=");
+    gspp_fmt_puts(&f, (r && r->ch_names[0] != '\0') ? r->ch_names : "-");
+    if (r && r->last_rx_data_len > 0u) {
+        gspp_fmt_puts(&f, " rx_len=");
+        gspp_fmt_u64(&f, r->last_rx_data_len);
+        gspp_fmt_puts(&f, " hdr=");
+        for (wi = 0u; wi < 8u; wi++) {
+            if (wi > 0u) {
+                gspp_fmt_putc(&f, ',');
+            }
+            gspp_fmt_hex64(&f, r->last_rx_hdr[wi]);
+        }
+    }
     return gspp_fmt_finish(&f);
 }
 
