@@ -122,7 +122,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: protocol=2 shell=PTY-daemon giulia_debug=%d reg=map/read/write/rmw/dump/unmap (requires giulia_mmio=1)\n",gs_enabled());
         printf("GIULIA TERM: reboot=reboot.fastboot,reboot.status (requires giulia_debug=1; sync before reset)\n");
         printf("GIULIA TERM: haptics=haptics.status,haptics.buzz pmic=PM8550B spmi=0x0c42d000 sid=7 probe=read-only buzz_requires=giulia_debug=1+giulia_haptics=1\n");
-        printf("GIULIA TERM: bt=bt.status,bt.probe chip=WCN7850 geni=0x00898000 spi=461 gpio=16,17,18,24..27 status=read-only probe_requires=giulia_debug=1+giulia_bt=1\n");
+        printf("GIULIA TERM: bt=bt.status,bt.probe,bt.start,bt.scan,bt.stop chip=WCN7850 geni=0x00898000 spi=461 gpio=16,17,18,24..27 status=read-only probe_requires=giulia_debug=1+giulia_bt=1 start_scan_requires=giulia_debug=1+giulia_bt=2\n");
         printf("GIULIA TERM: screen=screen.start,screen.stop,screen.snapshot,screen.configure GSC1 RGB565_LE max_size=160..2780 max_fps=1..30 default=695,1\n");
         printf("GIULIA TERM: input=input.status,input.touch,input.key,input.button,input.release,input.keepalive coordinates=0..65535 lease_ms=3000\n");
         printf("GIULIA TERM: gpu=gpu.status,gpu.observe compiled=%u observation=explicit-read-only hardware_ready=0\n",GIULIA_GPU_INCLUDED);

@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "../ios16/bt/giulia_bt_firmware.h"
 #include "../ios16/bt/giulia_bt_geni_uart.h"
 #include "../ios16/bt/giulia_bt_hci_qca.h"
 
@@ -58,21 +59,27 @@ struct mock_hw {
     uint8_t  wire_tx_log[4096];
     size_t   wire_tx_len;
     unsigned tlv_chunks_seen;
-    uint8_t  tlv_reasm[2048];
+    uint8_t  tlv_reasm[16384];
     size_t   tlv_reasm_len;
 
     /* RX byte queue presented through GENI 32-bit RX FIFO + RX_LAST */
-    uint8_t  rx_q[2048];
+    uint8_t  rx_q[4096];
     size_t   rx_head, rx_tail;
 
     /* Simulated WCN7850 BT SoC behavior */
     unsigned peer_enabled;
     unsigned peer_cc_mode;
+    unsigned peer_tlv_vse_until_final; /* for SKIP_CC (WAIT_VSE) test */
     unsigned peer_drop_ver;    /* drop this many initial EDL_PATCH_VER_REQ replies */
     unsigned peer_drop_resets; /* drop this many HCI_RESET replies */
     unsigned peer_inject_stage2_noise;
     unsigned peer_fail_tlv_chunk; /* 1-based chunk index to return cresp=1 */
     unsigned peer_tlv_skip_ack_until_final;
+    unsigned peer_evt_mask_seen;
+    unsigned peer_le_mask_seen;
+    unsigned peer_scan_params_seen;
+    unsigned peer_scan_en_seen;
+    unsigned peer_scan_dis_seen;
     uint32_t peer_product_id, peer_soc_id;
     uint16_t peer_rom_ver, peer_patch_ver, peer_bid;
     uint8_t  peer_bdaddr[6];
@@ -195,7 +202,10 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
             if (!hw.peer_tlv_skip_ack_until_final || is_final_hint) {
                 if (is_final_hint) hw.peer_tlv_skip_ack_until_final = 0u;
                 uint8_t cresp = (hw.peer_fail_tlv_chunk == hw.tlv_chunks_seen) ? 0x01u : 0x00u;
-                if (hw.peer_cc_mode) {
+                unsigned send_vse = !hw.peer_cc_mode ||
+                                    (hw.peer_tlv_vse_until_final && !is_final_hint);
+                if (is_final_hint) hw.peer_tlv_vse_until_final = 0u;
+                if (!send_vse) {
                     uint8_t ret[2] = { cresp, GBT_EDL_PATCH_TLV_REQ };
                     peer_emit_cc(op, ret, sizeof(ret));
                 } else {
@@ -234,6 +244,93 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
         ret[0] = GBT_HCI_STATUS_OK;
         memcpy(ret + 1u, hw.peer_bdaddr, 6u);
         peer_emit_cc(op, ret, sizeof(ret));
+    } else if (op == GBT_HCI_OP_READ_LOCAL_VER) {
+        uint8_t ret[9] = {
+            GBT_HCI_STATUS_OK,
+            0x0du,             /* BT 5.4 */
+            0x4du, 0x69u,      /* hci_subver 0x694d */
+            0x0du,             /* LMP 5.4 */
+            0x1du, 0x00u,      /* Qualcomm 0x001d */
+            0x4du, 0x69u       /* lmp_subver 0x694d */
+        };
+        peer_emit_cc(op, ret, sizeof(ret));
+    } else if (op == GBT_HCI_OP_LE_READ_BUF_SIZE) {
+        uint8_t ret[4] = { GBT_HCI_STATUS_OK, 0xfbu, 0x00u, 0x08u }; /* 251 B x 8 pkts */
+        peer_emit_cc(op, ret, sizeof(ret));
+    } else if (op == GBT_HCI_OP_SET_EVENT_MASK && plen == 8u) {
+        assert((p[7] & 0x20u) != 0u); /* bit 61 LE Meta Event must be enabled */
+        hw.peer_evt_mask_seen++;
+        uint8_t st = GBT_HCI_STATUS_OK;
+        peer_emit_cc(op, &st, 1u);
+    } else if (op == GBT_HCI_OP_LE_SET_EVT_MASK && plen == 8u) {
+        hw.peer_le_mask_seen++;
+        uint8_t st = GBT_HCI_STATUS_OK;
+        peer_emit_cc(op, &st, 1u);
+    } else if (op == GBT_HCI_OP_LE_SET_SCAN_PARAM && plen == 7u) {
+        assert(p[0] == 0x00u); /* passive scan only */
+        hw.peer_scan_params_seen++;
+        uint8_t st = GBT_HCI_STATUS_OK;
+        peer_emit_cc(op, &st, 1u);
+    } else if (op == GBT_HCI_OP_LE_SET_SCAN_EN && plen == 2u) {
+        if (p[0] == 1u) {
+            hw.peer_scan_en_seen++;
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+            /* Emit legacy adv #1 (Complete Local Name "Ace5-BLE-Beacon"), duplicate update,
+             * legacy adv #2 (Shortened Name with BEL control char), and extended adv #3. */
+            const uint8_t adv1[] = {
+                0x04u, 0x3eu, 29u,
+                0x02u, 0x01u, /* subevt=0x02, num_reports=1 */
+                0x00u, 0x01u, /* evt_type=ADV_IND, addr_type=random */
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf1,
+                17u,          /* ad_len */
+                16u, 0x09u, 'A','c','e','5','-','B','L','E','-','B','e','a','c','o','n',
+                (uint8_t)(int8_t)-52
+            };
+            const uint8_t adv1_dup[] = {
+                0x04u, 0x3eu, 12u,
+                0x02u, 0x01u,
+                0x03u, 0x01u,
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf1,
+                0u,
+                (uint8_t)(int8_t)-49
+            };
+            const uint8_t adv2[] = {
+                0x04u, 0x3eu, 21u,
+                0x02u, 0x01u,
+                0x02u, 0x00u,
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+                9u,
+                8u, 0x08u, 'A','i','r',0x07u,'T','a','g',
+                (uint8_t)(int8_t)-71
+            };
+            const uint8_t adv3_ext[] = {
+                0x04u, 0x3eu, 34u,
+                0x0du, 0x01u, /* subevt=0x0D extended adv */
+                0x13u, 0x00u, /* evt_type (2B) */
+                0x01u,        /* addr_type */
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, /* addr */
+                0x01u, 0x00u, 0x00u, 0x7fu, /* phy/sid/tx_pwr */
+                (uint8_t)(int8_t)-63, /* rssi */
+                0x00u, 0x00u, 0x00u, 0,0,0,0,0,0, /* periodic + direct addr */
+                8u,           /* data_len */
+                7u, 0x09u, 'E','x','t','B','T','5'
+            };
+            rx_push(adv1, sizeof(adv1));
+            rx_push(adv1_dup, sizeof(adv1_dup));
+            rx_push(adv2, sizeof(adv2));
+            rx_push(adv3_ext, sizeof(adv3_ext));
+        } else {
+            hw.peer_scan_dis_seen++;
+            /* Inject 6 queued trailing 0x3E LE Meta events right before 0x200C CC! */
+            const uint8_t trailing[] = {
+                0x04u, 0x3eu, 12u, 0x02u, 0x01u, 0x00u, 0x01u,
+                0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf1, 0u, (uint8_t)(int8_t)-50
+            };
+            for (unsigned k = 0u; k < 6u; k++) rx_push(trailing, sizeof(trailing));
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+        }
     }
 }
 
@@ -364,11 +461,16 @@ static uint32_t mock_read(void *ctx, unsigned space, unsigned off)
     case GBT_GENI_RX_FIFO_STATUS: {
         size_t avail = hw.rx_tail - hw.rx_head;
         if (avail == 0u) return 0u;
-        unsigned words = (unsigned)((avail + 3u) / 4u);
-        unsigned rem = (unsigned)(avail % 4u);
+        unsigned max_words = (hw.hw_param1 >> 16) & 0xffu;
+        if (!max_words) max_words = 16u;
+        unsigned total_words = (unsigned)((avail + 3u) / 4u);
+        unsigned words = total_words > max_words ? max_words : total_words;
         uint32_t st = words & GBT_RX_FIFO_WC_MASK;
-        st |= GBT_RX_LAST_BIT;
-        st |= (rem & GBT_RX_LAST_VALID_MASK) << GBT_RX_LAST_VALID_SHIFT;
+        if (total_words <= max_words) {
+            unsigned rem = (unsigned)(avail % 4u);
+            st |= GBT_RX_LAST_BIT;
+            st |= (rem & GBT_RX_LAST_VALID_MASK) << GBT_RX_LAST_VALID_SHIFT;
+        }
         return st;
     }
     case GBT_GENI_RX_FIFO: {
@@ -1430,6 +1532,305 @@ static void test_wave7a_safety_refusals_faults_and_dfs(void)
     assert(hw.gcc_vote2 == 0x00f2401fu);
 }
 
+/* Helper to build a deterministic GBFWPK1 container in memory for host C11 testing. */
+static size_t build_mock_gbfwpk1(uint8_t *out, size_t cap,
+    const char *name0, uint32_t kind0, const uint8_t *data0, size_t len0,
+    const char *name1, uint32_t kind1, const uint8_t *data1, size_t len1)
+{
+    size_t off0 = GBT_FW_HEADER_PAGE_BYTES;
+    size_t off1 = (off0 + len0 + 63u) & ~(size_t)63u;
+    size_t total = (off1 + len1 + 4095u) & ~(size_t)4095u;
+    assert(total <= cap);
+    memset(out, 0, total);
+    memcpy(out, "GBFWPK1\0", 8u);
+    uint32_t hdr[6] = {
+        GBT_FW_PACK_VERSION, GBT_FW_CHIP_WCN7850, (uint32_t)total,
+        2u, GBT_FW_HEADER_BYTES, GBT_FW_ENTRY_BYTES
+    };
+    for (unsigned i = 0u; i < 6u; i++) {
+        out[8u + i * 4u + 0u] = (uint8_t)(hdr[i] & 0xffu);
+        out[8u + i * 4u + 1u] = (uint8_t)((hdr[i] >> 8) & 0xffu);
+        out[8u + i * 4u + 2u] = (uint8_t)((hdr[i] >> 16) & 0xffu);
+        out[8u + i * 4u + 3u] = (uint8_t)((hdr[i] >> 24) & 0xffu);
+    }
+    const char *names[2] = { name0, name1 };
+    const uint8_t *datas[2] = { data0, data1 };
+    size_t offs[2] = { off0, off1 };
+    size_t lens[2] = { len0, len1 };
+    uint32_t kinds[2] = { kind0, kind1 };
+    for (unsigned i = 0u; i < 2u; i++) {
+        uint8_t *e = out + GBT_FW_HEADER_BYTES + (size_t)i * GBT_FW_ENTRY_BYTES;
+        memcpy(e, names[i], strlen(names[i]));
+        uint32_t o = (uint32_t)offs[i], s = (uint32_t)lens[i], k = kinds[i];
+        e[64] = (uint8_t)(o & 0xffu); e[65] = (uint8_t)((o >> 8) & 0xffu);
+        e[66] = (uint8_t)((o >> 16) & 0xffu); e[67] = (uint8_t)((o >> 24) & 0xffu);
+        e[68] = (uint8_t)(s & 0xffu); e[69] = (uint8_t)((s >> 8) & 0xffu);
+        e[70] = (uint8_t)((s >> 16) & 0xffu); e[71] = (uint8_t)((s >> 24) & 0xffu);
+        gwh_sha256(datas[i], lens[i], e + 72u);
+        e[104] = (uint8_t)(k & 0xffu); e[105] = (uint8_t)((k >> 8) & 0xffu);
+        e[106] = (uint8_t)((k >> 16) & 0xffu); e[107] = (uint8_t)((k >> 24) & 0xffu);
+        memcpy(out + offs[i], datas[i], lens[i]);
+    }
+    gwh_sha256(out + GBT_FW_HEADER_BYTES, total - GBT_FW_HEADER_BYTES, out + 32u);
+    return total;
+}
+
+static void wr_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void wr_le64(uint8_t *p, uint64_t v)
+{
+    wr_le32(p, (uint32_t)(v & 0xffffffffu));
+    wr_le32(p + 4u, (uint32_t)((v >> 32) & 0xffffffffu));
+}
+
+/* --- Suite 14: Wave 8E GBFWPK1 Container Integrity & Mach-O __BT_FW Locator --- */
+static void test_wave8e_gbfwpk1_pack_and_macho_segment(void)
+{
+    static uint8_t pack[32768];
+    uint8_t patch[600], nvm[320];
+    build_sample_patch_tlv(patch, sizeof(patch), (uint8_t)GBT_QCA_SKIP_VSE_CC);
+    size_t nvm_len = build_sample_nvm_tlv(nvm, 0u, 100u);
+    size_t pack_len = build_mock_gbfwpk1(pack, sizeof(pack),
+        "hmtbtfw20.tlv", GBT_FW_KIND_RAMPATCH, patch, sizeof(patch),
+        "hmtnv20.bin", GBT_FW_KIND_NVM, nvm, nvm_len);
+    assert(pack_len == 8192u);
+
+    uint8_t full_sha[32];
+    gwh_sha256(pack, pack_len, full_sha);
+    struct gbt_fw_view view;
+    assert(gbt_fw_open(&view, pack, pack_len, full_sha) == GBT_FW_OK);
+    assert(view.valid == 1u && view.asset_count == 2u);
+
+    /* Exact select + board-NVM fallback to hmtnv20.bin. */
+    struct gbt_fw_asset pa, na;
+    unsigned fb = 99u;
+    assert(gbt_fw_select_wcn7850(&view, "hmtbtfw20.tlv", "hmtnv20.bin", &pa, &na, &fb) == GBT_FW_OK);
+    assert(fb == 0u && pa.bytes == sizeof(patch) && na.bytes == nvm_len);
+    assert(gbt_fw_select_wcn7850(&view, "hmtbtfw20.tlv", "hmtnv20.b0c", &pa, &na, &fb) == GBT_FW_OK);
+    assert(fb == 1u && na.bytes == nvm_len);
+
+    /* Tamper 1 payload bit -> body SHA-256 mismatch rejected immediately. */
+    pack[4096] ^= 0x01u;
+    assert(gbt_fw_open(&view, pack, pack_len, NULL) == GBT_FW_DIGEST_MISMATCH);
+    pack[4096] ^= 0x01u;
+
+    /* Tamper asset SHA-256 while updating body_sha256 -> per-asset gbt_fw_get rejects! */
+    pack[GBT_FW_HEADER_BYTES + 72u] ^= 0x80u;
+    gwh_sha256(pack + GBT_FW_HEADER_BYTES, pack_len - GBT_FW_HEADER_BYTES, pack + 32u);
+    assert(gbt_fw_open(&view, pack, pack_len, NULL) == GBT_FW_OK);
+    assert(gbt_fw_get(&view, "hmtbtfw20.tlv", GBT_FW_KIND_RAMPATCH, &pa) == GBT_FW_DIGEST_MISMATCH);
+
+    /* Synthetic ARM64 Mach-O 64-bit header with __TEXT + read-only __BT_FW. */
+    uint8_t mh[512];
+    memset(mh, 0, sizeof(mh));
+    wr_le32(mh + 0u, GBT_MH_MAGIC_64);
+    wr_le32(mh + 16u, 2u);     /* ncmds */
+    wr_le32(mh + 20u, 144u);   /* 2 * 72 */
+    /* Seg 0: __TEXT */
+    wr_le32(mh + 32u, GBT_LC_SEGMENT_64);
+    wr_le32(mh + 36u, 72u);
+    memcpy(mh + 40u, "__TEXT", 6u);
+    wr_le64(mh + 56u, 0xfffffe0007004000ULL);
+    wr_le64(mh + 64u, 0x01000000ULL);
+    /* Seg 1: __BT_FW (read-only maxprot=1, initprot=1) */
+    uint8_t *s1 = mh + 32u + 72u;
+    wr_le32(s1 + 0u, GBT_LC_SEGMENT_64);
+    wr_le32(s1 + 4u, 72u);
+    memcpy(s1 + 8u, "__BT_FW", 7u);
+    wr_le64(s1 + 24u, 0xfffffe0009000000ULL); /* vmaddr */
+    wr_le64(s1 + 32u, 0x00048000ULL);         /* vmsize = 288 KiB */
+    wr_le64(s1 + 48u, 294912ULL);             /* filesize = 294,912 B */
+    wr_le32(s1 + 56u, 1u);                    /* maxprot = READ */
+    wr_le32(s1 + 60u, 1u);                    /* initprot = READ */
+
+    uint64_t out_pa = 0ULL;
+    size_t out_sz = 0u;
+    uint64_t vb = 0xfffffe0007000000ULL, pb = 0x8c0000000ULL, ps = 0x180000000ULL;
+    assert(gbt_fw_find_macho_segment(mh, sizeof(mh), "__BT_FW", vb, pb, ps, &out_pa, &out_sz) == GBT_FW_OK);
+    assert(out_pa == pb + 0x2000000ULL && out_sz == 294912u);
+
+    /* Missing segment -> GBT_FW_NOT_FOUND (never breaks kernels without __BT_FW!). */
+    assert(gbt_fw_find_macho_segment(mh, sizeof(mh), "__OTHER", vb, pb, ps, &out_pa, &out_sz) == GBT_FW_NOT_FOUND);
+
+    /* Writable __BT_FW rejected as GBT_FW_BAD_SEGMENT. */
+    wr_le32(s1 + 56u, 3u);
+    assert(gbt_fw_find_macho_segment(mh, sizeof(mh), "__BT_FW", vb, pb, ps, &out_pa, &out_sz) == GBT_FW_BAD_SEGMENT);
+}
+
+struct mock_nvm_res_ctx {
+    struct gbt_fw_view *view;
+    uint8_t scratch[4096];
+    unsigned calls;
+    unsigned used_fallback;
+};
+
+static int mock_resolve_nvm_cb(void *ctx, const char *nvm_name,
+    const uint8_t **out_data, size_t *out_len)
+{
+    struct mock_nvm_res_ctx *c = (struct mock_nvm_res_ctx *)ctx;
+    c->calls++;
+    struct gbt_fw_asset na;
+    int err = gbt_fw_get(c->view, nvm_name, GBT_FW_KIND_NVM, &na);
+    if (err == GBT_FW_NOT_FOUND) {
+        err = gbt_fw_get(c->view, "hmtnv20.bin", GBT_FW_KIND_NVM, &na);
+        if (err == GBT_FW_OK) c->used_fallback = 1u;
+    }
+    if (err != GBT_FW_OK || na.bytes > sizeof(c->scratch)) return GBT_HCI_TLV_FORMAT;
+    memcpy(c->scratch, na.data, na.bytes);
+    struct gbt_qca_nvm_info ni;
+    int pe = gbt_qca_prepare_nvm_tlv_ex(c->scratch, na.bytes,
+        (uint8_t)GBT_QCA_BAUD_3200000, 1u, 1u, 0u, 0u, &ni);
+    if (pe != GBT_HCI_OK) return pe;
+    *out_data = c->scratch;
+    *out_len = na.bytes;
+    return GBT_HCI_OK;
+}
+
+/* --- Suite 15: Wave 8E 3.2 Mbps Bulk Rampatch + Post-BID NVM + Local Ver / LE Buf --- */
+static void test_wave8e_bulk_rampatch_nvm_and_hci_info(void)
+{
+    load_live_ace5_cold_snapshot();
+    /* Match real live Ace 5 GENI 48-word FIFOs (tx_fifo=0/48 rx_fifo=0/48). */
+    hw.hw_param0 = (32u << 24) | (48u << 16);
+    hw.hw_param1 = (32u << 24) | (48u << 16);
+    hw.peer_tlv_skip_ack_until_final = 1u;
+
+    /* 10,000-byte bulk rampatch = 42 segments (41*243 + 37), dl_mode=3 (SKIP_VSE_CC). */
+    static uint8_t bulk_patch[10000];
+    build_sample_patch_tlv(bulk_patch, sizeof(bulk_patch), (uint8_t)GBT_QCA_SKIP_VSE_CC);
+    uint8_t raw_nvm[512];
+    size_t nvm_len = build_sample_nvm_tlv(raw_nvm, 0u, 300u); /* 2 NVM chunks */
+    /* Pre-set IBS=1 and sleep=1 in raw NVM so we prove prepare_nvm_tlv_ex clears both! */
+    raw_nvm[4u + 18u + 12u] = 0x95u;
+    raw_nvm[4u + 18u + 16u + 12u] = 0x01u;
+
+    static uint8_t pack[32768];
+    size_t pack_len = build_mock_gbfwpk1(pack, sizeof(pack),
+        "hmtbtfw20.tlv", GBT_FW_KIND_RAMPATCH, bulk_patch, sizeof(bulk_patch),
+        "hmtnv20.bin", GBT_FW_KIND_NVM, raw_nvm, nvm_len);
+    struct gbt_fw_view view;
+    assert(gbt_fw_open(&view, pack, pack_len, NULL) == GBT_FW_OK);
+    struct gbt_fw_asset pa;
+    assert(gbt_fw_get(&view, "hmtbtfw20.tlv", GBT_FW_KIND_RAMPATCH, &pa) == GBT_FW_OK);
+
+    /* Bring up clocks, pinmux, BT_EN, and GENI FIFO. */
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_CLOCK_OFF);
+    gbt_hw_bringup_zero(&g_hw_br);
+    assert(gbt_hw_enable_gcc_se6(&hw_bringup_io, &g_uart, &g_hw_br, 7372800u) == GBT_UART_OK);
+    assert(gbt_hw_enable_uart_pinmux(&hw_bringup_io, &g_hw_br) == GBT_UART_OK);
+    assert(gbt_uart_probe_ro(&hw_bringup_io, &g_uart) == GBT_UART_OK);
+    assert(g_uart.tx_fifo_depth == 48u && g_uart.rx_fifo_depth == 48u);
+    assert(gbt_hw_bt_en_assert_safe(&hw_bringup_io, &g_uart, &g_hw_br, mock_sleep_ms, &hw, 1u) == GBT_UART_OK);
+    assert(gbt_uart_init_fifo(&live_probe_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    struct mock_nvm_res_ctx nctx;
+    memset(&nctx, 0, sizeof(nctx));
+    nctx.view = &view;
+
+    struct gbt_qca_bringup_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.oper_baud = 3200000u;
+    cfg.cmd_timeout_us = 5000u;
+    cfg.bulk_timeout_us = 20000u;
+    cfg.resync_attempts = 3u;
+    cfg.disable_soc_log = 1u;
+    cfg.query_board_id = 1u;
+    cfg.read_bd_addr = 1u;
+    cfg.read_local_ver = 1u;
+    cfg.read_le_buf_size = 1u;
+    cfg.wcn7850_cc_mode = 1u;
+    cfg.pace_every_n_chunks = 20u;
+    cfg.pace_delay_ms = 1u;
+    cfg.rampatch = pa.data;
+    cfg.rampatch_len = pa.bytes;
+    cfg.resolve_nvm = mock_resolve_nvm_cb;
+    cfg.resolve_ctx = &nctx;
+
+    struct gbt_qca_state st;
+    assert(gbt_qca_bringup(&live_hci_io, &cfg, &st) == GBT_HCI_OK);
+    assert(st.active_baud == 3200000u && st.baud_switched == 1u);
+    assert(st.patch_dl.chunks_sent == 42u && st.patch_dl.acks_verified == 1u &&
+           st.patch_dl.bytes_sent == sizeof(bulk_patch));
+    assert(nctx.calls == 1u && nctx.used_fallback == 1u);
+    /* Verify IBS bit 7 and deep-sleep bit 0 were cleared in prepared NVM, baud=0x11! */
+    assert(nctx.scratch[4u + 18u + 12u] == 0x15u);
+    assert(nctx.scratch[4u + 18u + 13u] == (uint8_t)GBT_QCA_BAUD_3200000);
+    assert(nctx.scratch[4u + 18u + 16u + 12u] == 0x00u);
+    assert(st.nvm_dl.chunks_sent == 2u && st.nvm_dl.acks_verified == 2u &&
+           st.nvm_dl.bytes_sent == nvm_len);
+    assert(st.stage2_synced == 1u && st.resync_retries == 0u);
+    assert(st.has_local_ver == 1u && st.local_ver.hci_ver == 0x0du &&
+           st.local_ver.manufacturer == 0x001du && st.local_ver.hci_subver == 0x694du);
+    assert(st.has_le_buf_size == 1u && st.le_buf_size.acl_pkt_len == 251u &&
+           st.le_buf_size.total_acl_pkts == 8u);
+    assert(g_uart.rx_overflows == 0u);
+
+    /* Also verify GBT_QCA_SKIP_CC (WAIT_VSE intermediate, CC on final chunk). */
+    hw.tlv_chunks_seen = 0u;
+    hw.tlv_reasm_len = 0u;
+    hw.peer_tlv_vse_until_final = 1u;
+    struct gbt_qca_dl_stats vs;
+    assert(gbt_qca_download_tlv(&live_hci_io, bulk_patch, 600u,
+                                GBT_QCA_SKIP_CC, 1u, 5000u, &vs) == GBT_HCI_OK);
+    assert(vs.chunks_sent == 3u && vs.acks_verified == 3u);
+
+    assert(gbt_uart_shutdown(&live_probe_io, &g_uart) == GBT_UART_OK);
+    gbt_hw_restore_all(&hw_bringup_io, &g_hw_br, mock_sleep_ms, &hw);
+}
+
+/* --- Suite 16: Wave 8E Passive BLE Scan, AD Name Parsing & Trailing-Event Stop --- */
+static void test_wave8e_passive_ble_scan_and_adv_parser(void)
+{
+    reset_hw();
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    struct gbt_ble_scan_result sr;
+    assert(gbt_hci_ble_passive_scan(&hci_io, 200u, 5000u, mock_now_us, &hw, &sr) == GBT_HCI_OK);
+    assert(hw.peer_evt_mask_seen == 1u && hw.peer_le_mask_seen == 1u);
+    assert(hw.peer_scan_params_seen == 1u && hw.peer_scan_en_seen == 1u && hw.peer_scan_dis_seen == 1u);
+    assert(sr.scan_enable_ok == 1u && sr.scan_disable_ok == 1u);
+    assert(sr.total_reports == 4u && sr.unique_count == 3u && sr.invalid_events == 0u);
+    /* Dev 0: Ace5-BLE-Beacon seen twice, latest RSSI -49. */
+    assert(sr.devs[0].seen_count == 2u && sr.devs[0].last_rssi == -49);
+    assert(sr.devs[0].has_name == 1u && strcmp(sr.devs[0].name, "Ace5-BLE-Beacon") == 0);
+    /* Dev 1: Shortened name with BEL sanitized to '?'. */
+    assert(sr.devs[1].has_name == 1u && strcmp(sr.devs[1].name, "Air?Tag") == 0 && sr.devs[1].last_rssi == -71);
+    /* Dev 2: Extended adv report (subevent 0x0D) parsed cleanly. */
+    assert(sr.devs[2].has_name == 1u && strcmp(sr.devs[2].name, "ExtBT5") == 0 && sr.devs[2].last_rssi == -63);
+
+    /* Adversarial truncated LE Meta Event rejected safely without OOB read. */
+    struct gbt_hci_event bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.evt_code = GBT_HCI_EVT_LE_META;
+    bad.plen = 12u;
+    bad.payload[0] = GBT_LE_SUBEVT_ADV_REPORT;
+    bad.payload[1] = 1u;
+    bad.payload[10] = 200u; /* data_len=200 > remaining 1 byte */
+    assert(gbt_hci_parse_le_adv_report(&bad, &sr) == GBT_HCI_PROTOCOL);
+    assert(sr.invalid_events == 1u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+}
+
+/* --- Suite 17: Wave 8E Hardware RX FIFO Overflow (rx_lost) Telemetry --- */
+static void test_wave8e_rx_overflow_tracking(void)
+{
+    reset_hw();
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    assert(g_uart.rx_overflows == 0u);
+    hw.s_irq_stat |= GBT_S_RX_FIFO_WR_ERR_EN;
+    uint8_t tmp[4];
+    size_t got = 99u;
+    assert(gbt_uart_rx_poll(&uart_io, &g_uart, tmp, sizeof(tmp), &got) == GBT_UART_OK);
+    assert(got == 0u && g_uart.rx_overflows == 1u);
+    assert((hw.s_irq_stat & GBT_S_RX_FIFO_WR_ERR_EN) == 0u);
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+}
+
 int main(void)
 {
     test_ro_probe_zero_writes_and_clock_gates();
@@ -1445,6 +1846,10 @@ int main(void)
     test_end_to_end_wcn7850_geni_bringup();
     test_wave7a_live_ace5_cold_bringup_and_restore();
     test_wave7a_safety_refusals_faults_and_dfs();
-    printf("ios16_bt_hci: all 13 suites passed\n");
+    test_wave8e_gbfwpk1_pack_and_macho_segment();
+    test_wave8e_bulk_rampatch_nvm_and_hci_info();
+    test_wave8e_passive_ble_scan_and_adv_parser();
+    test_wave8e_rx_overflow_tracking();
+    printf("ios16_bt_hci: all 17 suites passed\n");
     return 0;
 }

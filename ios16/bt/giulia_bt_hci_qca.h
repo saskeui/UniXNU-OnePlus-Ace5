@@ -30,16 +30,24 @@
 #define GBT_IBS_SLEEP_IND             0xfeu
 
 /* Standard Bluetooth HCI opcodes & events. */
+#define GBT_HCI_OP_SET_EVENT_MASK     0x0c01u
 #define GBT_HCI_OP_RESET              0x0c03u
 #define GBT_HCI_OP_READ_LOCAL_VER     0x1001u
 #define GBT_HCI_OP_READ_BD_ADDR       0x1009u
+#define GBT_HCI_OP_LE_SET_EVT_MASK    0x2001u
+#define GBT_HCI_OP_LE_READ_BUF_SIZE   0x2002u
 #define GBT_HCI_OP_LE_SET_SCAN_PARAM  0x200bu
 #define GBT_HCI_OP_LE_SET_SCAN_EN     0x200cu
 #define GBT_HCI_EVT_CMD_COMPLETE      0x0eu
 #define GBT_HCI_EVT_CMD_STATUS        0x0fu
 #define GBT_HCI_EVT_HW_ERROR          0x10u
+#define GBT_HCI_EVT_LE_META           0x3eu
 #define GBT_HCI_EVT_VENDOR            0xffu
+#define GBT_LE_SUBEVT_ADV_REPORT      0x02u
+#define GBT_LE_SUBEVT_EXT_ADV_REPORT  0x0du
 #define GBT_HCI_STATUS_OK             0x00u
+#define GBT_BLE_SCAN_MAX_DEVS         16u
+#define GBT_BLE_NAME_MAX              32u
 
 /* Qualcomm QCA / WCN7850 vendor HCI opcodes & EDL subcommands (btqca.h / hci_qca.c). */
 #define GBT_QCA_OP_EDL_PATCH          0xfc00u
@@ -185,18 +193,61 @@ struct gbt_qca_dl_stats {
     size_t   bytes_sent;
 };
 
+struct gbt_hci_local_ver {
+    uint8_t  hci_ver;
+    uint8_t  lmp_ver;
+    uint16_t hci_subver;
+    uint16_t manufacturer;
+    uint16_t lmp_subver;
+};
+
+struct gbt_hci_le_buf_size {
+    uint16_t acl_pkt_len;
+    uint8_t  total_acl_pkts;
+    uint8_t  reserved;
+};
+
+struct gbt_ble_adv_dev {
+    uint8_t  addr[6];
+    uint8_t  addr_type;
+    uint8_t  event_type;
+    int8_t   last_rssi;
+    uint8_t  has_name;
+    uint16_t reserved;
+    uint32_t seen_count;
+    char     name[GBT_BLE_NAME_MAX];
+};
+
+struct gbt_ble_scan_result {
+    unsigned total_reports;
+    unsigned unique_count;
+    unsigned invalid_events;
+    unsigned scan_enable_ok;
+    unsigned scan_disable_ok;
+    uint32_t elapsed_ms;
+    struct gbt_ble_adv_dev devs[GBT_BLE_SCAN_MAX_DEVS];
+};
+
 struct gbt_qca_bringup_cfg {
     uint32_t oper_baud;          /* 0 to stay at 115200, or 3200000 for WCN7850 HS-UART */
     unsigned cmd_timeout_us;     /* 0 -> default 500000 us */
+    unsigned bulk_timeout_us;    /* 0 -> default 2000000 us for bulk TLV/NVM download */
     unsigned resync_attempts;    /* 0 -> default 3 */
     unsigned disable_soc_log;    /* 1 -> send QCA_DISABLE_LOGGING before HCI_RESET */
     unsigned query_board_id;     /* 1 -> send EDL_GET_BID_REQ after rampatch */
     unsigned read_bd_addr;       /* 1 -> send HCI_READ_BD_ADDR after Stage-2 resync */
+    unsigned read_local_ver;     /* 1 -> send HCI_READ_LOCAL_VERSION_INFO after Stage-2 */
+    unsigned read_le_buf_size;   /* 1 -> send HCI_LE_READ_BUFFER_SIZE after Stage-2 */
     unsigned wcn7850_cc_mode;    /* 1 for WCN3991+/WCN7850 CC responses */
+    unsigned pace_every_n_chunks;/* optional flow-control pacing interval (0 = CTS only) */
+    unsigned pace_delay_ms;      /* optional pacing pause in ms when pace_every_n_chunks > 0 */
     const uint8_t *rampatch;
     size_t rampatch_len;
     const uint8_t *nvm;
     size_t nvm_len;
+    /* Optional post-BID NVM resolver (overrides static cfg->nvm when provided). */
+    int (*resolve_nvm)(void *ctx, const char *nvm_name, const uint8_t **out_data, size_t *out_len);
+    void *resolve_ctx;
 };
 
 struct gbt_qca_state {
@@ -205,6 +256,8 @@ struct gbt_qca_state {
     struct gbt_qca_nvm_info nvm_info;
     struct gbt_qca_dl_stats patch_dl;
     struct gbt_qca_dl_stats nvm_dl;
+    struct gbt_hci_local_ver local_ver;
+    struct gbt_hci_le_buf_size le_buf_size;
     uint16_t board_id;
     unsigned board_id_valid;
     unsigned baud_switched;
@@ -216,6 +269,8 @@ struct gbt_qca_state {
     char     build_info[GBT_BUILD_INFO_MAX];
     unsigned has_bdaddr;
     uint8_t  bdaddr[6];
+    unsigned has_local_ver;
+    unsigned has_le_buf_size;
     char     rampatch_name[GBT_FW_NAME_MAX];
     char     nvm_name[GBT_FW_NAME_MAX];
     int      error;
@@ -402,17 +457,19 @@ static inline int gbt_hci_send_cmd(const struct gbt_hci_io *io, uint16_t opcode,
     return (tx_err == GBT_HCI_TIMEOUT) ? GBT_HCI_TIMEOUT : GBT_HCI_IO;
 }
 
-/* Send an HCI command and await matching Command Complete (expected_evt=0x0E) or VSE (0xFF). */
-static inline int gbt_hci_cmd_sync(const struct gbt_hci_io *io, uint16_t opcode,
+/* Send an HCI command and await matching Command Complete (0x0E) or VSE (0xFF),
+ * skipping up to max_skip_events intervening async events (e.g. LE Meta during scan stop). */
+static inline int gbt_hci_cmd_sync_ex(const struct gbt_hci_io *io, uint16_t opcode,
     const uint8_t *params, size_t plen, uint8_t expected_evt,
-    struct gbt_hci_event *ev, unsigned timeout_us, unsigned max_stray_skip)
+    struct gbt_hci_event *ev, unsigned timeout_us, unsigned max_stray_skip,
+    unsigned max_skip_events)
 {
     if (!io || !ev) return GBT_HCI_ARGUMENT;
+    if (max_skip_events == 0u) max_skip_events = 4u;
     int err = gbt_hci_send_cmd(io, opcode, params, plen, timeout_us);
     if (err != GBT_HCI_OK) return err;
 
-    /* Allow up to 4 intervening events (e.g. Command Status / async VSE) before target event. */
-    for (unsigned attempt = 0u; attempt < 4u; attempt++) {
+    for (unsigned attempt = 0u; attempt < max_skip_events; attempt++) {
         err = gbt_hci_recv_event(io, ev, timeout_us, attempt == 0u ? max_stray_skip : 0u);
         if (err != GBT_HCI_OK) return err;
         if (expected_evt == (uint8_t)GBT_HCI_EVT_CMD_COMPLETE &&
@@ -433,6 +490,15 @@ static inline int gbt_hci_cmd_sync(const struct gbt_hci_io *io, uint16_t opcode,
         if (ev->evt_code == (uint8_t)GBT_HCI_EVT_HW_ERROR) return GBT_HCI_IO;
     }
     return GBT_HCI_PROTOCOL;
+}
+
+/* Send an HCI command and await matching Command Complete (expected_evt=0x0E) or VSE (0xFF). */
+static inline int gbt_hci_cmd_sync(const struct gbt_hci_io *io, uint16_t opcode,
+    const uint8_t *params, size_t plen, uint8_t expected_evt,
+    struct gbt_hci_event *ev, unsigned timeout_us, unsigned max_stray_skip)
+{
+    return gbt_hci_cmd_sync_ex(io, opcode, params, plen, expected_evt, ev,
+                               timeout_us, max_stray_skip, 4u);
 }
 
 /* Standard HCI_RESET (0x0C03). */
@@ -461,6 +527,273 @@ static inline int gbt_hci_read_bd_addr(const struct gbt_hci_io *io,
     if (ev.payload[3] != GBT_HCI_STATUS_OK) return GBT_HCI_STATUS;
     gbt_hci_copy(out_bdaddr, ev.payload + 4u, 6u);
     return GBT_HCI_OK;
+}
+
+/* Standard HCI_READ_LOCAL_VERSION_INFO (0x1001). */
+static inline int gbt_hci_read_local_version(const struct gbt_hci_io *io,
+    struct gbt_hci_local_ver *out, unsigned timeout_us)
+{
+    if (!io || !out) return GBT_HCI_ARGUMENT;
+    gbt_hci_zero(out, sizeof(*out));
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_READ_LOCAL_VER, NULL, 0u,
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 12u) return GBT_HCI_PROTOCOL;
+    if (ev.payload[3] != GBT_HCI_STATUS_OK) return GBT_HCI_STATUS;
+    out->hci_ver = ev.payload[4];
+    out->hci_subver = gbt_le16(ev.payload + 5u);
+    out->lmp_ver = ev.payload[7];
+    out->manufacturer = gbt_le16(ev.payload + 8u);
+    out->lmp_subver = gbt_le16(ev.payload + 10u);
+    return GBT_HCI_OK;
+}
+
+/* Standard HCI_LE_READ_BUFFER_SIZE (0x2002). */
+static inline int gbt_hci_le_read_buffer_size(const struct gbt_hci_io *io,
+    struct gbt_hci_le_buf_size *out, unsigned timeout_us)
+{
+    if (!io || !out) return GBT_HCI_ARGUMENT;
+    gbt_hci_zero(out, sizeof(*out));
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_LE_READ_BUF_SIZE, NULL, 0u,
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 7u) return GBT_HCI_PROTOCOL;
+    if (ev.payload[3] != GBT_HCI_STATUS_OK) return GBT_HCI_STATUS;
+    out->acl_pkt_len = gbt_le16(ev.payload + 4u);
+    out->total_acl_pkts = ev.payload[6];
+    return GBT_HCI_OK;
+}
+
+/* Standard HCI_SET_EVENT_MASK (0x0C01) - must set bit 61 (LE Meta Event) for BLE scans. */
+static inline int gbt_hci_set_event_mask(const struct gbt_hci_io *io,
+    const uint8_t mask[8], unsigned timeout_us)
+{
+    if (!io || !mask) return GBT_HCI_ARGUMENT;
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_SET_EVENT_MASK, mask, 8u,
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Standard HCI_LE_SET_EVENT_MASK (0x2001). */
+static inline int gbt_hci_le_set_event_mask(const struct gbt_hci_io *io,
+    const uint8_t mask[8], unsigned timeout_us)
+{
+    if (!io || !mask) return GBT_HCI_ARGUMENT;
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_LE_SET_EVT_MASK, mask, 8u,
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Standard HCI_LE_SET_SCAN_PARAMETERS (0x200B). scan_type=0 is passive (zero RF TX). */
+static inline int gbt_hci_le_set_scan_params(const struct gbt_hci_io *io,
+    uint8_t scan_type, uint16_t interval, uint16_t window,
+    uint8_t own_addr_type, uint8_t filter_policy, unsigned timeout_us)
+{
+    if (!io || scan_type > 1u || interval < 0x0004u || window < 0x0004u || window > interval)
+        return GBT_HCI_ARGUMENT;
+    uint8_t params[7];
+    params[0] = scan_type;
+    params[1] = (uint8_t)(interval & 0xffu);
+    params[2] = (uint8_t)((interval >> 8) & 0xffu);
+    params[3] = (uint8_t)(window & 0xffu);
+    params[4] = (uint8_t)((window >> 8) & 0xffu);
+    params[5] = own_addr_type;
+    params[6] = filter_policy;
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_LE_SET_SCAN_PARAM, params, sizeof(params),
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Standard HCI_LE_SET_SCAN_ENABLE (0x200C); skips up to 64 queued LE Meta events on stop. */
+static inline int gbt_hci_le_set_scan_enable(const struct gbt_hci_io *io,
+    uint8_t enable, uint8_t filter_duplicates, unsigned timeout_us)
+{
+    if (!io || enable > 1u || filter_duplicates > 1u) return GBT_HCI_ARGUMENT;
+    uint8_t params[2] = { enable, filter_duplicates };
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync_ex(io, GBT_HCI_OP_LE_SET_SCAN_EN, params, sizeof(params),
+                                  (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us,
+                                  0u, enable ? 8u : 64u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+static inline void gbt_ble_extract_name(const uint8_t *ad, size_t ad_len,
+    char out_name[GBT_BLE_NAME_MAX], uint8_t *out_has_name)
+{
+    size_t pos = 0u;
+    while (pos < ad_len) {
+        uint8_t flen = ad[pos];
+        if (flen == 0u) break;
+        if ((size_t)flen > (ad_len - pos - 1u)) break;
+        uint8_t ftype = ad[pos + 1u];
+        if ((ftype == 0x08u || ftype == 0x09u) && flen > 1u) {
+            size_t nlen = (size_t)(flen - 1u);
+            if (nlen >= GBT_BLE_NAME_MAX) nlen = GBT_BLE_NAME_MAX - 1u;
+            for (size_t i = 0u; i < nlen; i++) {
+                uint8_t c = ad[pos + 2u + i];
+                out_name[i] = (c >= 0x20u && c <= 0x7eu) ? (char)c : '?';
+            }
+            out_name[nlen] = '\0';
+            *out_has_name = 1u;
+            if (ftype == 0x09u) return; /* Complete Local Name takes priority */
+        }
+        pos += 1u + (size_t)flen;
+    }
+}
+
+static inline void gbt_ble_record_device(struct gbt_ble_scan_result *res,
+    uint8_t event_type, uint8_t addr_type, const uint8_t addr[6],
+    int8_t rssi, const uint8_t *ad, size_t ad_len)
+{
+    res->total_reports++;
+    for (unsigned i = 0u; i < res->unique_count; i++) {
+        struct gbt_ble_adv_dev *d = &res->devs[i];
+        unsigned same = (d->addr_type == addr_type);
+        for (unsigned k = 0u; same && k < 6u; k++) {
+            if (d->addr[k] != addr[k]) same = 0u;
+        }
+        if (same) {
+            d->last_rssi = rssi;
+            d->event_type = event_type;
+            d->seen_count++;
+            if (!d->has_name && ad && ad_len)
+                gbt_ble_extract_name(ad, ad_len, d->name, &d->has_name);
+            return;
+        }
+    }
+    if (res->unique_count < GBT_BLE_SCAN_MAX_DEVS) {
+        struct gbt_ble_adv_dev *d = &res->devs[res->unique_count++];
+        gbt_hci_zero(d, sizeof(*d));
+        gbt_hci_copy(d->addr, addr, 6u);
+        d->addr_type = addr_type;
+        d->event_type = event_type;
+        d->last_rssi = rssi;
+        d->seen_count = 1u;
+        if (ad && ad_len)
+            gbt_ble_extract_name(ad, ad_len, d->name, &d->has_name);
+    }
+}
+
+/* Overflow-safe parser for LE Meta Event (0x3E) legacy (0x02) & extended (0x0D) adv reports. */
+static inline int gbt_hci_parse_le_adv_report(const struct gbt_hci_event *ev,
+    struct gbt_ble_scan_result *res)
+{
+    if (!ev || !res || ev->evt_code != (uint8_t)GBT_HCI_EVT_LE_META || ev->plen < 2u)
+        return GBT_HCI_PROTOCOL;
+    uint8_t sub = ev->payload[0];
+    uint8_t num = ev->payload[1];
+    size_t pos = 2u;
+    size_t plen = (size_t)ev->plen;
+
+    if (sub == (uint8_t)GBT_LE_SUBEVT_ADV_REPORT) {
+        for (unsigned r = 0u; r < (unsigned)num; r++) {
+            if (plen - pos < 10u) { res->invalid_events++; return GBT_HCI_PROTOCOL; }
+            uint8_t evt_type = ev->payload[pos + 0u];
+            uint8_t addr_type = ev->payload[pos + 1u];
+            const uint8_t *addr = ev->payload + pos + 2u;
+            uint8_t dlen = ev->payload[pos + 8u];
+            if ((size_t)dlen > (plen - pos - 10u)) { res->invalid_events++; return GBT_HCI_PROTOCOL; }
+            int8_t rssi = (int8_t)ev->payload[pos + 9u + (size_t)dlen];
+            gbt_ble_record_device(res, evt_type, addr_type, addr, rssi,
+                                  ev->payload + pos + 9u, (size_t)dlen);
+            pos += 10u + (size_t)dlen;
+        }
+        return GBT_HCI_OK;
+    }
+    if (sub == (uint8_t)GBT_LE_SUBEVT_EXT_ADV_REPORT) {
+        for (unsigned r = 0u; r < (unsigned)num; r++) {
+            if (plen - pos < 24u) { res->invalid_events++; return GBT_HCI_PROTOCOL; }
+            uint8_t evt_type = ev->payload[pos + 0u];
+            uint8_t addr_type = ev->payload[pos + 2u];
+            const uint8_t *addr = ev->payload + pos + 3u;
+            int8_t rssi = (int8_t)ev->payload[pos + 13u];
+            uint8_t dlen = ev->payload[pos + 23u];
+            if ((size_t)dlen > (plen - pos - 24u)) { res->invalid_events++; return GBT_HCI_PROTOCOL; }
+            gbt_ble_record_device(res, evt_type, addr_type, addr, rssi,
+                                  ev->payload + pos + 24u, (size_t)dlen);
+            pos += 24u + (size_t)dlen;
+        }
+        return GBT_HCI_OK;
+    }
+    return GBT_HCI_OK;
+}
+
+/* Bounded passive BLE scan (LE_Scan_Type = 0x00, zero RF TX). Unconditionally stops scan. */
+static inline int gbt_hci_ble_passive_scan(const struct gbt_hci_io *io,
+    unsigned duration_ms, unsigned cmd_timeout_us,
+    uint64_t (*now_us)(void *), void *now_ctx, struct gbt_ble_scan_result *res)
+{
+    if (!io || !res || !io->tx || !io->rx_exact) return GBT_HCI_ARGUMENT;
+    gbt_hci_zero(res, sizeof(*res));
+    if (duration_ms < 200u) duration_ms = 200u;
+    if (duration_ms > 5000u) duration_ms = 5000u;
+    if (cmd_timeout_us == 0u) cmd_timeout_us = 500000u;
+
+    /* Standard BT 5.4 event mask with bit 61 (LE Meta Event) enabled + LE Adv Report mask. */
+    static const uint8_t evt_mask[8] = { 0xffu, 0xffu, 0xfbu, 0xffu, 0x07u, 0xf8u, 0xbfu, 0x3du };
+    static const uint8_t le_mask[8]  = { 0x1fu, 0x10u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+
+    int err = gbt_hci_set_event_mask(io, evt_mask, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+    err = gbt_hci_le_set_event_mask(io, le_mask, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+    err = gbt_hci_le_set_scan_params(io, 0x00u, 0x0060u, 0x0030u, 0x00u, 0x00u, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+    err = gbt_hci_le_set_scan_enable(io, 0x01u, 0x00u, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+    res->scan_enable_ok = 1u;
+
+    uint64_t start = now_us ? now_us(now_ctx) : 0ULL;
+    uint64_t budget_us = (uint64_t)duration_ms * 1000ULL;
+    unsigned max_iters = (duration_ms / 50u) + 64u;
+    unsigned poll_us = 100000u;
+
+    for (unsigned iter = 0u; iter < max_iters; iter++) {
+        if (now_us) {
+            uint64_t elapsed = now_us(now_ctx) - start;
+            if (elapsed >= budget_us) break;
+            uint64_t rem = budget_us - elapsed;
+            poll_us = rem < 100000ULL ? (unsigned)rem : 100000u;
+            if (poll_us < 1000u) poll_us = 1000u;
+        }
+        struct gbt_hci_event ev;
+        int rerr = gbt_hci_recv_event(io, &ev, poll_us, 0u);
+        if (rerr == GBT_HCI_OK) {
+            if (ev.evt_code == (uint8_t)GBT_HCI_EVT_LE_META)
+                (void)gbt_hci_parse_le_adv_report(&ev, res);
+            continue;
+        }
+        if (rerr == GBT_HCI_TIMEOUT) {
+            if (!now_us) break;
+            continue;
+        }
+        break;
+    }
+
+    int stop_err = gbt_hci_le_set_scan_enable(io, 0x00u, 0x00u, cmd_timeout_us);
+    res->scan_disable_ok = (stop_err == GBT_HCI_OK) ? 1u : 0u;
+    if (io->drain_rx) {
+        size_t drained = 0u;
+        (void)io->drain_rx(io->context, 512u, 5000u, &drained);
+    }
+    if (now_us) {
+        uint64_t elapsed_ms = (now_us(now_ctx) - start) / 1000ULL;
+        res->elapsed_ms = elapsed_ms <= 0xffffffffULL ? (uint32_t)elapsed_ms : 0xffffffffu;
+    }
+    return stop_err;
 }
 
 /* EDL_PATCH_VER_REQ (0xFC00 [0x19]): supports WCN7850 CC-mode and legacy VSE-mode. */
@@ -675,11 +1008,11 @@ static inline int gbt_qca_validate_nvm_tlv(const uint8_t *buf, size_t len,
     return GBT_HCI_OK;
 }
 
-/* Overflow-safe NVM TLV validator & optional in-place HCI/DeepSleep tag patcher.
- * Strictly guards every length subtraction (immune to CVE-2026-64573 underflow). */
-static inline int gbt_qca_prepare_nvm_tlv(uint8_t *buf, size_t len,
+/* Overflow-safe NVM TLV validator & explicit HCI/DeepSleep tag patcher.
+ * Allows disabling IBS/deep-sleep for polled H4 transport while setting target baud. */
+static inline int gbt_qca_prepare_nvm_tlv_ex(uint8_t *buf, size_t len,
     uint8_t target_qca_baud, unsigned wcn7850_layout, unsigned patch_tags,
-    struct gbt_qca_nvm_info *out)
+    unsigned enable_ibs, unsigned enable_deep_sleep, struct gbt_qca_nvm_info *out)
 {
     int err = gbt_qca_validate_nvm_tlv(buf, len, out);
     if (err != GBT_HCI_OK || !patch_tags) return err;
@@ -693,14 +1026,16 @@ static inline int gbt_qca_prepare_nvm_tlv(uint8_t *buf, size_t len,
         uint16_t tag_len = gbt_le16(data + idx + 2u);
         uint8_t *tag_data = data + idx + 12u;
         if (tag_id == GBT_EDL_TAG_HCI) {
-            tag_data[0] |= 0x80u; /* enable IBS on controller */
+            if (enable_ibs) tag_data[0] |= 0x80u;
+            else tag_data[0] &= (uint8_t)(~0x80u);
             if (target_qca_baud != (uint8_t)GBT_QCA_BAUD_INVALID) {
                 if (wcn7850_layout) tag_data[1] = target_qca_baud;
                 else tag_data[2] = target_qca_baud;
             }
             out->hci_tag_patched = 1u;
         } else if (tag_id == GBT_EDL_TAG_DEEP_SLEEP) {
-            tag_data[0] |= 0x01u;
+            if (enable_deep_sleep) tag_data[0] |= 0x01u;
+            else tag_data[0] &= (uint8_t)(~0x01u);
             out->sleep_tag_patched = 1u;
         }
         idx += 12u + (size_t)tag_len;
@@ -708,24 +1043,38 @@ static inline int gbt_qca_prepare_nvm_tlv(uint8_t *buf, size_t len,
     return GBT_HCI_OK;
 }
 
+/* Overflow-safe NVM TLV validator & optional in-place HCI/DeepSleep tag patcher.
+ * Strictly guards every length subtraction (immune to CVE-2026-64573 underflow). */
+static inline int gbt_qca_prepare_nvm_tlv(uint8_t *buf, size_t len,
+    uint8_t target_qca_baud, unsigned wcn7850_layout, unsigned patch_tags,
+    struct gbt_qca_nvm_info *out)
+{
+    return gbt_qca_prepare_nvm_tlv_ex(buf, len, target_qca_baud, wcn7850_layout,
+                                      patch_tags, 1u, 1u, out);
+}
+
 /* Stream a rampatch or NVM image in 245-byte EDL_PATCH_TLV_REQ parameter chunks
- * ([0x1E, seg_len, payload[seg_len<=243]]). Always verifies ACK on the final chunk. */
-static inline int gbt_qca_download_tlv(const struct gbt_hci_io *io,
+ * ([0x1E, seg_len, payload[seg_len<=243]]) with proper WAIT_VSE/WAIT_CC handling
+ * and optional periodic flow-control pacing. Always verifies ACK on the final chunk. */
+static inline int gbt_qca_download_tlv_paced(const struct gbt_hci_io *io,
     const uint8_t *data, size_t len, unsigned dnld_mode, unsigned wcn7850_cc_mode,
-    unsigned timeout_us, struct gbt_qca_dl_stats *stats)
+    unsigned timeout_us, unsigned pace_every_n, unsigned pace_delay_ms,
+    struct gbt_qca_dl_stats *stats)
 {
     if (!io || !io->tx || !data || !len) return GBT_HCI_ARGUMENT;
     if (stats) gbt_hci_zero(stats, sizeof(*stats));
 
     size_t offset = 0u;
+    unsigned chunk_idx = 0u;
     uint8_t cmd[GBT_EDL_TLV_MAX_CMD_PARAMS];
 
     while (offset < len) {
         size_t remain = len - offset;
         size_t seg_len = remain < GBT_EDL_TLV_MAX_PAYLOAD ? remain : GBT_EDL_TLV_MAX_PAYLOAD;
         size_t after = remain - seg_len;
+        unsigned is_final = (after == 0u || seg_len < GBT_EDL_TLV_MAX_PAYLOAD);
         /* Final segment is ALWAYS acknowledged regardless of download_mode (btqca.c). */
-        unsigned need_ack = (after == 0u || seg_len < GBT_EDL_TLV_MAX_PAYLOAD ||
+        unsigned need_ack = (is_final ||
                              dnld_mode == (unsigned)GBT_QCA_SKIP_NONE ||
                              dnld_mode == (unsigned)GBT_QCA_SKIP_CC);
 
@@ -737,14 +1086,20 @@ static inline int gbt_qca_download_tlv(const struct gbt_hci_io *io,
         if (!need_ack) {
             int err = gbt_hci_send_cmd(io, GBT_QCA_OP_EDL_PATCH, cmd, param_len, timeout_us);
             if (err != GBT_HCI_OK) return err;
+            if (pace_every_n > 0u && pace_delay_ms > 0u && io->sleep_ms &&
+                ((chunk_idx + 1u) % pace_every_n) == 0u) {
+                io->sleep_ms(io->context, pace_delay_ms);
+            }
         } else {
             struct gbt_hci_event ev;
-            uint8_t expect_evt = wcn7850_cc_mode ?
+            unsigned use_cc = wcn7850_cc_mode &&
+                              (is_final || dnld_mode != (unsigned)GBT_QCA_SKIP_CC);
+            uint8_t expect_evt = use_cc ?
                 (uint8_t)GBT_HCI_EVT_CMD_COMPLETE : (uint8_t)GBT_HCI_EVT_VENDOR;
             int err = gbt_hci_cmd_sync(io, GBT_QCA_OP_EDL_PATCH, cmd, param_len,
                                        expect_evt, &ev, timeout_us, 0u);
             if (err != GBT_HCI_OK) return err;
-            if (wcn7850_cc_mode) {
+            if (use_cc) {
                 /* CC payload: [ncmd, op_lo, op_hi, cresp=0x00, rtype=0x1E] */
                 if (ev.plen < 5u) return GBT_HCI_PROTOCOL;
                 if (ev.payload[3] != GBT_EDL_CMD_REQ_RES_EVT ||
@@ -760,12 +1115,21 @@ static inline int gbt_qca_download_tlv(const struct gbt_hci_io *io,
         }
 
         offset += seg_len;
+        chunk_idx++;
         if (stats) {
             stats->chunks_sent++;
             stats->bytes_sent += seg_len;
         }
     }
     return GBT_HCI_OK;
+}
+
+static inline int gbt_qca_download_tlv(const struct gbt_hci_io *io,
+    const uint8_t *data, size_t len, unsigned dnld_mode, unsigned wcn7850_cc_mode,
+    unsigned timeout_us, struct gbt_qca_dl_stats *stats)
+{
+    return gbt_qca_download_tlv_paced(io, data, len, dnld_mode, wcn7850_cc_mode,
+                                      timeout_us, 0u, 0u, stats);
 }
 
 /* Stage-2 HCI resync with silent line drain & bounded HCI_RESET retry loop. */
@@ -804,6 +1168,8 @@ static inline int gbt_qca_bringup(const struct gbt_hci_io *io,
     if (!io || !cfg || !st || !io->tx || !io->rx_exact) return GBT_HCI_ARGUMENT;
     gbt_hci_zero(st, sizeof(*st));
     unsigned timeout_us = cfg->cmd_timeout_us ? cfg->cmd_timeout_us : 500000u;
+    unsigned bulk_timeout_us = cfg->bulk_timeout_us ? cfg->bulk_timeout_us : 2000000u;
+    if (bulk_timeout_us < timeout_us) bulk_timeout_us = timeout_us;
     st->active_baud = 115200u;
 
     if (io->drain_rx) {
@@ -844,9 +1210,10 @@ static inline int gbt_qca_bringup(const struct gbt_hci_io *io,
     if (cfg->rampatch && cfg->rampatch_len > 0u) {
         err = gbt_qca_parse_patch_tlv(cfg->rampatch, cfg->rampatch_len, &st->patch_info);
         if (err != GBT_HCI_OK) return (st->error = err);
-        err = gbt_qca_download_tlv(io, cfg->rampatch, cfg->rampatch_len,
-                                   st->patch_info.download_mode, cfg->wcn7850_cc_mode,
-                                   timeout_us, &st->patch_dl);
+        err = gbt_qca_download_tlv_paced(io, cfg->rampatch, cfg->rampatch_len,
+                                         st->patch_info.download_mode, cfg->wcn7850_cc_mode,
+                                         bulk_timeout_us, cfg->pace_every_n_chunks,
+                                         cfg->pace_delay_ms, &st->patch_dl);
         if (err != GBT_HCI_OK) return (st->error = err);
         if (io->sleep_ms) io->sleep_ms(io->context, 10u);
     }
@@ -860,13 +1227,23 @@ static inline int gbt_qca_bringup(const struct gbt_hci_io *io,
         }
     }
 
-    /* Stage 1E: Optional NVM TLV chunked download (validated strictly before TX). */
-    if (cfg->nvm && cfg->nvm_len > 0u) {
-        err = gbt_qca_validate_nvm_tlv(cfg->nvm, cfg->nvm_len, &st->nvm_info);
+    /* Stage 1E: Optional NVM TLV chunked download (dynamic post-BID resolver or static buf). */
+    const uint8_t *nvm_ptr = cfg->nvm;
+    size_t nvm_len = cfg->nvm_len;
+    if (cfg->resolve_nvm) {
+        const uint8_t *res_ptr = NULL;
+        size_t res_len = 0u;
+        err = cfg->resolve_nvm(cfg->resolve_ctx, st->nvm_name, &res_ptr, &res_len);
         if (err != GBT_HCI_OK) return (st->error = err);
-        err = gbt_qca_download_tlv(io, cfg->nvm, cfg->nvm_len,
-                                   (unsigned)GBT_QCA_SKIP_NONE, cfg->wcn7850_cc_mode,
-                                   timeout_us, &st->nvm_dl);
+        nvm_ptr = res_ptr;
+        nvm_len = res_len;
+    }
+    if (nvm_ptr && nvm_len > 0u) {
+        err = gbt_qca_validate_nvm_tlv(nvm_ptr, nvm_len, &st->nvm_info);
+        if (err != GBT_HCI_OK) return (st->error = err);
+        err = gbt_qca_download_tlv_paced(io, nvm_ptr, nvm_len,
+                                         (unsigned)GBT_QCA_SKIP_NONE, cfg->wcn7850_cc_mode,
+                                         bulk_timeout_us, 0u, 0u, &st->nvm_dl);
         if (err != GBT_HCI_OK) return (st->error = err);
         if (io->sleep_ms) io->sleep_ms(io->context, 10u);
     }
@@ -885,15 +1262,25 @@ static inline int gbt_qca_bringup(const struct gbt_hci_io *io,
     if (err != GBT_HCI_OK) return (st->error = err);
     st->stage2_synced = 1u;
 
-    /* Stage 2C: Query firmware build info & optional BD_ADDR. */
+    /* Stage 2C: Query firmware build info, local version, BD_ADDR & LE buffer size. */
     size_t bi_len = 0u;
     if (gbt_qca_get_build_info(io, st->build_info, sizeof(st->build_info),
                                &bi_len, timeout_us) == GBT_HCI_OK) {
         st->has_build_info = 1u;
     }
+    if (cfg->read_local_ver) {
+        if (gbt_hci_read_local_version(io, &st->local_ver, timeout_us) == GBT_HCI_OK) {
+            st->has_local_ver = 1u;
+        }
+    }
     if (cfg->read_bd_addr) {
         if (gbt_hci_read_bd_addr(io, st->bdaddr, timeout_us) == GBT_HCI_OK) {
             st->has_bdaddr = 1u;
+        }
+    }
+    if (cfg->read_le_buf_size) {
+        if (gbt_hci_le_read_buffer_size(io, &st->le_buf_size, timeout_us) == GBT_HCI_OK) {
+            st->has_le_buf_size = 1u;
         }
     }
 
