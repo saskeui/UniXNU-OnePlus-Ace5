@@ -19,14 +19,15 @@ void giulia_cpufreq_init(void);
 
 static uint32_t gcf_rd(vm_offset_t base, unsigned off)
 {
-    uint32_t v = *(volatile uint32_t *)(base + off);
+    uint32_t v;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(base + off) : "memory");
     __asm__ volatile("dmb oshld" ::: "memory");
     return v;
 }
 
 static void gcf_wr(vm_offset_t base, unsigned off, uint32_t v)
 {
-    *(volatile uint32_t *)(base + off) = v;
+    __asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(base + off) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

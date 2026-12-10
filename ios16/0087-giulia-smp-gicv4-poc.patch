@@ -74,7 +74,36 @@ diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
 index 64db235..503f259 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
-@@ -62,7 +62,7 @@ find_gicr_pe_base()
+@@ -29,19 +29,25 @@ static vm_offset_t gicr_size;
+ static uint32_t
+ _gic_read32(vm_offset_t addr)
+ {
+-	return *((volatile uint32_t *) addr);
++	/* Force non-writeback LDR so Qualcomm Gunyah EL2 always sees ESR.ISV=1. */
++	uint32_t val;
++	__asm__ volatile("ldr %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
++	return val;
+ }
+ 
+ static uint64_t
+ _gic_read64(vm_offset_t addr)
+ {
+-	return *((volatile uint64_t *) addr);
++	uint64_t val;
++	__asm__ volatile("ldr %0, [%1]" : "=r"(val) : "r"(addr) : "memory");
++	return val;
+ }
+ 
+ static void
+ _gic_write32(vm_offset_t addr, uint32_t value)
+ {
+-	*((volatile uint32_t *) addr) = value;
++	/* Force non-writeback STR so Clang never folds str w9,[x8,#0x80]! (ISV=0). */
++	__asm__ volatile("str %w0, [%1]" : : "r"(value), "r"(addr) : "memory");
+ }
+ 
+ #define gicd_read32(offset) (_gic_read32(gicd_base + (offset)))
+@@ -62,7 +68,7 @@ find_gicr_pe_base()
  	// We only care about aff1 and aff0
  	uint32_t phys_id = __builtin_arm_rsr64("MPIDR_EL1") & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
  
@@ -83,7 +112,7 @@ index 64db235..503f259 100644
  		vm_offset_t gicr_pe_base = gicr_base + offset;
  		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
  		uint32_t aff_value = (uint32_t) (gicr_typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT) & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
-@@ -74,6 +74,9 @@ find_gicr_pe_base()
+@@ -74,6 +80,9 @@ find_gicr_pe_base()
  		if (gicr_typer & GICR_TYPER_LAST) {
  			break;
  		}
@@ -93,7 +122,7 @@ index 64db235..503f259 100644
  	}
  
  	panic("%s: cannot find GICR base for core %u", __func__, ml_get_cpu_number(phys_id));
-@@ -82,16 +85,17 @@ find_gicr_pe_base()
+@@ -82,16 +91,17 @@ find_gicr_pe_base()
  void
  pe_init_fiq()
  {
@@ -115,7 +144,7 @@ index 64db235..503f259 100644
  		// Find GIC DT node
  		error = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);
  		if (error != kSuccess) {
-@@ -216,16 +220,20 @@ pe_init_fiq()
+@@ -216,16 +226,20 @@ pe_init_fiq()
  	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
  
  #if defined(SWEET)
