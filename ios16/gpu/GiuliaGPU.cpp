@@ -9,7 +9,11 @@
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <IOKit/IOService.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOUserClient.h>
+#ifndef kIOUserClientClassKey
+#define kIOUserClientClassKey "IOUserClientClass"
+#endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -665,7 +669,7 @@ bool GiuliaGPU::start(IOService *provider)
     setProperty("GPUChipID",(unsigned long long)0x43051401,32);
     setProperty("GPUModel","Adreno750v2"); setProperty("HardwareReady",false);
     setProperty("BringupStage","host-memory-prepared");
-    setProperty("IOUserClientClass","GiuliaGPUUserClient");
+    setProperty(kIOUserClientClassKey,"GiuliaGPUUserClient");
     /* Pool adapter only: it establishes no mapping and performs no device
      * write until the worker is pinned and the platform is healthy. */
     hfiAllocInit();
