@@ -256,6 +256,19 @@ static inline int gwq_start(struct gwq_state *s,const struct gwq_io *io,unsigned
     /* The phone uses CNSS/platform sleep clock policy, not the PC ath12k
      * NM_MODEM/NM_CLK policy. Do not change its PERST reset policy. */
     const char platform[]="OnePlus-Ace5-XNU";gwq_tlv(s->request,sizeof(s->request),&n,0x1e,platform,sizeof(platform)-1);
+    /* OnePlus SM8650 cnss_wlfw_host_cap_parse_mlo (KIWI_DEVICE_ID): WCN7850
+     * amss20.bin writes max_mlo_peer from HOST_CAP_REQ into 0x01561838[25:10]
+     * and WMI_INIT_CMDID allocates peer pools sized (max_mlo_peer - 2); absent
+     * MLO TLVs leave max_mlo_peer=0 and underflow pool_mgr_init_pool:386.
+     * TLV 0x26 is a STATIC_ARRAY of 3 x 6-byte mlo_chip_info_s_v01 entries
+     * (no count byte). TLV 0x2f (v2 info) must remain absent with TLV 0x26. */
+    gwq_num(s->request,&n,0x21,1,1);
+    gwq_num(s->request,&n,0x22,0,2);
+    gwq_num(s->request,&n,0x23,0,1);
+    gwq_num(s->request,&n,0x24,32,2);
+    gwq_num(s->request,&n,0x25,1,1);
+    static const uint8_t mlo_chips[18]={0,2,0,1,1,1};
+    gwq_tlv(s->request,sizeof(s->request),&n,0x26,mlo_chips,sizeof(mlo_chips));
     gwq_num(s->request,&n,0x27,GWQ_HOST_FEATURE_QDSS_CFG_MISS,8);
     s->host_cap=1;int error=gwq_request(s,io,0x34,n);
     if(!error)s->host_cap_ms=gwq_reply_ms(s);return error;

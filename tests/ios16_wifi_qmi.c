@@ -46,6 +46,17 @@ static int send_packet(void *ctx,const void *v,size_t n) {
     if(msg==0x20) { a=gwq_field(t,len,0x15,&z);assert(a&&z==4&&gwq_u32(a)==0x4b4e454c); }
     if(msg==0x34) {
         a=gwq_field(t,len,0x1c,&z);assert(a&&z==1&&*a==0);
+        /* OnePlus SM8650 KIWI MLO host capabilities (TLVs 0x21..0x26):
+         * TLV 0x26 is a 3 x 6-byte STATIC_ARRAY (no length prefix), and
+         * TLV 0x2f (v2 chip info) must remain absent when 0x26 is sent. */
+        a=gwq_field(t,len,0x21,&z);assert(a&&z==1&&*a==1);
+        a=gwq_field(t,len,0x22,&z);assert(a&&z==2&&gwq_u16(a)==0);
+        a=gwq_field(t,len,0x23,&z);assert(a&&z==1&&*a==0);
+        a=gwq_field(t,len,0x24,&z);assert(a&&z==2&&gwq_u16(a)==32);
+        a=gwq_field(t,len,0x25,&z);assert(a&&z==1&&*a==1);
+        static const uint8_t expected_mlo[18]={0,2,0,1,1,1};
+        a=gwq_field(t,len,0x26,&z);assert(a&&z==sizeof(expected_mlo)&&!memcmp(a,expected_mlo,sizeof(expected_mlo)));
+        assert(!gwq_field(t,len,0x2f,&z));
         /* Official FEATURE_LIST is exactly one LE u64, without a validity
          * byte or array count. Only QDSS_CFG_MISS is declared; reset and
          * sleep-clock policy remain absent. No resource assets precede it. */
