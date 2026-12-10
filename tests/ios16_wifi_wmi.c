@@ -27,7 +27,7 @@ static size_t hardware_modes(uint8_t *b,unsigned modes) {
     at+=216;gww_tlv(b+at,532,4);gwq_w32(b+at+4,2);return at+8;
 }
 static size_t hardware(uint8_t *b) {return hardware_modes(b,1);}
-static int rx(struct fixture *f,unsigned ep,const void *p,size_t n){uint8_t b[2048]={0};b[0]=(uint8_t)ep;gwq_w16(b+2,(uint16_t)n);memcpy(b+8,p,n);return gww_receive(&f->s,&f->io,2,b,8+n);}
+static int rx(struct fixture *f,unsigned ep,const void *p,size_t n){uint8_t b[GWW_MAX_FRAME]={0};b[0]=(uint8_t)ep;gwq_w16(b+2,(uint16_t)n);memcpy(b+8,p,n);return gww_receive(&f->s,&f->io,2,b,8+n);}
 static uint64_t now(void *v){return ((struct fixture *)v)->time;}
 static void done(void *v,unsigned status,uint32_t id){struct fixture *f=v;assert(id==f->s.scan_id);f->done++;f->status=status;}
 static int country(struct fixture *f) {
@@ -114,10 +114,12 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
         int ce=gww_receive(&f->s,&f->io,2,cr,sizeof(cr));if(ce)return ce;
     }
     if(msg==1){unsigned expected_chunks=f->send_mem_reqs?3u:0u;
+        assert(p[5]==0u); /* Per-endpoint HTC seq: WMI_INIT_CMDID is seq 0 on ep=1. */
         assert(bytes==384+expected_chunks*20 && gwq_u16(cmd+6)==74 && gwq_u16(cmd+38)==75);
         for(unsigned i=0;i<6;i++)assert(gwq_u32(cmd+8+4*i)==f->fw_abi[i]);
         assert(gwq_u32(cmd+32)==expected_chunks);
         assert(gwq_u16(cmd+36)==GWW_RESOURCE_CONFIG_BYTES-4u);
+        assert(gwq_u32(cmd+36+24)==64u && gwq_u32(cmd+36+252)==3u);
         assert(gwq_u32(cmd+36+32)==3);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,rx_decap_mode))==1);
         assert(gwq_u32(cmd+36+offsetof(struct ath12k_wmi_resource_config_params,flag1))==((1u<<30)|32u));
@@ -206,6 +208,9 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         frame[36]=0;frame[37]=3;memcpy(frame+38,"W7A",3);frame[41]=1;frame[42]=1;frame[43]=0x82;
         gww_tlv(b+124,17,0);gww_tlv(b+128,17,0); /* trailing bpcc_bufp + ie_data ARRAY_BYTE TLVs */
         assert(!rx(f,1,b,132) && f->s.bss_count==1 && f->s.bss[0].ssid_len==3);
+        /* Kiwi CE2 supports >2048 B WMI events (up to 3520 B) without GWW_ARGUMENT. */
+        uint8_t big_evt[2600]={0};gwq_w32(big_evt,0x16005);
+        assert(!rx(f,1,big_evt,sizeof(big_evt)) && f->s.last_event==0x16005);
     }
     free(f);
     /* Without service 365, EXT2 target_cap_flags bits 1:0 drive RX_PEER_METADATA_VERSION. */

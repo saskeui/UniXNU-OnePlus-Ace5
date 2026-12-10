@@ -112,7 +112,9 @@ int main(void) {
     h.arena=malloc(0x1400000);h.image=malloc(GWM_SEGMENT*2+31);assert(h.arena&&h.image);
     for(size_t i=0;i<GWM_SEGMENT*2+31;i++) h.image[i]=(unsigned char)(i*37+11);
     init();assert(run(&s)==GWM_OK && s.stage==GWM_MISSION && s.ee==2 && h.master);
-    assert(s.sequence==1);assert(gwm_stop(&io,&s) && !h.master);cases++;
+    assert(s.sequence==1 && s.rddm_armed==1);
+    assert(mmio64(0x460)==io.dma_base+GWM_RDDM_VECTOR && h.reg[0x468/4]==15*16u && (h.reg[0x470/4]&0x3fffffffu)==2u);
+    assert(gwm_stop(&io,&s) && !h.master);cases++;
     init();h.ready=0;assert(run(&s)==GWM_DMA_NOT_READY && !h.writes && !h.master);cases++;
     init();h.verified=0;assert(run(&s)==GWM_IMAGE_REJECTED && !h.writes);cases++;
     init();h.reg[0x228/4]=2;assert(run(&s)==GWM_INHERITED && !h.writes);cases++;
@@ -157,9 +159,12 @@ int main(void) {
     init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
     h.reg[0x48/4]=0x205;h.reg[0x228/4]=3;h.reg[0x230/4]=0xdeadbeefu;
     h.reg[0x234/4]=0x11110001u;h.reg[0x238/4]=0x22220002u;h.reg[0x23c/4]=0x33330003u;
+    h.reg[0x478/4]=0x80000002u;
+    memcpy(h.arena+GWM_RDDM_DATA+0x1200,"Asserted in:0x18b4f24:0x18b6514, line#7055\n",44);
     assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
     assert(s.mhi_status==0x205 && s.bhi_ee==3 && s.bhi_errcode==0xdeadbeefu);
-    assert(s.bhi_errdbg[0]==0x11110001u && s.bhi_errdbg[1]==0x22220002u && s.bhi_errdbg[2]==0x33330003u);cases++;
+    assert(s.bhi_errdbg[0]==0x11110001u && s.bhi_errdbg[1]==0x22220002u && s.bhi_errdbg[2]==0x33330003u);
+    assert(s.rddm_status==0x80000002u && !strcmp(s.rddm_sfr,"Asserted in:0x18b4f24:0x18b6514, line#7055"));cases++;
     free(h.arena);free(h.image);
     printf("Wi-Fi MHI boot: %u firmware-byte, vector, state, timeout and DMA-lifetime cases passed\n",cases);
 }

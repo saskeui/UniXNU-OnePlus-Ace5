@@ -18,6 +18,7 @@ static const uint16_t gww_scan_frequencies[]={2412,2417,2422,2427,2432,2437,2442
 #define GWW_SCAN_FREQ_MAX 64u
 #define GWW_MEM_REQS_MAX 16u
 #define GWW_RESOURCE_CONFIG_BYTES 336u
+#define GWW_MAX_FRAME 3520u
 struct gww_mem_req { uint32_t req_id,unit_size,num_unit_info,num_units,bytes; uint64_t iova; };
 struct gww_scan_ssid {uint8_t length,bytes[32];};
 struct gww_scan_request {
@@ -35,10 +36,10 @@ struct gww_io {
     void (*scan_done)(void *,unsigned,uint32_t);
 };
 struct gww_state {
-    unsigned error,htc_ready,connecting,endpoint,credits,credit_total,credit_alloc,credit_size,max_endpoints,max_message,seq;
+    unsigned error,htc_ready,connecting,endpoint,credits,credit_total,credit_alloc,credit_size,max_endpoints,max_message,ctrl_seq,seq;
     unsigned service_ready,fw_ready,initializing,vdev,chains,bss_count,scanning,scan_started,scan_status;
     unsigned scan_cancel_pending,scan_failure,scan_reg_generation;
-    uint32_t scan_id,last_event;uint64_t scan_deadline;uint8_t mac[6],tx[2048];
+    uint32_t scan_id,last_event;uint64_t scan_deadline;uint8_t mac[6],tx[GWW_MAX_FRAME];
     struct gww_scan_request scan_request;
     uint32_t services[16];unsigned services_valid,service_ext,service_ext2;
     uint32_t fw_abi[6],max_frag_entry,init_flag1,init_flags2;
@@ -269,7 +270,8 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
 }
 static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsigned pipe,const void *v,size_t n) {
     const uint8_t *p=(const uint8_t *)v;
-    if(!s || !io || !io->now_ms || !p || n<8 || n>2048 || (pipe!=1&&pipe!=2))return GWW_ARGUMENT;
+    size_t max_frame=pipe==1?2048u:GWW_MAX_FRAME;
+    if(!s || !io || !io->now_ms || !p || n<8 || n>max_frame || (pipe!=1&&pipe!=2))return GWW_ARGUMENT;
     if(s->error)return (int)s->error;
     unsigned endpoint=p[0],flags=p[1],len=gwq_u16(p+2),trailer=p[4];
     if(len>n-8 || (flags&0xf0))return gww_fail(s,GWW_FRAME);
@@ -331,7 +333,8 @@ static inline int gww_send(struct gww_state *s,const struct gww_io *io,unsigned 
     unsigned need=endpoint?(unsigned)((n+8+s->credit_size-1)/s->credit_size):0;
     for(unsigned i=0;need>s->credits && i<1000 && !s->error;i++)if(io->pump(io->context,1000))gww_fail(s,GWW_TRANSPORT);
     if(s->error)return (int)s->error;if(need>s->credits)return gww_fail(s,GWW_TIMEOUT);
-    uint8_t *b=s->tx;b[0]=(uint8_t)endpoint;b[1]=endpoint?1:0;gwq_w16(b+2,(uint16_t)n);b[4]=0;b[5]=(uint8_t)s->seq++;b[6]=b[7]=0;
+    uint8_t *b=s->tx;b[0]=(uint8_t)endpoint;b[1]=endpoint?1:0;gwq_w16(b+2,(uint16_t)n);b[4]=0;
+    b[5]=(uint8_t)(endpoint?s->seq++:s->ctrl_seq++);b[6]=b[7]=0;
     gwq_copy(b+8,payload,n);s->credits-=need;
     for(unsigned i=0;i<1000;i++) {
         int e=io->send(io->context,endpoint?3:0,b,n+8);if(!e)return 0;
@@ -389,7 +392,7 @@ static inline int gww_initialize(struct gww_state *s,const struct gww_io *io,con
      * RX_PEER_METADATA_VERSION in flags2 bits 5:4, and host memory chunks). */
     uint8_t *c=cmd+36;gww_tlv(c,75,GWW_RESOURCE_CONFIG_BYTES-4u);
     const unsigned offsets[]={4,8,12,16,20,24,28,40,44,48,52,56,60,64,68,72,88,112,116,120,124,128,132,136,140,216,228,252,324};
-    const unsigned values[]={4,16,5,5,2,32,16,100,100,100,40,1,4,3,3,8,1024,2,1024,10,1,8,2,32,22,1,1,1,4};
+    const unsigned values[]={4,16,5,5,2,64,16,100,100,100,40,1,4,3,3,8,1024,2,1024,10,1,8,2,32,22,1,1,3,4};
     for(unsigned i=0;i<sizeof(offsets)/sizeof(offsets[0]);i++)gwq_w32(c+offsets[i],values[i]);
     if(s->max_frag_entry && s->max_frag_entry<10u)gwq_w32(c+120,s->max_frag_entry);
     gwq_w32(c+32,s->tx_chain_mask);gwq_w32(c+36,s->rx_chain_mask);

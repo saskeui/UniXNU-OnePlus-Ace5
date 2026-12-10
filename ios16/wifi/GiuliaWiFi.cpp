@@ -767,9 +767,10 @@ static void gw_worker(void *v,wait_result_t) {
     if(r->error)IOLog("GIULIA WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
         r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
         (unsigned long long)r->pci.bar_base,(unsigned long long)r->pci.bar_bytes);
-    if(r->mhi.error)IOLog("GIULIA MHI: diag status=0x%x ee=0x%x errcode=0x%x dbg=0x%x,0x%x,0x%x\n",
+    if(r->mhi.error)IOLog("GIULIA MHI: diag status=0x%x ee=0x%x errcode=0x%x dbg=0x%x,0x%x,0x%x rddm=0x%x sfr=%s\n",
         r->mhi.mhi_status,r->mhi.bhi_ee,r->mhi.bhi_errcode,
-        r->mhi.bhi_errdbg[0],r->mhi.bhi_errdbg[1],r->mhi.bhi_errdbg[2]);
+        r->mhi.bhi_errdbg[0],r->mhi.bhi_errdbg[1],r->mhi.bhi_errdbg[2],
+        r->mhi.rddm_status,r->mhi.rddm_sfr[0]?r->mhi.rddm_sfr:"none");
     IOLockLock(r->lock);gw_shutdown(r);IOLockUnlock(r->lock);
     gn_deliver(r);
     gw_unpublish(r);

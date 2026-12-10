@@ -22,9 +22,14 @@
 #define GWM_RX_RING 0x5400u
 #define GWM_MSI_SINK 0x6000u
 #define GWM_VECTOR 0x7000u
+#define GWM_RDDM_VECTOR 0x7800u
 #define GWM_RX_DATA 0x10000u
 #define GWM_TX_DATA 0x90000u
 #define GWM_FIRMWARE 0x200000u
+#define GWM_RDDM_DATA 0xa00000u
+#define GWM_RDDM_BYTES 0x780000u
+#define GWM_RDDM_SCAN_BYTES 0x20000u
+#define GWM_RDDM_SFR_MAX 160u
 #define GWM_PACKET 8192u
 #define GWM_SEGMENT 0x80000u
 #define GWM_TIMEOUT_MS 10000u
@@ -51,7 +56,8 @@ struct gwm_io {
 struct gwm_state {
     uint32_t stage,error,soc,major,bhi,bhie,chdb,erdb,ee,bhi_status,bhie_status;
     uint32_t last_register,last_value,sequence;
-    uint32_t mhi_status,bhi_ee,bhi_errcode,bhi_errdbg[3];
+    uint32_t mhi_status,bhi_ee,bhi_errcode,bhi_errdbg[3],rddm_status,rddm_armed;
+    char rddm_sfr[GWM_RDDM_SFR_MAX];
     unsigned bus_master,quarantined,running;
     unsigned ev_cons[2],ev_free[2],cmd_wp,cmd_pending,cmd_slot,cmd_channel,cmd_result;
     unsigned tx_wp,tx_rp,rx_wp,rx_rp;
@@ -105,7 +111,76 @@ static inline int gwm_stop(const struct gwm_io *b,struct gwm_state *s)
     if(!b->master(b->context,0)) {s->quarantined=1;return 0;}
     s->bus_master=0;s->stage=GWM_STOPPED;return 1;
 }
-/* Capture MHISTATUS and BHI crash/debug registers before MHI reset clears them. */
+static inline int gwm_match_volatile(const volatile unsigned char *p,size_t left,const char *needle)
+{
+    size_t i=0;
+    while(needle[i]) {
+        if(i>=left || p[i]!=(unsigned char)needle[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+/* Byte-exact volatile scanner for Q6-SFR crash strings in uncached RDDM DMA. */
+static inline void gwm_extract_sfr(const volatile unsigned char *buf,size_t len,char *out,size_t cap)
+{
+    if(!out || !cap) return;
+    out[0]=0;
+    if(!buf || !len || cap<2) return;
+    static const char *const markers[]={"Asserted in","ERR_FATAL","EXCEP","ASSERT","Assert","Q6-SFR"};
+    size_t found=len;
+    for(unsigned m=0;m<sizeof(markers)/sizeof(markers[0]) && found==len;m++) {
+        for(size_t i=0;i<len;i++) {
+            if(gwm_match_volatile(buf+i,len-i,markers[m])) {found=i;break;}
+        }
+    }
+    if(found<len) {
+        size_t o=0;unsigned bad=0;
+        for(size_t i=found;i<len && o<cap-1;i++) {
+            unsigned char c=buf[i];
+            if(!c) break;
+            if(c=='\r' || c=='\n' || c=='\t') c=' ';
+            if(c>=0x20 && c<=0x7e) {out[o++]=(char)c;bad=0;}
+            else if(++bad>=2) break;
+        }
+        while(o && out[o-1]==' ') o--;
+        out[o]=0;return;
+    }
+    /* Fallback: record the first 16 bytes in hex so logs prove whether RDDM wrote. */
+    static const char hex[]="0123456789abcdef";
+    size_t n=len<16?len:16,o=0;
+    if(cap>=4+n*2+1) {
+        out[o++]='h';out[o++]='e';out[o++]='x';out[o++]=':';
+        for(size_t i=0;i<n;i++) {
+            unsigned char c=buf[i];
+            out[o++]=hex[c>>4];out[o++]=hex[c&15];
+        }
+        out[o]=0;
+    }
+}
+/* Arm BHIe RXVEC for 7.5 MiB RDDM capture (Ace 5 DT qcom,wlan-ramdump-dynamic)
+ * inside the unused upper MHI slice [0xa00000..0x1180000) before CE at 0x1200000. */
+static inline void gwm_arm_rddm(const struct gwm_io *b,struct gwm_state *s,size_t fw_bytes)
+{
+    if(fw_bytes>GWM_RDDM_DATA-GWM_FIRMWARE ||
+       b->dma_bytes<GWM_RDDM_DATA+GWM_RDDM_BYTES) return;
+    unsigned entries=(unsigned)(GWM_RDDM_BYTES/GWM_SEGMENT);
+    gwm_zero(b->memory+GWM_RDDM_VECTOR,entries*16u);
+    gwm_zero(b->memory+GWM_RDDM_DATA,GWM_RDDM_SCAN_BYTES);
+    for(unsigned i=0;i<entries;i++) {
+        gwm_put64(b->memory+GWM_RDDM_VECTOR+i*16u,b->dma_base+GWM_RDDM_DATA+(size_t)i*GWM_SEGMENT);
+        gwm_put64(b->memory+GWM_RDDM_VECTOR+i*16u+8u,GWM_SEGMENT);
+    }
+    gwm_sync(b,GWM_RDDM_VECTOR,entries*16u,1);
+    gwm_sync(b,GWM_RDDM_DATA,GWM_RDDM_SCAN_BYTES,1);
+    uint32_t value=gwm_read(b,s,s->bhie+0x70);
+    if(value==0xffffffffu) return;
+    uint32_t rseq=(s->sequence+1u)&0x3fffffffu;if(!rseq) rseq=1u;
+    gwm_write64(b,s->bhie+0x60,b->dma_base+GWM_RDDM_VECTOR);
+    gwm_write(b,s->bhie+0x68,entries*16u);
+    gwm_write(b,s->bhie+0x70,(value&0xc0000000u)|rseq);
+    s->rddm_armed=1;
+}
+/* Capture MHISTATUS, BHI crash/debug registers, and Q6-SFR RDDM reason before MHI reset. */
 static inline void gwm_snapshot(const struct gwm_io *b,struct gwm_state *s)
 {
     uint32_t saved_reg=s->last_register,saved_val=s->last_value;
@@ -116,6 +191,17 @@ static inline void gwm_snapshot(const struct gwm_io *b,struct gwm_state *s)
         s->bhi_errdbg[0]=gwm_read(b,s,s->bhi+0x34);
         s->bhi_errdbg[1]=gwm_read(b,s,s->bhi+0x38);
         s->bhi_errdbg[2]=gwm_read(b,s,s->bhi+0x3c);
+    }
+    if(s->bhi_ee==3 && s->rddm_armed && s->bhie>=0xb0 && gwm_reg_valid(b,s->bhie,0x7c)) {
+        for(unsigned i=0;i<1500;i++) {
+            s->rddm_status=gwm_read(b,s,s->bhie+0x78);
+            if(s->rddm_status==0xffffffffu || (s->rddm_status>>30)==2 || (s->rddm_status>>30)==3) break;
+            b->delay(b->context,1000);
+        }
+        if((s->rddm_status>>30)==2) {
+            gwm_sync(b,GWM_RDDM_DATA,GWM_RDDM_SCAN_BYTES,0);
+            gwm_extract_sfr(b->memory+GWM_RDDM_DATA,GWM_RDDM_SCAN_BYTES,s->rddm_sfr,sizeof(s->rddm_sfr));
+        }
     }
     s->last_register=saved_reg;s->last_value=saved_val;
 }
@@ -245,7 +331,7 @@ static inline int gwm_boot(const struct gwm_io *b,struct gwm_state *s,
     }
     s->stage=GWM_MISSION;
     if(gwm_wait(b,s,s->bhi+0x28,0xffffffffu,2,GWM_TIMEOUT_MS)!=1) return gwm_fail(b,s,GWM_STATE_TIMEOUT);
-    s->ee=2;return GWM_OK;
+    s->ee=2;gwm_arm_rddm(b,s,bytes);return GWM_OK;
 }
 static inline unsigned gwm_ring_index(uint64_t pointer,uint64_t base,unsigned count)
 {
