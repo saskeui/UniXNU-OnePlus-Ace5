@@ -271,10 +271,67 @@ static void test_notification_faults(void)
     f.kick_error=GAT_CLOSED;
     assert(gat_poll(&f.t,16)==GAT_CLOSED&&f.desc[2]==(tail+8)%sizeof(f.rx)&&f.kicks==kicks+1);
 }
+static void test_large_intent_burst_and_best_fit(void)
+{
+    struct fixture f;uint8_t batch[40u*8u],b[28],pkt520[520];
+    static const struct { unsigned count; uint32_t size; } tiers[4]={
+        {40u,128u},{40u,512u},{32u,1024u},{16u,4096u}
+    };
+    uint32_t next_id=100u;unsigned total=0;
+    connected(&f);
+    for(unsigned t=0;t<4;t++) {
+        for(unsigned i=0;i<tiers[t].count;i++) {
+            gat_put32(batch+i*8u,tiers[t].size);
+            gat_put32(batch+i*8u+4u,next_id++);
+        }
+        peer(&f,5,9,tiers[t].count,batch,tiers[t].count*8u);
+        drain(&f);
+        total+=tiers[t].count;
+    }
+    assert(total==128u&&f.t.max_intent_bytes==4096u&&f.t.rx_frames>=8u);
+    assert((f.t.rx_cmd_mask&(1u<<5))!=0u&&f.t.last_rx_cmd==5u&&f.t.last_rx_p2==16u);
+    /* Best-fit: 24 B SPF query picks a 128 B intent (leaving 4096 B untouched). */
+    size_t txhead=f.desc[1];
+    assert(gat_spf_query(&f.t,777u)==GAT_OK);
+    uint32_t chosen_spf=gat_le32(f.tx+txhead+4);
+    assert(chosen_spf>=100u&&chosen_spf<140u);
+    response(b,777u,1u);peer_data(&f,9,b,28,0);drain(&f);
+    assert(f.t.spf_ready==1u);
+    /* Best-fit: 520 B packet picks a 1024 B intent (not 4096 B). */
+    memset(pkt520,0x5a,sizeof(pkt520));
+    txhead=f.desc[1];
+    assert(gat_send(&f.t,pkt520,sizeof(pkt520))==GAT_OK);
+    uint32_t chosen_520=gat_le32(f.tx+txhead+4);
+    assert(chosen_520>=180u&&chosen_520<212u);
+    /* Two-pass atomic validation: duplicate ID inside batch inserts ZERO slots. */
+    gat_put32(batch+0u,256u);gat_put32(batch+4u,9001u);
+    gat_put32(batch+8u,256u);gat_put32(batch+12u,9001u);
+    peer(&f,5,9,2u,batch,16u);
+    assert(gat_poll(&f.t,8)==GAT_PROTOCOL);
+    unsigned used=0;
+    for(unsigned i=0;i<GAT_INTENTS_MAX;i++)if(f.t.remote[i].used) {
+        assert(f.t.remote[i].id!=9001u);
+        used++;
+    }
+    assert(used==128u);
+    /* Pushing past GAT_INTENTS_MAX (256) returns GAT_LIMIT cleanly with lcmd=5. */
+    connected(&f);
+    for(unsigned k=0;k<8;k++) {
+        for(unsigned i=0;i<32;i++) {
+            gat_put32(batch+i*8u,512u);
+            gat_put32(batch+i*8u+4u,1000u+k*32u+i);
+        }
+        peer(&f,5,9,32u,batch,32u*8u);drain(&f);
+    }
+    gat_put32(batch+0u,512u);gat_put32(batch+4u,9999u);
+    peer(&f,5,9,1u,batch,8u);
+    assert(gat_poll(&f.t,8)==GAT_LIMIT&&f.t.last_rx_cmd==5u&&f.t.last_rx_p2==1u);
+}
 int main(void)
 {
     test_protocol();test_wire_bounds();test_smem();test_smp2p();
     test_global_partition();test_fresh_ready();test_output_lengths_and_priority();
     test_spf_errors();test_bounded_malformed_frames();test_notification_faults();
+    test_large_intent_burst_and_best_fit();
     puts("audio transport: SMEM, SMP2P, GLINK and token-correlated SPF tests passed");return 0;
 }

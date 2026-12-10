@@ -923,12 +923,357 @@ static void test_real_pack_file(const char *path)
     free(sfr);
 }
 
+/* ==========================================================================
+ * Wave 10G Tests: 36/40-bit PA MDT, Fail SCM Capture, & apps_smmu SID 0x1940
+ * ========================================================================== */
+
+static void test_high_pa_and_phased_pas_fallback(void)
+{
+    size_t pack_len = 0u;
+    uint8_t pack_sha[32];
+    uint8_t *pack = build_synthetic_vpu_pack(&pack_len, pack_sha);
+    struct mock_hw hw;
+    struct givp_ops ops;
+    struct givp_state st;
+    int rc;
+
+    CHECK(pack != NULL, "high-pa pack allocation");
+    if (!pack) {
+        return;
+    }
+
+    /* 1. Ace 5 real 36-bit XNU DRAM PA (0x8c7104000, ~35 GiB) passes phased PAS 9 boot. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.mdt_pa_to_return = UINT64_C(0x8c7104000);
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    rc = givp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL);
+    CHECK(rc == GIVP_OK && st.pas_auth_ok == 1u && st.pas_step == GIVP_STEP_AUTH_RESET,
+          "36-bit Ace 5 DRAM PA passes phased PAS 9 auth-only boot");
+    CHECK(st.mdt_pa == UINT64_C(0x8c7104000), "36-bit mdt_pa recorded");
+    CHECK(givp_pas_shutdown(&ops, &st) == GIVP_OK && st.vpu_running == 0u,
+          "phased PAS 9 auth-only cleanly shuts down");
+
+    /* 2. 38-bit PA (< 1ULL << 40) also accepted by GIVP_MAX_DMA_PA_LIMIT. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.mdt_pa_to_return = UINT64_C(0x2800000000);
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    rc = givp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL);
+    CHECK(rc == GIVP_OK, "38-bit PA accepted (< 40-bit MDT limit)");
+    CHECK(givp_pas_shutdown(&ops, &st) == GIVP_OK, "38-bit PA clean shutdown");
+
+    /* 3. >= 40-bit PA rejected before SCM INIT_IMAGE. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.mdt_pa_to_return = UINT64_C(0x10000000000);
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    rc = givp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL);
+    CHECK(rc == GIVP_ERR_METADATA && hw.mdt_free_calls == 1, "40-bit overflow PA rejected");
+
+    /* 4. PAS_AUTH_AND_RESET secure error preserved across clean PAS_SHUTDOWN(9) rollback. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.mdt_pa_to_return = UINT64_C(0x8c7104000);
+    hw.fail_auth_reset = 1;
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    rc = givp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL);
+    CHECK(rc == GIVP_ERR_SCM_SECURE && st.pas_step == GIVP_STEP_AUTH_RESET,
+          "AUTH_AND_RESET failure step preserved");
+    CHECK(st.rollback_attempted == 1u && st.rollback_ok == 1u, "AUTH_AND_RESET rolled back cleanly");
+    CHECK(st.fail_scm_x[1] == 1u && st.last_secure_result == 1u,
+          "failing TZ secure result preserved across PAS_SHUTDOWN rollback");
+
+    free(pack);
+}
+
+struct mock_apps_smmu {
+    uint32_t idr0;
+    uint32_t idr1;
+    uint32_t idr2;
+    uint32_t smr[GIVP_SMMU_NUM_SMR];
+    uint32_t s2cr[GIVP_SMMU_NUM_SMR];
+    uint32_t cbar[GIVP_SMMU_NUM_CB];
+    uint32_t cba2r[GIVP_SMMU_NUM_CB];
+    uint32_t cb_sctlr[GIVP_SMMU_NUM_CB];
+    uint32_t cb_tcr2[GIVP_SMMU_NUM_CB];
+    uint32_t cb_ttbr0_lo[GIVP_SMMU_NUM_CB];
+    uint32_t cb_ttbr0_hi[GIVP_SMMU_NUM_CB];
+    uint32_t cb_ttbr1_lo[GIVP_SMMU_NUM_CB];
+    uint32_t cb_ttbr1_hi[GIVP_SMMU_NUM_CB];
+    uint32_t cb_tcr[GIVP_SMMU_NUM_CB];
+    uint32_t cb_mair0[GIVP_SMMU_NUM_CB];
+    uint32_t cb_mair1[GIVP_SMMU_NUM_CB];
+    uint32_t cb_fsr[GIVP_SMMU_NUM_CB];
+    uint32_t cb_far_lo[GIVP_SMMU_NUM_CB];
+    uint32_t cb_far_hi[GIVP_SMMU_NUM_CB];
+    uint32_t cb_fsynr0[GIVP_SMMU_NUM_CB];
+    uint32_t cb_fsynr1[GIVP_SMMU_NUM_CB];
+    uint32_t tlbi_count;
+    uint32_t writes;
+    uint32_t cbar_zero_violation;
+    uint32_t clean_calls;
+    int is_quiescent;
+    int inject_tlb_timeout;
+};
+
+static void mock_apps_smmu_init_ace5(struct mock_apps_smmu *m)
+{
+    uint32_t i;
+
+    memset(m, 0, sizeof(*m));
+    m->idr0 = GIVP_SMMU_IDR0_EXPECTED;
+    m->idr1 = GIVP_SMMU_IDR1_EXPECTED;
+    m->idr2 = GIVP_SMMU_IDR2_EXPECTED;
+    m->is_quiescent = 1;
+
+    for (i = 0u; i < GIVP_SMMU_NUM_SMR; ++i) {
+        m->smr[i] = 0u;
+        m->s2cr[i] = GIVP_SMMU_S2CR_FAULT;
+    }
+    /* Exact live Ace 5 bootloader/UFS/Display/Wi-Fi SMR table from live logs. */
+    m->smr[0] = UINT32_C(0x80000540); m->s2cr[0] = 0u;
+    m->smr[1] = UINT32_C(0x80000080); m->s2cr[1] = 1u;
+    m->smr[2] = UINT32_C(0x80000060); m->s2cr[2] = UINT32_C(70); /* XNU UFS CB70 */
+    m->smr[3] = UINT32_C(0x80000040); m->s2cr[3] = 3u;
+    m->smr[4] = UINT32_C(0x80021c00); m->s2cr[4] = 4u;           /* MDSS handoff */
+    m->smr[5] = UINT32_C(0x80000480); m->s2cr[5] = 5u;
+    m->smr[6] = UINT32_C(0x80001401); m->s2cr[6] = UINT32_C(0x02000045); /* Active Wi-Fi CB69 */
+
+    for (i = 0u; i < GIVP_SMMU_NUM_CB; ++i) {
+        /* Unused CBs carry non-zero reset garbage with bit 0 (M) = 0, matching live silicon. */
+        m->cb_sctlr[i] = UINT32_C(0x3897610e);
+        m->cb_fsr[i] = UINT32_C(0x00000400);
+    }
+    /* Active Wi-Fi CB69 & UFS CB70. */
+    m->cb_sctlr[69] = UINT32_C(0x00000127);
+    m->cb_ttbr0_hi[69] = UINT32_C(0x47450008);
+    m->cb_ttbr1_hi[69] = UINT32_C(0x47450000);
+    m->cb_sctlr[70] = UINT32_C(0x00000127);
+}
+
+static uint32_t mock_smmu_read32(void *cookie, uint32_t off)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+
+    if (off == UINT32_C(0x20)) return m->idr0;
+    if (off == UINT32_C(0x24)) return m->idr1;
+    if (off == UINT32_C(0x28)) return m->idr2;
+    if (off >= UINT32_C(0x800) && off < UINT32_C(0x800) + GIVP_SMMU_NUM_SMR * 4u) {
+        return m->smr[(off - UINT32_C(0x800)) / 4u];
+    }
+    if (off >= UINT32_C(0xc00) && off < UINT32_C(0xc00) + GIVP_SMMU_NUM_SMR * 4u) {
+        return m->s2cr[(off - UINT32_C(0xc00)) / 4u];
+    }
+    if (off >= UINT32_C(0x1000) && off < UINT32_C(0x1000) + GIVP_SMMU_NUM_CB * 4u) {
+        return m->cbar[(off - UINT32_C(0x1000)) / 4u];
+    }
+    if (off >= UINT32_C(0x1800) && off < UINT32_C(0x1800) + GIVP_SMMU_NUM_CB * 4u) {
+        return m->cba2r[(off - UINT32_C(0x1800)) / 4u];
+    }
+    if (off >= GIVP_SMMU_CB_BASE
+        && off < GIVP_SMMU_CB_BASE + GIVP_SMMU_NUM_CB * GIVP_SMMU_CB_STRIDE) {
+        uint32_t cb = (off - GIVP_SMMU_CB_BASE) / GIVP_SMMU_CB_STRIDE;
+        uint32_t reg = (off - GIVP_SMMU_CB_BASE) % GIVP_SMMU_CB_STRIDE;
+        if (reg == 0x00u) return m->cb_sctlr[cb];
+        if (reg == 0x10u) return m->cb_tcr2[cb];
+        if (reg == 0x20u) return m->cb_ttbr0_lo[cb];
+        if (reg == 0x24u) return m->cb_ttbr0_hi[cb];
+        if (reg == 0x28u) return m->cb_ttbr1_lo[cb];
+        if (reg == 0x2cu) return m->cb_ttbr1_hi[cb];
+        if (reg == 0x30u) return m->cb_tcr[cb];
+        if (reg == 0x38u) return m->cb_mair0[cb];
+        if (reg == 0x3cu) return m->cb_mair1[cb];
+        if (reg == 0x58u) return m->cb_fsr[cb];
+        if (reg == 0x60u) return m->cb_far_lo[cb];
+        if (reg == 0x64u) return m->cb_far_hi[cb];
+        if (reg == 0x68u) return m->cb_fsynr0[cb];
+        if (reg == 0x6cu) return m->cb_fsynr1[cb];
+        if (reg == 0x7f4u) return m->inject_tlb_timeout ? 1u : 0u;
+    }
+    return UINT32_C(0xffffffff);
+}
+
+static void mock_smmu_write32(void *cookie, uint32_t off, uint32_t val)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+
+    ++m->writes;
+    if (off >= UINT32_C(0x800) && off < UINT32_C(0x800) + GIVP_SMMU_NUM_SMR * 4u) {
+        m->smr[(off - UINT32_C(0x800)) / 4u] = val;
+        return;
+    }
+    if (off >= UINT32_C(0xc00) && off < UINT32_C(0xc00) + GIVP_SMMU_NUM_SMR * 4u) {
+        m->s2cr[(off - UINT32_C(0xc00)) / 4u] = val;
+        return;
+    }
+    if (off >= UINT32_C(0x1000) && off < UINT32_C(0x1000) + GIVP_SMMU_NUM_CB * 4u) {
+        if (val == 0u) {
+            m->cbar_zero_violation = 1u; /* Gunyah abort guard! */
+        }
+        m->cbar[(off - UINT32_C(0x1000)) / 4u] = val;
+        return;
+    }
+    if (off >= UINT32_C(0x1800) && off < UINT32_C(0x1800) + GIVP_SMMU_NUM_CB * 4u) {
+        m->cba2r[(off - UINT32_C(0x1800)) / 4u] = val;
+        return;
+    }
+    if (off >= GIVP_SMMU_CB_BASE
+        && off < GIVP_SMMU_CB_BASE + GIVP_SMMU_NUM_CB * GIVP_SMMU_CB_STRIDE) {
+        uint32_t cb = (off - GIVP_SMMU_CB_BASE) / GIVP_SMMU_CB_STRIDE;
+        uint32_t reg = (off - GIVP_SMMU_CB_BASE) % GIVP_SMMU_CB_STRIDE;
+        /* Reproduce real Ace 5 MMU-500 readback quirks (ASIDPNE=0, TBI[1:0]=1). */
+        if (reg == 0x00u) m->cb_sctlr[cb] = val & ~GIVP_SMMU_SCTLR_ASIDPNE_BIT;
+        else if (reg == 0x10u) m->cb_tcr2[cb] = val | GIVP_SMMU_TCR2_TBI_MASK;
+        else if (reg == 0x20u) m->cb_ttbr0_lo[cb] = val;
+        else if (reg == 0x24u) m->cb_ttbr0_hi[cb] = val;
+        else if (reg == 0x28u) m->cb_ttbr1_lo[cb] = val;
+        else if (reg == 0x2cu) m->cb_ttbr1_hi[cb] = val;
+        else if (reg == 0x30u) m->cb_tcr[cb] = val;
+        else if (reg == 0x38u) m->cb_mair0[cb] = val;
+        else if (reg == 0x3cu) m->cb_mair1[cb] = val;
+        else if (reg == 0x58u) m->cb_fsr[cb] &= ~val;
+        else if (reg == 0x610u) ++m->tlbi_count;
+    }
+}
+
+static int mock_smmu_quiescent(void *cookie)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+    return m->is_quiescent;
+}
+
+static int mock_smmu_clean(void *cookie, const void *va, size_t bytes)
+{
+    struct mock_apps_smmu *m = (struct mock_apps_smmu *)cookie;
+    (void)va;
+    (void)bytes;
+    ++m->clean_calls;
+    return 0;
+}
+
+static void test_apps_smmu_sid1940_lpae_and_restore(void)
+{
+    struct mock_apps_smmu smmu;
+    struct givp_smmu_io io;
+    struct givp_smmu_map_spec spec;
+    struct givp_smmu_state st;
+    uint64_t tables[GIVP_SMMU_TABLES_BYTES / 8u];
+    uint32_t i;
+    int rc;
+
+    CHECK(sizeof(struct givp_smmu_state) <= 16384u, "givp_smmu_state size <= 16384 B");
+    CHECK(sizeof(struct givp_state) <= 16384u, "givp_state size <= 16384 B");
+
+    mock_apps_smmu_init_ace5(&smmu);
+    io.cookie    = &smmu;
+    io.read32    = mock_smmu_read32;
+    io.write32   = mock_smmu_write32;
+    io.delay_us  = mock_delay_us;
+    io.quiescent = mock_smmu_quiescent;
+    io.clean     = mock_smmu_clean;
+
+    /* 1. Strictly read-only probe picks CB68 & slot 7 (zero writes, avoids Wi-Fi CB69 & UFS CB70). */
+    rc = givp_smmu_probe_ro(&io, GIVP_SMMU_NONSEC_SID, &st);
+    CHECK(rc == GIVP_SMMU_OK && smmu.writes == 0u, "RO probe succeeds with zero writes");
+    CHECK(st.cb == 68u && st.slot == 7u && st.asid == (GIVP_SMMU_ASID_BASE + 68u),
+          "RO probe picks free CB68, slot 7, disjoint ASID 0x5644");
+
+    /* 2. Full attach mapping 36-bit Ace 5 XNU DRAM PAs -> 32-bit Iris non_secure_cb IOVAs. */
+    memset(&spec, 0, sizeof(spec));
+    spec.table_pa   = UINT64_C(0x8c8558000);
+    spec.qtbl_pa    = UINT64_C(0x8c8600000);
+    spec.sfr_pa     = UINT64_C(0x8c8700000);
+    spec.qtbl_iova  = GIVP_SMMU_HFI_QTBL_IOVA; /* 0x25800000 */
+    spec.qtbl_bytes = UINT32_C(0x10000);       /* 64 KiB = 16 pages */
+    spec.sfr_iova   = GIVP_SMMU_HFI_SFR_IOVA;  /* 0x25820000 */
+    spec.sfr_bytes  = GIVP_HFI_SFR_BYTES;      /* 4 KiB = 1 page */
+    spec.sid        = GIVP_SMMU_NONSEC_SID;    /* 0x1940 */
+    spec.use_wb_pte = 0u;
+
+    memset(&st, 0, sizeof(st));
+    rc = givp_smmu_attach(&io, &spec, tables, &st);
+    CHECK(rc == GIVP_SMMU_OK && st.active == 1u && st.cb == 68u && st.slot == 7u,
+          "apps_smmu SID 0x1940 attach succeeds with Ace 5 quirks");
+    CHECK(smmu.clean_calls == 1u && smmu.tlbi_count >= 1u, "page tables cleaned & TLB synced");
+    CHECK(st.fault_fsr_init == 0u, "stale reset CB_FSR cleared to 0");
+    CHECK(smmu.smr[7] == UINT32_C(0x80001940) && smmu.s2cr[7] == (GIVP_SMMU_S2CR_TRANS_PRIV | 68u),
+          "SMR[7]=0x80001940 and S2CR[7]=0x02000044 programmed");
+    CHECK(smmu.smr[6] == UINT32_C(0x80001401) && smmu.cb_sctlr[69] == UINT32_C(0x127),
+          "Wi-Fi CB69 & SMR[6] untouched");
+    CHECK(smmu.smr[2] == UINT32_C(0x80000060) && smmu.s2cr[2] == 70u,
+          "UFS CB70 & SMR[2] untouched");
+
+    /* 3. Walk 3-level 4 KiB LPAE tables directly to prove bit-exact IOVA -> 36-bit PA mapping. */
+    CHECK(tables[0] == ((spec.table_pa + UINT64_C(0x1000)) | GIVP_SMMU_PTE_TABLE_ATTRS),
+          "L1[0] points to L2 table with valid|table|NSTable");
+    CHECK(tables[512u + 300u] == ((spec.table_pa + UINT64_C(0x2000)) | GIVP_SMMU_PTE_TABLE_ATTRS),
+          "L2[300] (0x25800000 >> 21) points to L3 table");
+    for (i = 0u; i < 16u; ++i) {
+        uint64_t expected_pte = (spec.qtbl_pa + (uint64_t)i * 4096u) | GIVP_SMMU_PTE_L3_NC_ATTRS;
+        CHECK(tables[1024u + i] == expected_pte, "L3 qtbl page PTE matches 36-bit PA + Normal-NC");
+    }
+    CHECK(tables[1024u + 16u] == 0u && tables[1024u + 31u] == 0u, "guard pages between QTBL and SFR unmapped");
+    CHECK(tables[1024u + 32u] == (spec.sfr_pa | GIVP_SMMU_PTE_L3_NC_ATTRS),
+          "L3[32] (0x25820000) maps 36-bit SFR PA + Normal-NC");
+    CHECK(tables[1024u + 33u] == 0u, "guard page after SFR unmapped");
+
+    /* 4. Fault snapshot captures simulated FAR/FSR/FSYNR. */
+    smmu.cb_fsr[68] = UINT32_C(0x00000002);
+    smmu.cb_far_lo[68] = UINT32_C(0x25890000);
+    smmu.cb_far_hi[68] = 0u;
+    smmu.cb_fsynr0[68] = UINT32_C(0x11223344);
+    smmu.cb_fsynr1[68] = UINT32_C(0x00001940);
+    givp_smmu_snapshot_fault(&io, &st);
+    CHECK(st.fault_fsr == 2u && st.fault_far == UINT64_C(0x25890000)
+          && st.fault_fsynr0 == UINT32_C(0x11223344) && st.fault_fsynr1 == UINT32_C(0x1940),
+          "SMMU fault snapshot captures FSR/FAR/FSYNR");
+
+    /* 5. Clean quiescent detach restores SMR[7]=0, S2CR[7]=0x20000, SCTLR=0 without CBAR=0! */
+    rc = givp_smmu_detach(&io, &st);
+    CHECK(rc == GIVP_SMMU_OK && st.restored == 1u && st.active == 0u && st.changed == 0u,
+          "clean detach succeeds");
+    CHECK(smmu.cbar_zero_violation == 0u, "detach NEVER writes CBAR=0 (Gunyah-safe)");
+    CHECK(smmu.smr[7] == 0u && smmu.s2cr[7] == GIVP_SMMU_S2CR_FAULT && smmu.cb_sctlr[68] == 0u,
+          "SMR[7], S2CR[7], and CB68 SCTLR cleanly restored");
+
+    /* 6. Non-quiescent detach quarantines without mutating registers. */
+    memset(&st, 0, sizeof(st));
+    spec.use_wb_pte = 1u;
+    CHECK(givp_smmu_attach(&io, &spec, tables, &st) == GIVP_SMMU_OK, "re-attach with WB PTE succeeds");
+    CHECK(tables[1024u] == (spec.qtbl_pa | GIVP_SMMU_PTE_L3_WB_ATTRS), "WB PTE attribute selected");
+    smmu.is_quiescent = 0;
+    CHECK(givp_smmu_detach(&io, &st) == GIVP_SMMU_ERR_NOT_QUIES && st.quarantined == 1u,
+          "non-quiescent detach refuses and quarantines");
+
+    /* 7. Negative checks: shared masked SID, PA >= 36-bit, overlapping PAs, bad geometry. */
+    mock_apps_smmu_init_ace5(&smmu);
+    smmu.smr[8] = UINT32_C(0x80041940); /* mask 0x04 overlaps 0x1940! */
+    CHECK(givp_smmu_probe_ro(&io, GIVP_SMMU_NONSEC_SID, &st) == GIVP_SMMU_ERR_SHARED_SID,
+          "masked SMR overlapping SID 0x1940 rejected");
+
+    mock_apps_smmu_init_ace5(&smmu);
+    spec.qtbl_pa = UINT64_C(0x1000000000); /* 64 GiB >= 36-bit OAS limit */
+    CHECK(givp_smmu_build_tables(&spec, tables) == GIVP_SMMU_ERR_ARG,
+          "PA >= 36-bit apps_smmu OAS rejected");
+
+    spec.qtbl_pa = spec.table_pa; /* overlap */
+    CHECK(givp_smmu_build_tables(&spec, tables) == GIVP_SMMU_ERR_ARG,
+          "overlapping table_pa and qtbl_pa rejected");
+
+    smmu.idr0 = UINT32_C(0x12345678);
+    CHECK(givp_smmu_probe_ro(&io, GIVP_SMMU_NONSEC_SID, &st) == GIVP_SMMU_ERR_GEOMETRY,
+          "unexpected apps_smmu IDR0 rejected");
+}
+
 int main(int argc, char **argv)
 {
     test_abi_wire_sizes();
     test_pack_validation_and_tamper();
     test_full_cold_boot_and_pc_prep();
     test_rollback_and_quarantine_paths();
+    test_high_pa_and_phased_pas_fallback();
+    test_apps_smmu_sid1940_lpae_and_restore();
     if (argc > 1 && argv[1] && argv[1][0] != '\0') {
         test_real_pack_file(argv[1]);
     }

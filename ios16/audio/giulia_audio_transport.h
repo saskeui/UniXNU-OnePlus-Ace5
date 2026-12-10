@@ -15,7 +15,7 @@
 #include <stddef.h>
 
 #define GAT_PACKET_MAX 4096u
-#define GAT_INTENTS_MAX 64u
+#define GAT_INTENTS_MAX 256u
 #define GAT_SMEM_DESC 478u
 #define GAT_SMEM_TX 479u
 #define GAT_SMEM_RX 480u
@@ -252,6 +252,7 @@ struct gat_transport {
     struct gat_intent remote[GAT_INTENTS_MAX];
     uint8_t packet[GAT_PACKET_MAX];size_t packet_bytes,remaining;
     uint32_t spf_token,spf_status,spf_error;unsigned spf_pending,spf_received,spf_ready;
+    uint32_t rx_frames,rx_cmd_mask,last_rx_cmd,last_rx_cid,last_rx_p2,max_intent_bytes;
 };
 /* Atomic aligned little-endian index accesses. Supported targets are LE ARM64
  * and LE host tests. A byte-at-a-time read could tear an index at rollover. */
@@ -337,13 +338,16 @@ static inline int gat_send(struct gat_transport *t,const uint8_t *data,size_t by
 {
     if(!t||!data||!bytes||bytes>GAT_PACKET_MAX)return GAT_INVALID;
     if(!gat_channel_ready(t))return t->error?t->error:GAT_WAIT;
+    struct gat_intent *best=0;
     for(unsigned i=0;i<GAT_INTENTS_MAX;i++) {
         struct gat_intent *in=&t->remote[i];
-        if(in->used&&!in->busy&&in->bytes>=bytes) {
-            uint8_t b[16];gat_put16(b,9);gat_put16(b+2,t->lcid);gat_put32(b+4,in->id);
-            gat_put32(b+8,(uint32_t)bytes);gat_put32(b+12,0);
-            int r=gat_emit(t,b,16,data,bytes);if(r==GAT_OK)in->busy=1;return r;
-        }
+        if(in->used&&!in->busy&&in->bytes>=bytes&&(!best||in->bytes<best->bytes))
+            best=in;
+    }
+    if(best) {
+        uint8_t b[16];gat_put16(b,9);gat_put16(b+2,t->lcid);gat_put32(b+4,best->id);
+        gat_put32(b+8,(uint32_t)bytes);gat_put32(b+12,0);
+        int r=gat_emit(t,b,16,data,bytes);if(r==GAT_OK)best->busy=1;return r;
     }
     if(!t->intent_requested) {
         int r=gat_command(t,7,t->lcid,(uint32_t)bytes);
@@ -394,6 +398,8 @@ static inline int gat_poll_one(struct gat_transport *t)
     r=gat_ring_indices(t,&t->rx,&head,&tail);if(r<0)return r;
     avail=head>=tail?head-tail:t->rx.bytes-tail+head;if(avail<8)return GAT_WAIT;
     gat_peek(&t->rx,0,h,8);cmd=gat_le16(h);cid=gat_le16(h+2);p2=gat_le32(h+4);
+    t->last_rx_cmd=cmd;t->last_rx_cid=cid;t->last_rx_p2=p2;
+    if(cmd<32u)t->rx_cmd_mask|=(1u<<cmd);
     if(cmd==2) { p2&=0xffffu; if(!p2||p2>256)return GAT_PROTOCOL;frame=gat_align8(8+p2); }
     else if(cmd==5) { if(p2>(t->rx.bytes-16)/8)return GAT_PROTOCOL;frame=8+8*(size_t)p2; }
     else if(cmd==9||cmd==12) {
@@ -434,19 +440,33 @@ static inline int gat_poll_one(struct gat_transport *t)
     case 4: if(cid==t->lcid) { if(!t->open_sent)return GAT_PROTOCOL;t->open_ack=1; }break;
     case 5:
         if(t->remote_open&&cid==t->rcid) {
-            /* Validate whole batch first so retry cannot partially insert it. */
+            /* Two-pass peek validation avoids 2 KiB stack arrays on XNU kernel stack
+             * while guaranteeing atomic batch insertion on protocol/limit errors. */
             if(p2>GAT_INTENTS_MAX)return GAT_LIMIT;
-            uint32_t ids[GAT_INTENTS_MAX],sizes[GAT_INTENTS_MAX];unsigned slots=0;
+            unsigned slots=0;
             for(unsigned i=0;i<GAT_INTENTS_MAX;i++)if(!t->remote[i].used)slots++;
             if(p2>slots)return GAT_LIMIT;
             for(uint32_t i=0;i<p2;i++) {
-                gat_peek(&t->rx,8+8*i,h,8);sizes[i]=gat_le32(h);ids[i]=gat_le32(h+4);
-                if(!sizes[i])return GAT_PROTOCOL;
-                for(uint32_t j=0;j<i;j++)if(ids[i]==ids[j])return GAT_PROTOCOL;
-                for(unsigned j=0;j<GAT_INTENTS_MAX;j++)if(t->remote[j].used&&ids[i]==t->remote[j].id)return GAT_PROTOCOL;
+                uint8_t cur[8];uint32_t sz,id;
+                gat_peek(&t->rx,8+8*(size_t)i,cur,8);
+                sz=gat_le32(cur);id=gat_le32(cur+4);
+                if(!sz)return GAT_PROTOCOL;
+                for(uint32_t j=0;j<i;j++) {
+                    uint8_t prev[8];
+                    gat_peek(&t->rx,8+8*(size_t)j,prev,8);
+                    if(id==gat_le32(prev+4))return GAT_PROTOCOL;
+                }
+                for(unsigned j=0;j<GAT_INTENTS_MAX;j++)
+                    if(t->remote[j].used&&id==t->remote[j].id)return GAT_PROTOCOL;
             }
-            for(uint32_t i=0;i<p2;i++)for(unsigned j=0;j<GAT_INTENTS_MAX;j++)if(!t->remote[j].used) {
-                t->remote[j].used=1;t->remote[j].id=ids[i];t->remote[j].bytes=sizes[i];break;
+            for(uint32_t i=0;i<p2;i++) {
+                uint8_t cur[8];uint32_t sz,id;
+                gat_peek(&t->rx,8+8*(size_t)i,cur,8);
+                sz=gat_le32(cur);id=gat_le32(cur+4);
+                if(sz>t->max_intent_bytes)t->max_intent_bytes=sz;
+                for(unsigned j=0;j<GAT_INTENTS_MAX;j++)if(!t->remote[j].used) {
+                    t->remote[j].used=1;t->remote[j].id=id;t->remote[j].bytes=sz;break;
+                }
             }
             t->intent_requested=0;
         }
@@ -498,6 +518,7 @@ static inline int gat_poll_one(struct gat_transport *t)
     case 11: if(cid==t->lcid)return GAT_CLOSED;break;
     default:return GAT_PROTOCOL;
     }
+    t->rx_frames++;
     t->ops.barrier(t->ctx);*t->rx.tail=(uint32_t)((tail+frame)%t->rx.bytes);
     t->ops.barrier(t->ctx);t->ops.kick(t->ctx);return GAT_OK;
 }

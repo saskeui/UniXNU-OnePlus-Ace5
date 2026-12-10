@@ -332,6 +332,12 @@ struct gaap_spf_report {
     uint32_t rx_tail;
     uint32_t last_gpr_opcode;
     uint32_t elapsed_ms;
+    uint32_t rx_frames;
+    uint32_t rx_cmd_mask;
+    uint32_t last_rx_cmd;
+    uint32_t last_rx_cid;
+    uint32_t last_rx_p2;
+    uint32_t max_intent_bytes;
     uint8_t rx_attached;
     uint8_t glink_ready;
     uint8_t spf_ready;
@@ -437,6 +443,17 @@ static inline void gaap_zero(void *ptr, size_t bytes)
 {
     uint8_t *p = (uint8_t *)ptr;
     for (size_t i = 0u; i < bytes; i++) {
+        p[i] = 0u;
+    }
+}
+
+/* Explicit volatile byte zeroing for WriteCombine Normal-NC DMA memory so
+ * Clang -O2 never emits memset/bzero/DC ZVA (which faults on Normal-NC). */
+static inline void gaap_wc_zero(volatile void *ptr, size_t bytes)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    size_t i;
+    for (i = 0u; i < bytes; i++) {
         p[i] = 0u;
     }
 }
@@ -1187,10 +1204,12 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
             rc = GAAP_E_GLINK;
             break;
         }
-        pr = gat_poll(&st->transport, 32u);
+        pr = gat_poll(&st->transport, 64u);
         if (pr < 0) {
+            uint32_t cnt = gaap_count_remote_intents(&st->transport);
             st->glink_last_err = pr;
-            gaap_checkpoint(ops, "glink_poll_err", (uint32_t)pr, gaap_count_remote_intents(&st->transport));
+            gaap_checkpoint(ops, "glink_poll_err", (uint32_t)pr,
+                            ((st->transport.last_rx_cmd & 0xffu) << 24) | (cnt & 0xffffffu));
             rc = GAAP_E_GLINK;
             break;
         }
@@ -1258,6 +1277,12 @@ static inline int gaap_spf_handshake(const struct gaap_ops *ops,
     rep.rx_tail = st->transport.rx.tail ? *st->transport.rx.tail : 0u;
     rep.last_gpr_opcode = st->last_gpr_opcode;
     rep.elapsed_ms = ms;
+    rep.rx_frames = st->transport.rx_frames;
+    rep.rx_cmd_mask = st->transport.rx_cmd_mask;
+    rep.last_rx_cmd = st->transport.last_rx_cmd;
+    rep.last_rx_cid = st->transport.last_rx_cid;
+    rep.last_rx_p2 = st->transport.last_rx_p2;
+    rep.max_intent_bytes = st->transport.max_intent_bytes;
     rep.rx_attached = st->glink_rx_attached;
     rep.glink_ready = st->glink_channel_ready;
     rep.spf_ready = st->spf_ready;
@@ -1701,7 +1726,7 @@ static inline int gaap_gpr_send_and_wait(const struct gaap_ops *ops,
                 return GAAP_E_GLINK;
             }
         }
-        pr = gat_poll(&st->transport, 32u);
+        pr = gat_poll(&st->transport, 64u);
         if (pr < 0) {
             st->glink_last_err = pr;
             rx->wait_kind = 0u;
@@ -1878,12 +1903,13 @@ static inline int gaap_play_tone(const struct gaap_ops *ops,
         goto teardown;
     }
     dma_allocated = 1;
-    gaap_zero(dma_cpu, GAAP_TONE_DMA_BYTES);
+    gaap_wc_zero(dma_cpu, GAAP_TONE_DMA_BYTES);
     if (tops->dma_clean(tops->cookie, dma_cpu, GAAP_TONE_DMA_BYTES) != 0) {
         primary_rc = GAAP_E_DMA_ALLOC;
         rep.failed_step = GAAP_TONE_STEP_DMA_ALLOC;
         goto teardown;
     }
+    gaap_checkpoint(ops, "tone_dma_ok", (uint32_t)(dma_pa >> 32), (uint32_t)(dma_pa & 0xffffffffULL));
 
     /* Bind GPR response router onto live GLINK transport. */
     rx.fsm = &fsm;
@@ -1918,6 +1944,7 @@ static inline int gaap_play_tone(const struct gaap_ops *ops,
     fsm.mem_map_handle = rx.shmem_handle;
     rep.mem_map_handle = rx.shmem_handle;
     rep.shmem_mapped = 1u;
+    gaap_checkpoint(ops, "tone_shmem_mapped", rx.shmem_handle, GAAP_TONE_DMA_BYTES);
 
     /* Step 4: APM_CMD_GRAPH_OPEN (520 B: WR_SH_MEM_EP -> PCM_CONVERTER -> I2S_SINK). */
     if (gspf_fsm_begin_open(&fsm, pkt, sizeof(pkt), &pkt_len) != GSPF_OK) {
@@ -2044,6 +2071,7 @@ static inline int gaap_play_tone(const struct gaap_ops *ops,
     rep.amp_enabled = 1u;
 
     /* Step 10: Pipelined 4-slot 20 ms streaming of pure-integer -24 dBFS 440 Hz tone. */
+    gaap_checkpoint(ops, "tone_stream_start", tone.total_frames, tone.freq_hz);
     stream_deadline_ms = ((dur_frames * 1000u) / GSPF_SAMPLE_RATE_48K) + 3000u;
     while (tone.rendered_frames < tone.total_frames || fsm.bufs_in_flight > 0u) {
         int made_progress = 0;
@@ -2122,7 +2150,7 @@ static inline int gaap_play_tone(const struct gaap_ops *ops,
                     rep.failed_step = GAAP_TONE_STEP_STREAM;
                     goto teardown;
                 }
-                pr = gat_poll(&st->transport, 32u);
+                pr = gat_poll(&st->transport, 64u);
                 if (pr < 0) {
                     st->glink_last_err = pr;
                     primary_rc = GAAP_E_GLINK;
@@ -2142,7 +2170,7 @@ static inline int gaap_play_tone(const struct gaap_ops *ops,
             made_progress = 1;
         }
 
-        pr = gat_poll(&st->transport, 32u);
+        pr = gat_poll(&st->transport, 64u);
         if (pr < 0) {
             st->glink_last_err = pr;
             primary_rc = GAAP_E_GLINK;
@@ -2273,6 +2301,9 @@ teardown:
 
     st->tone_active = 0u;
     rep.teardown_rc = td_rc;
+    gaap_checkpoint(ops, "tone_teardown",
+                    ((uint32_t)rep.amp_muted << 8) | (uint32_t)rep.graph_closed,
+                    ((uint32_t)rep.shmem_unmapped << 8) | (uint32_t)rep.dma_pinned);
     if (primary_rc != GAAP_OK) {
         rep.rc = primary_rc;
     } else if (td_rc != GAAP_OK) {
@@ -2524,10 +2555,22 @@ static inline size_t giulia_audio_adsp_format_spf(
     gspp_fmt_u64(&f, r ? r->rx_bytes : 0u);
     gspp_fmt_puts(&f, " rx_pkts=");
     gspp_fmt_u64(&f, r ? r->rx_pkts : 0u);
+    gspp_fmt_puts(&f, " rx_f=");
+    gspp_fmt_u64(&f, r ? r->rx_frames : 0u);
     gspp_fmt_puts(&f, " intents=");
     gspp_fmt_u64(&f, r ? r->remote_intents : 0u);
+    gspp_fmt_puts(&f, " imax=");
+    gspp_fmt_u64(&f, r ? r->max_intent_bytes : 0u);
     gspp_fmt_puts(&f, " terr=");
     gspp_fmt_i32(&f, r ? r->transport_err : 0);
+    gspp_fmt_puts(&f, " cmask=");
+    gspp_fmt_hex64(&f, r ? r->rx_cmd_mask : 0u);
+    gspp_fmt_puts(&f, " lcmd=");
+    gspp_fmt_u64(&f, r ? r->last_rx_cmd : 0u);
+    gspp_fmt_putc(&f, ':');
+    gspp_fmt_u64(&f, r ? r->last_rx_cid : 0u);
+    gspp_fmt_putc(&f, ':');
+    gspp_fmt_u64(&f, r ? r->last_rx_p2 : 0u);
     gspp_fmt_puts(&f, " tx=");
     gspp_fmt_u64(&f, r ? r->tx_head : 0u);
     gspp_fmt_putc(&f, '/');

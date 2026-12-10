@@ -64,7 +64,10 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertNotIn('kIODirectionOut', src)
         self.assertEqual(src.count('IOMemoryDescriptor::withPhysicalAddress('), 7)
         self.assertEqual(src.count('->map(kIOMapReadOnly | kIOMapInhibitCache)'), 4)
-        self.assertEqual(src.count('OSSafeReleaseNULL('), 21)
+        self.assertEqual(src.count('OSSafeReleaseNULL('), 22)
+        self.assertIn('givp_smmu_attach(&smmuIo, &smmuSpec, tblVa, &ctx->smmu)', src)
+        self.assertIn('givp_smmu_detach(&smmuIo, &ctx->smmu)', src)
+        self.assertIn('OSSafeReleaseNULL(ctx->smmu_tbl_mem)', src)
         for release_sym in ('smemMap', 'smemDesc', 'ipccMap', 'ipccDesc',
                             'hwlMap', 'hwlDesc', 'slot->map', 'slot->desc',
                             'fw->map', 'fw->desc'):

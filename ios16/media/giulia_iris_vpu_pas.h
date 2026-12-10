@@ -83,7 +83,55 @@ extern "C" {
 #define GIVP_PF_QCOM_TYPE_MASK          UINT32_C(0x07000000)
 #define GIVP_PF_QCOM_HASH               UINT32_C(0x02000000)
 #define GIVP_PF_QCOM_RELOCATABLE        UINT32_C(0x08000000)
-#define GIVP_MAX_DMA_PA_LIMIT           (UINT64_C(1) << 36)
+#define GIVP_MAX_DMA_PA_LIMIT           (UINT64_C(1) << 40)
+
+/* SM8650 apps_smmu@15000000 (QSMMU-v500) verified Ace 5 live geometry & SID 0x1940. */
+#define GIVP_APPS_SMMU_PHYS             UINT64_C(0x15000000)
+#define GIVP_APPS_SMMU_BYTES            UINT32_C(0x00100000)
+#define GIVP_SMMU_PA_LIMIT              (UINT64_C(1) << 36) /* IDR2.OAS=1 -> 36-bit PA */
+#define GIVP_SMMU_IDR0_EXPECTED         UINT32_C(0x4c017e6b)
+#define GIVP_SMMU_IDR1_EXPECTED         UINT32_C(0x60000047)
+#define GIVP_SMMU_IDR2_EXPECTED         UINT32_C(0x00005111)
+#define GIVP_SMMU_NUM_SMR               UINT32_C(107)
+#define GIVP_SMMU_NUM_CB                UINT32_C(71)
+#define GIVP_SMMU_CB_BASE               UINT32_C(0x80000)
+#define GIVP_SMMU_CB_STRIDE             UINT32_C(0x1000)
+#define GIVP_SMMU_TABLES_BYTES          UINT32_C(0x4000)
+#define GIVP_SMMU_HFI_QTBL_IOVA         UINT32_C(0x25800000)
+#define GIVP_SMMU_HFI_SFR_IOVA          UINT32_C(0x25820000)
+#define GIVP_SMMU_ASID_BASE             UINT32_C(0x5600)
+#define GIVP_SMMU_SMR_VALID_BIT         UINT32_C(0x80000000)
+#define GIVP_SMMU_S2CR_FAULT            UINT32_C(0x00020000)
+#define GIVP_SMMU_S2CR_TRANS_PRIV       UINT32_C(0x02000000)
+#define GIVP_SMMU_CBAR_S1_BYPASS_S2     UINT32_C(0x0001f300)
+#define GIVP_SMMU_CBA2R_VA64            UINT32_C(0x00000001)
+#define GIVP_SMMU_TCR2_36BIT_AS16       UINT32_C(0x00038011)
+#define GIVP_SMMU_TCR2_TBI_MASK         UINT32_C(0x00000060)
+#define GIVP_SMMU_TCR_32BIT_4K_COH      UINT32_C(0x00803520)
+#define GIVP_SMMU_MAIR0_NC_WB           UINT32_C(0x0000ff44)
+#define GIVP_SMMU_SCTLR_ENABLE          UINT32_C(0x00001127)
+#define GIVP_SMMU_SCTLR_ASIDPNE_BIT     UINT32_C(0x00001000)
+#define GIVP_SMMU_FSR_CLEAR_ALL         UINT32_C(0xffffffff)
+#define GIVP_SMMU_FSR_FAULT_MASK        UINT32_C(0xc00001fe)
+#define GIVP_SMMU_PTE_TABLE_ATTRS       ((UINT64_C(1) << 63) | UINT64_C(0x3))
+#define GIVP_SMMU_PTE_L3_NC_ATTRS       ((UINT64_C(3) << 53) | UINT64_C(0xe63))
+#define GIVP_SMMU_PTE_L3_WB_ATTRS       ((UINT64_C(3) << 53) | UINT64_C(0xf67))
+
+/* Fine-grained step markers for live diagnostic tracing. */
+#define GIVP_STEP_NONE                  UINT32_C(0)
+#define GIVP_STEP_VALIDATE              UINT32_C(1)
+#define GIVP_STEP_PAS_PROBE             UINT32_C(2)
+#define GIVP_STEP_MDT_ALLOC             UINT32_C(3)
+#define GIVP_STEP_INIT_IMAGE            UINT32_C(4)
+#define GIVP_STEP_MEM_SETUP             UINT32_C(5)
+#define GIVP_STEP_SEG_COPY              UINT32_C(6)
+#define GIVP_STEP_AUTH_RESET            UINT32_C(7)
+#define GIVP_STEP_HFI_QUEUES            UINT32_C(8)
+#define GIVP_STEP_HFI_BOOT              UINT32_C(9)
+#define GIVP_STEP_HFI_SYS_INIT          UINT32_C(10)
+#define GIVP_STEP_HFI_IMG_VER           UINT32_C(11)
+#define GIVP_STEP_HFI_PC_PREP           UINT32_C(12)
+#define GIVP_STEP_PAS_SHUTDOWN          UINT32_C(13)
 
 /* SMC64 SiP PIL calls (Qualcomm SM8650 TZ). */
 #define GIVP_SMC_INFO_AVAIL_FAST        UINT32_C(0xc2000601)
@@ -419,6 +467,7 @@ struct givp_state {
     uint64_t copied_bytes;
     uint64_t zeroed_bytes;
     uint64_t last_secure_result;
+    uint64_t fail_scm_x[4];
     uint32_t phase;
     uint32_t result;
     uint32_t pas_supported;
@@ -446,7 +495,7 @@ struct givp_state {
     uint32_t last_hfi_pkt_type;
     uint32_t overlap_region_idx;
     int32_t backend_rc;
-    uint32_t reserved_pad;
+    uint32_t pas_step;
     char fw_image_version[GIVP_FW_VERSION_STR_MAX];
 };
 
@@ -1120,6 +1169,14 @@ static inline int givp_ops_valid(const struct givp_ops *ops)
             && ops->mmio_write32) ? 1 : 0;
 }
 
+static inline void givp_record_scm_failure(struct givp_state *st)
+{
+    st->fail_scm_x[0] = st->scm.last_output.x[0];
+    st->fail_scm_x[1] = st->scm.last_output.x[1];
+    st->fail_scm_x[2] = st->scm.last_output.x[2];
+    st->fail_scm_x[3] = st->scm.last_output.x[3];
+}
+
 /* Cleanly shut down PAS 9 if MEM_SETUP or AUTH_AND_RESET was performed, release
  * MDT DMA allocation and hardware votes. Quarantines state if PAS_SHUTDOWN fails. */
 static inline int givp_pas_shutdown(const struct givp_ops *ops, struct givp_state *st)
@@ -1351,6 +1408,7 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
     }
 
     /* Step 1: Cryptographic & ELF32 validation + carveout disjointness check. */
+    st->pas_step = GIVP_STEP_VALIDATE;
     rc = givp_validate_pack(pack_data, pack_bytes, expected_pack_sha256,
                             policy, &plan, &st->overlap_region_idx);
     if (rc != GIVP_OK) {
@@ -1361,14 +1419,17 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
     st->phase = GIVP_PHASE_VALIDATED;
 
     /* Step 2: Prerequisite check + PAS_IS_SUPPORTED(9). */
+    st->pas_step = GIVP_STEP_PAS_PROBE;
     rc = givp_pas_probe(ops, st);
     if (rc != GIVP_OK) {
+        givp_record_scm_failure(st);
         st->phase = GIVP_PHASE_FAILED;
         st->result = (uint32_t)rc;
         return rc;
     }
 
     /* Step 3: Allocate page-isolated DMA buffer for compact MDT (5,564 B on Ace 5). */
+    st->pas_step = GIVP_STEP_MDT_ALLOC;
     mdt_pa = 0u;
     rc = ops->mdt_alloc(ops->cookie, plan.pack + plan.mdt_offset,
                         (size_t)plan.mdt_bytes, &mdt_pa);
@@ -1425,19 +1486,27 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
     }
 
     /* Step 5: PAS_INIT_IMAGE(9, mdt_pa). */
+    st->pas_step = GIVP_STEP_INIT_IMAGE;
     rc = givp_scm_exchange(ops, st,
                            GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_INIT_IMAGE,
                            GIVP_SCM_INFO_INIT_IMAGE,
                            (uint64_t)GIVP_PAS_ID_IRIS_VPU, mdt_pa, 0u);
     if (rc != GIVP_OK || st->last_secure_result != 0u) {
+        uint64_t saved_sec;
+        saved_sec = st->last_secure_result;
+        givp_record_scm_failure(st);
         rc = (rc != GIVP_OK) ? rc : GIVP_ERR_SCM_SECURE;
         (void)givp_pas_shutdown(ops, st);
+        if (saved_sec != 0u) {
+            st->last_secure_result = saved_sec;
+        }
         st->phase = GIVP_PHASE_FAILED;
         st->result = (uint32_t)rc;
         return rc;
     }
 
     /* Step 6: PAS_MEM_SETUP(9, 0x9bb00000, 0x800000). */
+    st->pas_step = GIVP_STEP_MEM_SETUP;
     rc = givp_scm_exchange(ops, st,
                            GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_MEM_SETUP,
                            GIVP_SCM_INFO_MEM_SETUP,
@@ -1445,8 +1514,14 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
                            plan.carveout_phys,
                            (uint64_t)plan.carveout_bytes);
     if (rc != GIVP_OK || st->last_secure_result != 0u) {
+        uint64_t saved_sec;
+        saved_sec = st->last_secure_result;
+        givp_record_scm_failure(st);
         rc = (rc != GIVP_OK) ? rc : GIVP_ERR_SCM_SECURE;
         (void)givp_pas_shutdown(ops, st);
+        if (saved_sec != 0u) {
+            st->last_secure_result = saved_sec;
+        }
         st->phase = GIVP_PHASE_FAILED;
         st->result = (uint32_t)rc;
         return rc;
@@ -1455,6 +1530,7 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
     st->phase = GIVP_PHASE_MEM_SETUP;
 
     /* Step 7: <= 2 MiB chunked WC copy + BSS zero + dc cvac cache clean. */
+    st->pas_step = GIVP_STEP_SEG_COPY;
     rc = givp_load_segments_chunked(ops, &plan, st);
     if (rc != GIVP_OK) {
         (void)givp_pas_shutdown(ops, st);
@@ -1465,14 +1541,21 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
     st->phase = GIVP_PHASE_SEG_LOADED;
 
     /* Step 8: PAS_AUTH_AND_RESET(9). */
+    st->pas_step = GIVP_STEP_AUTH_RESET;
     st->auth_attempted = 1u;
     rc = givp_scm_exchange(ops, st,
                            GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_AUTH_AND_RESET,
                            GIVP_SCM_INFO_ONE_VAL,
                            (uint64_t)GIVP_PAS_ID_IRIS_VPU, 0u, 0u);
     if (rc != GIVP_OK || st->last_secure_result != 0u) {
+        uint64_t saved_sec;
+        saved_sec = st->last_secure_result;
+        givp_record_scm_failure(st);
         rc = (rc != GIVP_OK) ? rc : GIVP_ERR_SCM_SECURE;
         (void)givp_pas_shutdown(ops, st);
+        if (saved_sec != 0u) {
+            st->last_secure_result = saved_sec;
+        }
         st->phase = GIVP_PHASE_FAILED;
         st->result = (uint32_t)rc;
         return rc;
@@ -1515,6 +1598,7 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
     if (!givp_ops_valid(ops) || !ring || !st) {
         return GIVP_ERR_ARG;
     }
+    st->pas_step = GIVP_STEP_HFI_QUEUES;
     if (!ring->qtbl_va
         || ring->queue_bytes < GIVP_HFI_MIN_QUEUE_BYTES
         || ring->queue_bytes > GIVP_HFI_MAX_QUEUE_BYTES
@@ -1805,6 +1889,7 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
     if (!st->vpu_running) {
         return GIVP_ERR_STATE;
     }
+    st->pas_step = GIVP_STEP_HFI_BOOT;
     if (max_polls == 0u) {
         max_polls = GIVP_DEFAULT_BOOT_POLLS;
     }
@@ -1916,6 +2001,7 @@ static inline int givp_hfi_sys_init(const struct givp_ops *ops,
     if (!st->hfi_ready) {
         return GIVP_ERR_STATE;
     }
+    st->pas_step = GIVP_STEP_HFI_SYS_INIT;
     if (max_polls == 0u) {
         max_polls = GIVP_DEFAULT_HFI_POLLS;
     }
@@ -2480,6 +2566,600 @@ static inline size_t giulia_iris_vpu_format_status(const struct givp_state *st,
     givp_fmt_str(buf, cap, &pos, (st->fw_image_version[0] != '\0') ? st->fw_image_version : "-");
     buf[pos] = '\0';
     return pos;
+}
+
+/* ==========================================================================
+ * 10. SM8650 apps_smmu@15000000 Stage-1 4 KiB 3-Level LPAE Mapper (SID 0x1940)
+ * ==========================================================================
+ * Mirrors the exact live-verified Ace 5 QSMMU-v500 (apps_smmu@15000000)
+ * register geometry, bank allocation, and Gunyah-safe teardown order proven
+ * by giulia_wifi_smmu.h (never writes CBAR=0 on release; faults owned S2CR
+ * before disabling SCTLR and invalidating TLB by ASID; restores SMR before
+ * S2CR). Maps 32-bit Iris non_secure_cb IOVAs [0x25800000..0x25a00000) to
+ * 36-bit XNU DRAM physical pages using 3-level 4 KiB LPAE tables (L1->L2->L3).
+ */
+
+enum givp_smmu_result {
+    GIVP_SMMU_OK             = 0,
+    GIVP_SMMU_ERR_ARG        = 1,
+    GIVP_SMMU_ERR_NOT_QUIES  = 2,
+    GIVP_SMMU_ERR_GEOMETRY   = 3,
+    GIVP_SMMU_ERR_SHARED_SID = 4,
+    GIVP_SMMU_ERR_NO_SLOT    = 5,
+    GIVP_SMMU_ERR_NO_CB      = 6,
+    GIVP_SMMU_ERR_BUSY       = 7,
+    GIVP_SMMU_ERR_WRITE      = 8,
+    GIVP_SMMU_ERR_TLB_TMO    = 9,
+    GIVP_SMMU_ERR_RESTORE    = 10
+};
+
+struct givp_smmu_io {
+    void *cookie;
+    uint32_t (*read32)(void *cookie, uint32_t offset);
+    void (*write32)(void *cookie, uint32_t offset, uint32_t value);
+    int (*delay_us)(void *cookie, uint32_t usec);
+    int (*quiescent)(void *cookie);
+    int (*clean)(void *cookie, const void *va, size_t bytes);
+};
+
+struct givp_smmu_map_spec {
+    uint64_t table_pa;
+    uint64_t qtbl_pa;
+    uint64_t sfr_pa;
+    uint32_t qtbl_iova;
+    uint32_t qtbl_bytes;
+    uint32_t sfr_iova;
+    uint32_t sfr_bytes;
+    uint32_t sid;
+    uint32_t use_wb_pte;
+};
+
+struct givp_smmu_state {
+    uint64_t table_pa;
+    uint64_t qtbl_pa;
+    uint64_t sfr_pa;
+    uint64_t fault_far;
+    uint32_t idr0;
+    uint32_t idr1;
+    uint32_t idr2;
+    uint32_t sid;
+    uint32_t cb;
+    uint32_t slot;
+    uint32_t asid;
+    uint32_t qtbl_iova;
+    uint32_t qtbl_bytes;
+    uint32_t sfr_iova;
+    uint32_t sfr_bytes;
+    uint32_t old_smr;
+    uint32_t old_s2cr;
+    uint32_t old_cbar;
+    uint32_t old_cba2r;
+    uint32_t old_sctlr;
+    uint32_t check_offset;
+    uint32_t check_expected;
+    uint32_t check_value;
+    uint32_t fault_fsr_init;
+    uint32_t fault_fsr;
+    uint32_t fault_fsynr0;
+    uint32_t fault_fsynr1;
+    uint32_t smmu_writes;
+    uint32_t probed;
+    uint32_t changed;
+    uint32_t active;
+    uint32_t restored;
+    uint32_t quarantined;
+    uint32_t error;
+};
+
+static inline uint32_t givp_smmu_cb_off(uint32_t cb)
+{
+    return GIVP_SMMU_CB_BASE + cb * GIVP_SMMU_CB_STRIDE;
+}
+
+static inline uint32_t givp_smmu_r(const struct givp_smmu_io *io, uint32_t off)
+{
+    return io->read32(io->cookie, off);
+}
+
+static inline void givp_smmu_w(const struct givp_smmu_io *io, struct givp_smmu_state *st,
+                               uint32_t off, uint32_t val)
+{
+    io->write32(io->cookie, off, val);
+    ++st->smmu_writes;
+}
+
+static inline int givp_smmu_smr_matches(uint32_t smr, uint32_t sid)
+{
+    uint32_t mask;
+
+    if ((smr & GIVP_SMMU_SMR_VALID_BIT) == 0u) {
+        return 0;
+    }
+    mask = (smr >> 16u) & UINT32_C(0x7fff);
+    return (((smr ^ sid) & (~mask) & UINT32_C(0x7fff)) == 0u) ? 1 : 0;
+}
+
+static inline int givp_smmu_tlb_sync(const struct givp_smmu_io *io,
+                                     struct givp_smmu_state *st,
+                                     uint32_t cb, uint32_t asid)
+{
+    uint32_t base;
+    uint32_t i;
+
+    base = givp_smmu_cb_off(cb);
+    givp_smmu_w(io, st, base + UINT32_C(0x610), asid);
+    givp_smmu_w(io, st, base + UINT32_C(0x7f0), 0u);
+    for (i = 0u; i < UINT32_C(1000); ++i) {
+        uint32_t v;
+        v = givp_smmu_r(io, base + UINT32_C(0x7f4));
+        if (v == UINT32_C(0xffffffff)) {
+            return 0;
+        }
+        if ((v & 1u) == 0u) {
+            return 1;
+        }
+        if (io->delay_us(io->cookie, 10u) != 0) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static inline int givp_smmu_expect_mask(const struct givp_smmu_io *io,
+                                        struct givp_smmu_state *st,
+                                        uint32_t off, uint32_t expected, uint32_t mask)
+{
+    st->check_offset = off;
+    st->check_expected = expected;
+    st->check_value = givp_smmu_r(io, off);
+    return ((st->check_value & mask) == (expected & mask)) ? 1 : 0;
+}
+
+static inline void givp_smmu_snapshot_fault(const struct givp_smmu_io *io,
+                                            struct givp_smmu_state *st)
+{
+    uint32_t base;
+    uint32_t far_lo;
+    uint32_t far_hi;
+
+    if (!io || !io->read32 || !st || !st->probed || st->cb >= GIVP_SMMU_NUM_CB) {
+        return;
+    }
+    base = givp_smmu_cb_off(st->cb);
+    st->fault_fsr    = givp_smmu_r(io, base + UINT32_C(0x58));
+    far_lo           = givp_smmu_r(io, base + UINT32_C(0x60));
+    far_hi           = givp_smmu_r(io, base + UINT32_C(0x64));
+    st->fault_far    = ((uint64_t)far_hi << 32u) | (uint64_t)far_lo;
+    st->fault_fsynr0 = givp_smmu_r(io, base + UINT32_C(0x68));
+    st->fault_fsynr1 = givp_smmu_r(io, base + UINT32_C(0x6c));
+}
+
+/* Strictly read-only apps_smmu@15000000 audit for Iris SID 0x1940 (zero writes). */
+static inline int givp_smmu_probe_ro(const struct givp_smmu_io *io,
+                                     uint32_t sid,
+                                     struct givp_smmu_state *st)
+{
+    uint8_t used[GIVP_SMMU_NUM_CB];
+    uint32_t slot;
+    uint32_t free_slot;
+    uint32_t matches;
+    uint32_t cb;
+    uint32_t asid;
+    uint32_t i;
+
+    if (!io || !io->read32 || !st || (sid & ~UINT32_C(0x7fff)) != 0u) {
+        return GIVP_SMMU_ERR_ARG;
+    }
+    givp_memzero(st, sizeof(*st));
+    givp_memzero(used, sizeof(used));
+    st->sid = sid;
+    st->cb = GIVP_SMMU_NUM_CB;
+    st->slot = GIVP_SMMU_NUM_SMR;
+
+    st->idr0 = givp_smmu_r(io, UINT32_C(0x20));
+    st->idr1 = givp_smmu_r(io, UINT32_C(0x24));
+    st->idr2 = givp_smmu_r(io, UINT32_C(0x28));
+    if (st->idr0 != GIVP_SMMU_IDR0_EXPECTED
+        || st->idr1 != GIVP_SMMU_IDR1_EXPECTED
+        || st->idr2 != GIVP_SMMU_IDR2_EXPECTED) {
+        st->error = GIVP_SMMU_ERR_GEOMETRY;
+        return GIVP_SMMU_ERR_GEOMETRY;
+    }
+
+    slot = GIVP_SMMU_NUM_SMR;
+    free_slot = GIVP_SMMU_NUM_SMR;
+    matches = 0u;
+    for (i = 0u; i < GIVP_SMMU_NUM_SMR; ++i) {
+        uint32_t m;
+        uint32_t route;
+
+        m = givp_smmu_r(io, UINT32_C(0x800) + i * 4u);
+        route = givp_smmu_r(io, UINT32_C(0xc00) + i * 4u);
+        if (m == UINT32_C(0xffffffff) || route == UINT32_C(0xffffffff)) {
+            st->error = GIVP_SMMU_ERR_GEOMETRY;
+            return GIVP_SMMU_ERR_GEOMETRY;
+        }
+        if ((m & GIVP_SMMU_SMR_VALID_BIT) == 0u) {
+            if (free_slot == GIVP_SMMU_NUM_SMR) {
+                free_slot = i;
+            }
+            continue;
+        }
+        if (((route >> 16u) & 3u) == 0u && (route & UINT32_C(0xff)) < GIVP_SMMU_NUM_CB) {
+            used[route & UINT32_C(0xff)] = 1u;
+        }
+        if (givp_smmu_smr_matches(m, sid)) {
+            uint32_t mask;
+            mask = (m >> 16u) & UINT32_C(0x7fff);
+            if (mask != 0u) {
+                st->error = GIVP_SMMU_ERR_SHARED_SID;
+                return GIVP_SMMU_ERR_SHARED_SID;
+            }
+            slot = i;
+            ++matches;
+        }
+    }
+    if (matches > 1u) {
+        st->error = GIVP_SMMU_ERR_SHARED_SID;
+        return GIVP_SMMU_ERR_SHARED_SID;
+    }
+    if (slot == GIVP_SMMU_NUM_SMR) {
+        slot = free_slot;
+    }
+    if (slot == GIVP_SMMU_NUM_SMR) {
+        st->error = GIVP_SMMU_ERR_NO_SLOT;
+        return GIVP_SMMU_ERR_NO_SLOT;
+    }
+
+    /* Scan CB68 down to CB8 first (avoiding firmware CB0..CB7, Wi-Fi preferred
+     * CB69, and XNU UFS CB70); fall back to CB69 only if CB8..CB68 are full. */
+    cb = GIVP_SMMU_NUM_CB;
+    for (i = UINT32_C(69); i > UINT32_C(8); --i) {
+        uint32_t cand;
+        uint32_t ctl;
+
+        cand = i - 1u;
+        ctl = givp_smmu_r(io, givp_smmu_cb_off(cand));
+        if (!used[cand] && ctl != UINT32_C(0xffffffff) && (ctl & 1u) == 0u) {
+            cb = cand;
+            break;
+        }
+    }
+    if (cb == GIVP_SMMU_NUM_CB) {
+        uint32_t ctl69;
+        ctl69 = givp_smmu_r(io, givp_smmu_cb_off(UINT32_C(69)));
+        if (!used[69] && ctl69 != UINT32_C(0xffffffff) && (ctl69 & 1u) == 0u) {
+            cb = UINT32_C(69);
+        }
+    }
+    if (cb == GIVP_SMMU_NUM_CB) {
+        st->error = GIVP_SMMU_ERR_NO_CB;
+        return GIVP_SMMU_ERR_NO_CB;
+    }
+
+    asid = GIVP_SMMU_ASID_BASE + cb;
+    for (i = 0u; i < GIVP_SMMU_NUM_CB; ++i) {
+        uint32_t base_i;
+        uint32_t ctl_i;
+
+        base_i = givp_smmu_cb_off(i);
+        ctl_i = givp_smmu_r(io, base_i);
+        if (ctl_i != UINT32_C(0xffffffff) && (ctl_i & 1u) != 0u) {
+            if ((givp_smmu_r(io, base_i + UINT32_C(0x24)) >> 16u) == asid
+                || (givp_smmu_r(io, base_i + UINT32_C(0x2c)) >> 16u) == asid) {
+                st->error = GIVP_SMMU_ERR_BUSY;
+                return GIVP_SMMU_ERR_BUSY;
+            }
+        }
+    }
+
+    st->slot = slot;
+    st->cb = cb;
+    st->asid = asid;
+    st->old_smr = givp_smmu_r(io, UINT32_C(0x800) + slot * 4u);
+    st->old_s2cr = givp_smmu_r(io, UINT32_C(0xc00) + slot * 4u);
+    st->old_cbar = givp_smmu_r(io, UINT32_C(0x1000) + cb * 4u);
+    st->old_cba2r = givp_smmu_r(io, UINT32_C(0x1800) + cb * 4u);
+    st->old_sctlr = givp_smmu_r(io, givp_smmu_cb_off(cb));
+    if (st->old_cbar == UINT32_C(0xffffffff)
+        || st->old_cba2r == UINT32_C(0xffffffff)
+        || st->old_sctlr == UINT32_C(0xffffffff)) {
+        st->error = GIVP_SMMU_ERR_GEOMETRY;
+        return GIVP_SMMU_ERR_GEOMETRY;
+    }
+    st->probed = 1u;
+    return GIVP_SMMU_OK;
+}
+
+/* Populate 3-level 4 KiB LPAE Stage-1 page tables (L1 + L2 + L3 inside 16 KiB). */
+static inline int givp_smmu_build_tables(const struct givp_smmu_map_spec *spec,
+                                         uint64_t *tables)
+{
+    uint64_t pte_attrs;
+    uint32_t l1_idx;
+    uint32_t l2_idx;
+    uint32_t qtbl_pages;
+    uint32_t sfr_pages;
+    uint32_t qtbl_l3_base;
+    uint32_t sfr_l3_base;
+    uint32_t i;
+
+    if (!spec || !tables || ((uintptr_t)tables & 7u) != 0u
+        || spec->table_pa == 0u || (spec->table_pa & UINT64_C(0x3fff)) != 0u
+        || spec->table_pa > GIVP_SMMU_PA_LIMIT - (uint64_t)GIVP_SMMU_TABLES_BYTES
+        || spec->qtbl_pa == 0u || (spec->qtbl_pa & UINT64_C(0xfff)) != 0u
+        || spec->qtbl_bytes == 0u || (spec->qtbl_bytes & UINT32_C(0xfff)) != 0u
+        || spec->qtbl_bytes > UINT32_C(0x00100000)
+        || spec->qtbl_pa > GIVP_SMMU_PA_LIMIT - (uint64_t)spec->qtbl_bytes
+        || (spec->qtbl_iova & UINT32_C(0xfff)) != 0u
+        || spec->qtbl_iova < GIVP_SMMU_NONSEC_IOVA_START
+        || (uint64_t)spec->qtbl_iova + (uint64_t)spec->qtbl_bytes > (uint64_t)GIVP_SMMU_NONSEC_IOVA_END) {
+        return GIVP_SMMU_ERR_ARG;
+    }
+    if ((spec->qtbl_iova >> 21u) != ((spec->qtbl_iova + spec->qtbl_bytes - 1u) >> 21u)) {
+        return GIVP_SMMU_ERR_ARG;
+    }
+    if (givp_ranges_overlap(spec->table_pa, (uint64_t)GIVP_SMMU_TABLES_BYTES,
+                            spec->qtbl_pa, (uint64_t)spec->qtbl_bytes)) {
+        return GIVP_SMMU_ERR_ARG;
+    }
+
+    sfr_pages = 0u;
+    sfr_l3_base = 0u;
+    if (spec->sfr_bytes != 0u) {
+        if (spec->sfr_pa == 0u || (spec->sfr_pa & UINT64_C(0xfff)) != 0u
+            || (spec->sfr_bytes & UINT32_C(0xfff)) != 0u
+            || spec->sfr_bytes > UINT32_C(0x00010000)
+            || spec->sfr_pa > GIVP_SMMU_PA_LIMIT - (uint64_t)spec->sfr_bytes
+            || (spec->sfr_iova & UINT32_C(0xfff)) != 0u
+            || spec->sfr_iova < GIVP_SMMU_NONSEC_IOVA_START
+            || (uint64_t)spec->sfr_iova + (uint64_t)spec->sfr_bytes > (uint64_t)GIVP_SMMU_NONSEC_IOVA_END
+            || (spec->sfr_iova >> 21u) != (spec->qtbl_iova >> 21u)
+            || (spec->sfr_iova >> 21u) != ((spec->sfr_iova + spec->sfr_bytes - 1u) >> 21u)
+            || givp_ranges_overlap((uint64_t)spec->qtbl_iova, (uint64_t)spec->qtbl_bytes,
+                                   (uint64_t)spec->sfr_iova, (uint64_t)spec->sfr_bytes)
+            || givp_ranges_overlap(spec->table_pa, (uint64_t)GIVP_SMMU_TABLES_BYTES,
+                                   spec->sfr_pa, (uint64_t)spec->sfr_bytes)
+            || givp_ranges_overlap(spec->qtbl_pa, (uint64_t)spec->qtbl_bytes,
+                                   spec->sfr_pa, (uint64_t)spec->sfr_bytes)) {
+            return GIVP_SMMU_ERR_ARG;
+        }
+        sfr_pages = spec->sfr_bytes / GIVP_PAGE_BYTES;
+        sfr_l3_base = (spec->sfr_iova >> 12u) & UINT32_C(0x1ff);
+    }
+
+    for (i = 0u; i < GIVP_SMMU_TABLES_BYTES / 8u; ++i) {
+        tables[i] = 0u;
+    }
+
+    l1_idx = (spec->qtbl_iova >> 30u) & 3u;
+    l2_idx = (spec->qtbl_iova >> 21u) & UINT32_C(0x1ff);
+    tables[l1_idx] = (spec->table_pa + UINT64_C(0x1000)) | GIVP_SMMU_PTE_TABLE_ATTRS;
+    tables[512u + l2_idx] = (spec->table_pa + UINT64_C(0x2000)) | GIVP_SMMU_PTE_TABLE_ATTRS;
+
+    pte_attrs = spec->use_wb_pte ? GIVP_SMMU_PTE_L3_WB_ATTRS : GIVP_SMMU_PTE_L3_NC_ATTRS;
+    qtbl_pages = spec->qtbl_bytes / GIVP_PAGE_BYTES;
+    qtbl_l3_base = (spec->qtbl_iova >> 12u) & UINT32_C(0x1ff);
+    for (i = 0u; i < qtbl_pages; ++i) {
+        tables[1024u + qtbl_l3_base + i] =
+            (spec->qtbl_pa + (uint64_t)i * (uint64_t)GIVP_PAGE_BYTES) | pte_attrs;
+    }
+    for (i = 0u; i < sfr_pages; ++i) {
+        tables[1024u + sfr_l3_base + i] =
+            (spec->sfr_pa + (uint64_t)i * (uint64_t)GIVP_PAGE_BYTES) | pte_attrs;
+    }
+    return GIVP_SMMU_OK;
+}
+
+static inline int givp_smmu_verify_live(const struct givp_smmu_io *io,
+                                        struct givp_smmu_state *st)
+{
+    uint32_t base;
+    uint32_t expected_smr;
+    uint64_t ttbr0;
+
+    if (!io || !io->read32 || !st || !st->active || st->quarantined) {
+        return 0;
+    }
+    base = givp_smmu_cb_off(st->cb);
+    expected_smr = ((st->old_smr & GIVP_SMMU_SMR_VALID_BIT) != 0u)
+        ? st->old_smr
+        : (GIVP_SMMU_SMR_VALID_BIT | (st->sid & UINT32_C(0x7fff)));
+    ttbr0 = st->table_pa | ((uint64_t)st->asid << 48u);
+
+    return givp_smmu_expect_mask(io, st, UINT32_C(0x800) + st->slot * 4u,
+                                 expected_smr, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, UINT32_C(0xc00) + st->slot * 4u,
+                                 GIVP_SMMU_S2CR_TRANS_PRIV | st->cb, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, UINT32_C(0x1000) + st->cb * 4u,
+                                 GIVP_SMMU_CBAR_S1_BYPASS_S2, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, UINT32_C(0x1800) + st->cb * 4u,
+                                 GIVP_SMMU_CBA2R_VA64, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base,
+                                 GIVP_SMMU_SCTLR_ENABLE, ~GIVP_SMMU_SCTLR_ASIDPNE_BIT)
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x10),
+                                 GIVP_SMMU_TCR2_36BIT_AS16, ~GIVP_SMMU_TCR2_TBI_MASK)
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x30),
+                                 GIVP_SMMU_TCR_32BIT_4K_COH, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x38),
+                                 GIVP_SMMU_MAIR0_NC_WB, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x3c),
+                                 0u, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x28),
+                                 0u, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x2c),
+                                 st->asid << 16u, UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x20),
+                                 (uint32_t)(ttbr0 & UINT64_C(0xffffffff)), UINT32_C(0xffffffff))
+        && givp_smmu_expect_mask(io, st, base + UINT32_C(0x24),
+                                 (uint32_t)(ttbr0 >> 32u), UINT32_C(0xffffffff));
+}
+
+/* Safe Gunyah-compatible teardown: fault owned S2CR -> SCTLR=0 -> TLB sync ->
+ * restore SMR then S2CR (never writes CBAR=0 on mediated apps_smmu). */
+static inline int givp_smmu_detach(const struct givp_smmu_io *io,
+                                   struct givp_smmu_state *st)
+{
+    uint32_t cur_smr;
+    uint32_t cur_s2cr;
+    uint32_t owned_smr;
+    uint32_t base;
+
+    if (!io || !io->read32 || !io->write32 || !io->delay_us || !io->quiescent || !st) {
+        return GIVP_SMMU_ERR_ARG;
+    }
+    if (!st->changed) {
+        return GIVP_SMMU_OK;
+    }
+    if (st->active) {
+        givp_smmu_snapshot_fault(io, st);
+    }
+    if (io->quiescent(io->cookie) != 1) {
+        st->quarantined = 1u;
+        st->error = GIVP_SMMU_ERR_NOT_QUIES;
+        return GIVP_SMMU_ERR_NOT_QUIES;
+    }
+
+    owned_smr = GIVP_SMMU_SMR_VALID_BIT | (st->sid & UINT32_C(0x7fff));
+    cur_smr = givp_smmu_r(io, UINT32_C(0x800) + st->slot * 4u);
+    cur_s2cr = givp_smmu_r(io, UINT32_C(0xc00) + st->slot * 4u);
+    if ((cur_smr != st->old_smr && cur_smr != owned_smr)
+        || (cur_s2cr != st->old_s2cr
+            && cur_s2cr != (GIVP_SMMU_S2CR_TRANS_PRIV | st->cb)
+            && cur_s2cr != GIVP_SMMU_S2CR_FAULT)) {
+        st->quarantined = 1u;
+        st->error = GIVP_SMMU_ERR_BUSY;
+        return GIVP_SMMU_ERR_BUSY;
+    }
+
+    base = givp_smmu_cb_off(st->cb);
+    givp_smmu_w(io, st, UINT32_C(0xc00) + st->slot * 4u, GIVP_SMMU_S2CR_FAULT);
+    if (givp_smmu_r(io, UINT32_C(0xc00) + st->slot * 4u) != GIVP_SMMU_S2CR_FAULT) {
+        st->quarantined = 1u;
+        st->error = GIVP_SMMU_ERR_RESTORE;
+        return GIVP_SMMU_ERR_RESTORE;
+    }
+    givp_smmu_w(io, st, base, 0u);
+    if (givp_smmu_r(io, base) != 0u) {
+        st->quarantined = 1u;
+        st->error = GIVP_SMMU_ERR_RESTORE;
+        return GIVP_SMMU_ERR_RESTORE;
+    }
+    if (!givp_smmu_tlb_sync(io, st, st->cb, st->asid)) {
+        st->quarantined = 1u;
+        st->error = GIVP_SMMU_ERR_TLB_TMO;
+        return GIVP_SMMU_ERR_TLB_TMO;
+    }
+    /* Restore SMR first so an originally unused slot is invalidated before S2CR. */
+    givp_smmu_w(io, st, UINT32_C(0x800) + st->slot * 4u, st->old_smr);
+    givp_smmu_w(io, st, UINT32_C(0xc00) + st->slot * 4u, st->old_s2cr);
+    if (givp_smmu_r(io, UINT32_C(0x800) + st->slot * 4u) != st->old_smr
+        || givp_smmu_r(io, UINT32_C(0xc00) + st->slot * 4u) != st->old_s2cr
+        || givp_smmu_r(io, base) != 0u) {
+        st->quarantined = 1u;
+        st->error = GIVP_SMMU_ERR_RESTORE;
+        return GIVP_SMMU_ERR_RESTORE;
+    }
+
+    st->active = 0u;
+    st->changed = 0u;
+    st->restored = 1u;
+    st->quarantined = 0u;
+    return GIVP_SMMU_OK;
+}
+
+/* Probe, build 3-level 4 KiB LPAE tables, and attach SID 0x1940 on apps_smmu. */
+static inline int givp_smmu_attach(const struct givp_smmu_io *io,
+                                   const struct givp_smmu_map_spec *spec,
+                                   uint64_t *tables,
+                                   struct givp_smmu_state *st)
+{
+    uint32_t sid;
+    uint32_t base;
+    uint64_t ttbr0;
+    int rc;
+
+    if (!io || !io->read32 || !io->write32 || !io->delay_us
+        || !io->quiescent || !io->clean || !spec || !tables || !st) {
+        return GIVP_SMMU_ERR_ARG;
+    }
+    if (st->changed || st->quarantined) {
+        return GIVP_SMMU_ERR_BUSY;
+    }
+    if (io->quiescent(io->cookie) != 1) {
+        return GIVP_SMMU_ERR_NOT_QUIES;
+    }
+
+    sid = (spec->sid != 0u) ? spec->sid : GIVP_SMMU_NONSEC_SID;
+    rc = givp_smmu_probe_ro(io, sid, st);
+    if (rc != GIVP_SMMU_OK) {
+        return rc;
+    }
+
+    rc = givp_smmu_build_tables(spec, tables);
+    if (rc != GIVP_SMMU_OK) {
+        st->error = (uint32_t)rc;
+        return rc;
+    }
+    if (io->clean(io->cookie, tables, (size_t)GIVP_SMMU_TABLES_BYTES) != 0) {
+        st->error = GIVP_SMMU_ERR_WRITE;
+        return GIVP_SMMU_ERR_WRITE;
+    }
+
+    base = givp_smmu_cb_off(st->cb);
+    if (io->quiescent(io->cookie) != 1
+        || givp_smmu_r(io, UINT32_C(0x800) + st->slot * 4u) != st->old_smr
+        || givp_smmu_r(io, UINT32_C(0xc00) + st->slot * 4u) != st->old_s2cr
+        || givp_smmu_r(io, base) != st->old_sctlr) {
+        st->error = GIVP_SMMU_ERR_BUSY;
+        return GIVP_SMMU_ERR_BUSY;
+    }
+
+    st->table_pa = spec->table_pa;
+    st->qtbl_pa = spec->qtbl_pa;
+    st->sfr_pa = spec->sfr_pa;
+    st->qtbl_iova = spec->qtbl_iova;
+    st->qtbl_bytes = spec->qtbl_bytes;
+    st->sfr_iova = spec->sfr_iova;
+    st->sfr_bytes = spec->sfr_bytes;
+    st->changed = 1u;
+
+    ttbr0 = spec->table_pa | ((uint64_t)st->asid << 48u);
+    givp_smmu_w(io, st, base, 0u);
+    givp_smmu_w(io, st, UINT32_C(0x1800) + st->cb * 4u, GIVP_SMMU_CBA2R_VA64);
+    givp_smmu_w(io, st, UINT32_C(0x1000) + st->cb * 4u, GIVP_SMMU_CBAR_S1_BYPASS_S2);
+    givp_smmu_w(io, st, base + UINT32_C(0x10), GIVP_SMMU_TCR2_36BIT_AS16);
+    givp_smmu_w(io, st, base + UINT32_C(0x30), GIVP_SMMU_TCR_32BIT_4K_COH);
+    givp_smmu_w(io, st, base + UINT32_C(0x24), (uint32_t)(ttbr0 >> 32u));
+    givp_smmu_w(io, st, base + UINT32_C(0x20), (uint32_t)(ttbr0 & UINT64_C(0xffffffff)));
+    givp_smmu_w(io, st, base + UINT32_C(0x2c), st->asid << 16u);
+    givp_smmu_w(io, st, base + UINT32_C(0x28), 0u);
+    givp_smmu_w(io, st, base + UINT32_C(0x38), GIVP_SMMU_MAIR0_NC_WB);
+    givp_smmu_w(io, st, base + UINT32_C(0x3c), 0u);
+    givp_smmu_w(io, st, base + UINT32_C(0x58), GIVP_SMMU_FSR_CLEAR_ALL);
+    st->fault_fsr_init = givp_smmu_r(io, base + UINT32_C(0x58));
+    if (!givp_smmu_tlb_sync(io, st, st->cb, st->asid)) {
+        st->error = GIVP_SMMU_ERR_TLB_TMO;
+        (void)givp_smmu_detach(io, st);
+        return GIVP_SMMU_ERR_TLB_TMO;
+    }
+
+    givp_smmu_w(io, st, base, GIVP_SMMU_SCTLR_ENABLE);
+    /* Publish S2CR before SMR so a newly allocated slot can never bypass. */
+    givp_smmu_w(io, st, UINT32_C(0xc00) + st->slot * 4u,
+                GIVP_SMMU_S2CR_TRANS_PRIV | st->cb);
+    if ((st->old_smr & GIVP_SMMU_SMR_VALID_BIT) == 0u) {
+        givp_smmu_w(io, st, UINT32_C(0x800) + st->slot * 4u,
+                    GIVP_SMMU_SMR_VALID_BIT | (sid & UINT32_C(0x7fff)));
+    }
+
+    st->active = 1u;
+    if (!givp_smmu_verify_live(io, st)) {
+        st->error = GIVP_SMMU_ERR_WRITE;
+        (void)givp_smmu_detach(io, st);
+        return GIVP_SMMU_ERR_WRITE;
+    }
+    return GIVP_SMMU_OK;
 }
 
 #ifdef __cplusplus

@@ -13,9 +13,15 @@
  *     LE buffer/features queries, arms bidirectional QCA IBS (0xFE/0xFD/0xFC), and keeps session live.
  *   - bt.info:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
  *     runs live HCI version/BD_ADDR/LE buffer/LE 5.4 feature queries with IBS wake & telemetry.
- *   - bt.scan:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
- *     runs bounded 2000 ms passive BLE scan (LE_Scan_Type=0x00, zero RF TX) and reports devices.
- *   - bt.stop:   double opt-in (requires giulia_debug=1 AND giulia_bt>=2); cleanly quiesces
+ *   - bt.scan:     double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *     runs bounded 2000 ms legacy passive BLE scan (0x200B/0x200C, zero RF TX) and reports devices.
+ *   - bt.ext_scan: double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *     runs bounded 2000 ms BT 5.0/5.4 Extended Advertising passive scan (0x2041/0x2042, 1M+Coded PHY,
+ *     zero RF TX) with legacy/extended scan-API mutual-exclusion reset guard.
+ *   - bt.inquiry:  double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *     runs bounded Classic BR/EDR Inquiry (Write_Inquiry_Mode=2 EIR, HCI_Inquiry 0x0401 GIAC len=3)
+ *     parsing 0x02/0x22/0x2F EIR reports with clean 0x01 completion or 0x0402 cancel.
+ *   - bt.stop:     double opt-in (requires giulia_debug=1 AND giulia_bt>=2); cleanly quiesces
  *     WCN7850/GENI and restores BT_EN, GPIO 24..27 pinmux, and GCC SE6 vote/RCG2.
  *
  * All ARM64 MMIO uses strict non-writeback ldr/str inline asm for Gunyah EL2 ESR.ISV=1.
@@ -48,9 +54,11 @@ static struct {
     struct gbt_hw_bringup_state hw_br;
     struct gbt_fw_view fw_view;
     struct gbt_ble_scan_result scan;
+    struct gbt_bredr_inq_result inq;
     uint8_t nvm_buf[GBT_NVM_SCRATCH_CAP];
     unsigned pending, mode;
     unsigned running;
+    unsigned le_scan_api_mode;
     unsigned bt_en_write_armed;
     unsigned write_count;
     unsigned used_fallback_nvm;
@@ -427,11 +435,12 @@ static int gbt_start_resolve_nvm(void *ctx, const char *nvm_name,
 static const char *gbt_ble_addr_type_str(uint8_t t)
 {
     switch (t) {
-    case 0u: return "pub";
-    case 1u: return "rnd";
-    case 2u: return "rpa-pub";
-    case 3u: return "rpa-rnd";
-    default: return "unk";
+    case 0u:    return "pub";
+    case 1u:    return "rnd";
+    case 2u:    return "rpa-pub";
+    case 3u:    return "rpa-rnd";
+    case 0xffu: return "anon";
+    default:    return "unk";
     }
 }
 
@@ -445,6 +454,57 @@ static const char *gbt_ble_evt_type_str(uint8_t e)
     case 0x04u: return "SCAN_RSP";
     case 0x13u: return "EXT_IND";
     default:    return "ADV";
+    }
+}
+
+static const char *gbt_ble_phy_str(uint8_t phy)
+{
+    switch (phy) {
+    case 0u: return "none";
+    case 1u: return "1M";
+    case 2u: return "2M";
+    case 3u: return "Coded";
+    default: return "unk";
+    }
+}
+
+static const char *gbt_ble_ext_evt_str(uint16_t evt)
+{
+    if (evt & (uint16_t)GBT_BLE_EXT_EVT_LEGACY_BIT) {
+        switch (evt & 0x1fu) {
+        case 0x13u: return "LEG_ADV_IND";
+        case 0x10u: return "LEG_NONCONN";
+        case 0x12u: return "LEG_SCAN";
+        case 0x15u: return "LEG_DIR";
+        case 0x1bu: return "LEG_SCAN_RSP";
+        default:    return "LEG_ADV";
+        }
+    }
+    switch (evt & 0x0fu) {
+    case 0x00u: return "EXT_NONCONN";
+    case 0x01u: return "EXT_CONN";
+    case 0x02u: return "EXT_SCAN";
+    case 0x04u: return "EXT_DIR";
+    case 0x08u:
+    case 0x0au: return "EXT_SCAN_RSP";
+    default:    return "EXT_ADV";
+    }
+}
+
+static const char *gbt_bredr_cod_major_str(uint32_t cod)
+{
+    switch ((cod >> 8) & 0x1fu) {
+    case 0x01u: return "computer";
+    case 0x02u: return "phone";
+    case 0x03u: return "lan";
+    case 0x04u: return "audio-video";
+    case 0x05u: return "peripheral";
+    case 0x06u: return "imaging";
+    case 0x07u: return "wearable";
+    case 0x08u: return "toy";
+    case 0x09u: return "health";
+    case 0x1fu: return "uncat";
+    default:    return "misc";
     }
 }
 
@@ -623,10 +683,12 @@ probe_restore:
         if (hci_err == GBT_HCI_OK) {
             gbt_rt.running = 1u;
             gbt_rt.ibs.enabled = 1u;
+            gbt_rt.le_scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
             gbt_log_qca_summary("start", hci_err, 0, boot_ms);
             gbt_log_ibs_line("start");
         } else {
             gbt_ibs_reset(&gbt_rt.ibs, 0u);
+            gbt_rt.le_scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
             gbt_log_qca_summary("start_fail", hci_err, 0, boot_ms);
             gbt_hw_session_close();
             printf("GIULIA BT: start cleanup restored=1 writes=%u\n", gbt_rt.write_count);
@@ -636,13 +698,15 @@ probe_restore:
             printf("GIULIA BT: scan rejected not_running=1 (run bt.start first)\n");
             goto out;
         }
-        int serr = gbt_hci_ble_passive_scan(&gbt_hci_ops, 2000u, 500000u,
-                                            gbt_io_now_us, NULL, &gbt_rt.scan);
-        printf("GIULIA BT: scan err=%d ms=%u reports=%u unique=%u invalid=%u en=%u dis=%u rx_lost=%u\n",
-            serr, gbt_rt.scan.elapsed_ms, gbt_rt.scan.total_reports,
-            gbt_rt.scan.unique_count, gbt_rt.scan.invalid_events,
-            gbt_rt.scan.scan_enable_ok, gbt_rt.scan.scan_disable_ok,
-            gbt_rt.uart.rx_overflows);
+        int serr = gbt_hci_ble_passive_scan_ex(&gbt_hci_ops, 2000u, 500000u,
+                                               gbt_io_now_us, NULL,
+                                               &gbt_rt.le_scan_api_mode, &gbt_rt.scan);
+        printf("GIULIA BT: scan err=%d hci_st=0x%02x reset=%u ms=%u reports=%u unique=%u invalid=%u en=%u dis=%u rx_lost=%u\n",
+            serr, (unsigned)gbt_rt.scan.last_hci_status,
+            (unsigned)gbt_rt.scan.scan_api_reset_done, gbt_rt.scan.elapsed_ms,
+            gbt_rt.scan.total_reports, gbt_rt.scan.unique_count,
+            gbt_rt.scan.invalid_events, gbt_rt.scan.scan_enable_ok,
+            gbt_rt.scan.scan_disable_ok, gbt_rt.uart.rx_overflows);
         gbt_log_ibs_line("scan");
         for (unsigned i = 0u; i < gbt_rt.scan.unique_count; i++) {
             const struct gbt_ble_adv_dev *d = &gbt_rt.scan.devs[i];
@@ -662,6 +726,7 @@ probe_restore:
         int rst_err = gbt_hci_reset(&gbt_hci_ops, 500000u, 16u);
         gbt_log_ibs_line("stop");
         gbt_rt.ibs.enabled = 0u;
+        gbt_rt.le_scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
         int shut_err = gbt_uart_shutdown(&gbt_uart_probe_ops, &gbt_rt.uart);
         gbt_hw_session_close();
         gbt_rt.running = 0u;
@@ -692,6 +757,62 @@ probe_restore:
         if (e_feat == GBT_HCI_OK)
             gbt_log_le_features(lf);
         gbt_log_ibs_line("info");
+    } else if (gbt_rt.mode == 7u) {
+        if (!gbt_rt.running || !gbt_rt.uart.initialized) {
+            printf("GIULIA BT: ext_scan rejected not_running=1 (run bt.start first)\n");
+            goto out;
+        }
+        uint8_t want_phys = (uint8_t)GBT_BLE_PHY_1M_BIT;
+        if (gbt_rt.qca.has_le_features && (gbt_rt.qca.le_local_features & (1ULL << 11)))
+            want_phys |= (uint8_t)GBT_BLE_PHY_CODED_BIT;
+        int serr = gbt_hci_ble_ext_passive_scan(&gbt_hci_ops, want_phys, 2000u, 500000u,
+                                                gbt_io_now_us, NULL,
+                                                &gbt_rt.le_scan_api_mode, &gbt_rt.scan);
+        printf("GIULIA BT: ext_scan err=%d hci_st=0x%02x phys=0x%x reset=%u ms=%u reports=%u ext_pdu=%u leg_pdu=%u unique=%u invalid=%u en=%u dis=%u rx_lost=%u\n",
+            serr, (unsigned)gbt_rt.scan.last_hci_status, (unsigned)gbt_rt.scan.used_phys,
+            (unsigned)gbt_rt.scan.scan_api_reset_done, gbt_rt.scan.elapsed_ms,
+            gbt_rt.scan.total_reports, gbt_rt.scan.ext_pdu_reports,
+            gbt_rt.scan.legacy_pdu_reports, gbt_rt.scan.unique_count,
+            gbt_rt.scan.invalid_events, gbt_rt.scan.scan_enable_ok,
+            gbt_rt.scan.scan_disable_ok, gbt_rt.uart.rx_overflows);
+        gbt_log_ibs_line("ext_scan");
+        for (unsigned i = 0u; i < gbt_rt.scan.unique_count; i++) {
+            const struct gbt_ble_adv_dev *d = &gbt_rt.scan.devs[i];
+            printf("GIULIA BT: ext_adv[%u] addr=%02x:%02x:%02x:%02x:%02x:%02x addr_type=%s(%u) evt=%s(0x%04x) phy=%s/%s sid=0x%02x txp=%d(%u) rssi=%ddBm flags=0x%02x(%u) mfg=0x%04x(%u) seen=%u name=%s\n",
+                i, d->addr[5], d->addr[4], d->addr[3], d->addr[2], d->addr[1], d->addr[0],
+                gbt_ble_addr_type_str(d->addr_type), (unsigned)d->addr_type,
+                gbt_ble_ext_evt_str(d->ext_event_type), (unsigned)d->ext_event_type,
+                gbt_ble_phy_str(d->primary_phy), gbt_ble_phy_str(d->secondary_phy),
+                (unsigned)d->adv_sid, (int)d->tx_power, (unsigned)d->has_tx_power,
+                (int)d->last_rssi, (unsigned)d->ad_flags, (unsigned)d->has_flags,
+                (unsigned)d->mfg_company_id, (unsigned)d->has_mfg,
+                d->seen_count, d->has_name ? d->name : "-");
+        }
+    } else if (gbt_rt.mode == 8u) {
+        if (!gbt_rt.running || !gbt_rt.uart.initialized) {
+            printf("GIULIA BT: inquiry rejected not_running=1 (run bt.start first)\n");
+            goto out;
+        }
+        int ierr = gbt_hci_bredr_inquiry(&gbt_hci_ops, 3u, 0u, 500000u,
+                                         gbt_io_now_us, NULL, &gbt_rt.inq);
+        printf("GIULIA BT: inquiry err=%d hci_st=0x%02x mode=%u len=%u ms=%u complete=%u(0x%02x) canceled=%u reports=%u std=%u rssi=%u eir=%u unique=%u invalid=%u rx_lost=%u\n",
+            ierr, (unsigned)gbt_rt.inq.last_hci_status, (unsigned)gbt_rt.inq.inquiry_mode,
+            (unsigned)gbt_rt.inq.inquiry_length, gbt_rt.inq.elapsed_ms,
+            gbt_rt.inq.inquiry_complete, (unsigned)gbt_rt.inq.complete_status,
+            gbt_rt.inq.inquiry_canceled, gbt_rt.inq.total_reports,
+            gbt_rt.inq.std_reports, gbt_rt.inq.rssi_reports, gbt_rt.inq.eir_reports,
+            gbt_rt.inq.unique_count, gbt_rt.inq.invalid_events, gbt_rt.uart.rx_overflows);
+        gbt_log_ibs_line("inquiry");
+        for (unsigned i = 0u; i < gbt_rt.inq.unique_count; i++) {
+            const struct gbt_bredr_inq_dev *d = &gbt_rt.inq.devs[i];
+            printf("GIULIA BT: inq[%u] addr=%02x:%02x:%02x:%02x:%02x:%02x cod=0x%06x(%s) pscan=%u clk=0x%04x rssi=%d(%u) txp=%d(%u) mfg=0x%04x(%u) eir=%u seen=%u name=%s\n",
+                i, d->addr[5], d->addr[4], d->addr[3], d->addr[2], d->addr[1], d->addr[0],
+                d->cod, gbt_bredr_cod_major_str(d->cod), (unsigned)d->pscan_rep_mode,
+                (unsigned)d->clock_offset, (int)d->last_rssi, (unsigned)d->has_rssi,
+                (int)d->tx_power, (unsigned)d->has_tx_power,
+                (unsigned)d->mfg_company_id, (unsigned)d->has_mfg,
+                (unsigned)d->has_eir, d->seen_count, d->has_name ? d->name : "-");
+        }
     }
 out:
     __atomic_store_n(&gbt_rt.pending, 0u, __ATOMIC_RELEASE);
@@ -733,6 +854,20 @@ static int gbt_command(const char *cmd)
         }
         mode = 6u;
         mode_name = "info";
+    } else if (!strcmp(cmd, "bt.ext_scan")) {
+        if (!gs_enabled() || gbt_optin_level() < 2) {
+            printf("GIULIA BT: bt.ext_scan requires giulia_debug=1 giulia_bt=2\n");
+            return 1;
+        }
+        mode = 7u;
+        mode_name = "ext_scan";
+    } else if (!strcmp(cmd, "bt.inquiry")) {
+        if (!gs_enabled() || gbt_optin_level() < 2) {
+            printf("GIULIA BT: bt.inquiry requires giulia_debug=1 giulia_bt=2\n");
+            return 1;
+        }
+        mode = 8u;
+        mode_name = "inquiry";
     } else if (!strcmp(cmd, "bt.stop")) {
         if (!gs_enabled() || gbt_optin_level() < 2) {
             printf("GIULIA BT: bt.stop requires giulia_debug=1 giulia_bt=2\n");
@@ -741,7 +876,7 @@ static int gbt_command(const char *cmd)
         mode = 5u;
         mode_name = "stop";
     } else if (!strncmp(cmd, "bt.", 3)) {
-        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.stop\n");
+        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.ext_scan,bt.inquiry,bt.stop\n");
         return 1;
     } else {
         return 0;

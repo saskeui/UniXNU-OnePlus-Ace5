@@ -30,8 +30,11 @@
 #define GBT_IBS_SLEEP_IND             0xfeu
 
 /* Standard Bluetooth HCI opcodes & events. */
+#define GBT_HCI_OP_INQUIRY            0x0401u
+#define GBT_HCI_OP_INQUIRY_CANCEL     0x0402u
 #define GBT_HCI_OP_SET_EVENT_MASK     0x0c01u
 #define GBT_HCI_OP_RESET              0x0c03u
+#define GBT_HCI_OP_WRITE_INQ_MODE     0x0c45u
 #define GBT_HCI_OP_READ_LOCAL_VER     0x1001u
 #define GBT_HCI_OP_READ_BD_ADDR       0x1009u
 #define GBT_HCI_OP_LE_SET_EVT_MASK    0x2001u
@@ -39,20 +42,39 @@
 #define GBT_HCI_OP_LE_READ_LOCAL_FEAT 0x2003u
 #define GBT_HCI_OP_LE_SET_SCAN_PARAM  0x200bu
 #define GBT_HCI_OP_LE_SET_SCAN_EN     0x200cu
+#define GBT_HCI_OP_LE_SET_EXT_SCAN_P  0x2041u
+#define GBT_HCI_OP_LE_SET_EXT_SCAN_EN 0x2042u
+#define GBT_HCI_EVT_INQ_COMPLETE      0x01u
+#define GBT_HCI_EVT_INQ_RESULT        0x02u
 #define GBT_HCI_EVT_CMD_COMPLETE      0x0eu
 #define GBT_HCI_EVT_CMD_STATUS        0x0fu
 #define GBT_HCI_EVT_HW_ERROR          0x10u
+#define GBT_HCI_EVT_INQ_RESULT_RSSI   0x22u
+#define GBT_HCI_EVT_EXT_INQ_RESULT    0x2fu
 #define GBT_HCI_EVT_LE_META           0x3eu
 #define GBT_HCI_EVT_VENDOR            0xffu
 #define GBT_LE_SUBEVT_ADV_REPORT      0x02u
 #define GBT_LE_SUBEVT_EXT_ADV_REPORT  0x0du
 #define GBT_HCI_STATUS_OK             0x00u
+#define GBT_HCI_STATUS_CMD_DISALLOWED 0x0cu
 #define GBT_BLE_SCAN_MAX_DEVS         16u
+#define GBT_BREDR_INQ_MAX_DEVS        16u
 #define GBT_BLE_NAME_MAX              32u
 #define GBT_BLE_AD_FLAGS              0x01u
 #define GBT_BLE_AD_SHORT_NAME         0x08u
 #define GBT_BLE_AD_COMPLETE_NAME      0x09u
+#define GBT_BLE_AD_TX_POWER           0x0au
 #define GBT_BLE_AD_MFG_DATA           0xffu
+#define GBT_BLE_PHY_1M_BIT            0x01u
+#define GBT_BLE_PHY_CODED_BIT         0x04u
+#define GBT_BLE_EXT_EVT_LEGACY_BIT    0x0010u
+
+/* Tracks legacy vs extended LE scan API state (Core Spec forbids mixing before HCI_Reset). */
+enum gbt_le_scan_api_mode {
+    GBT_LE_SCAN_API_NONE     = 0u,
+    GBT_LE_SCAN_API_LEGACY   = 1u,
+    GBT_LE_SCAN_API_EXTENDED = 2u
+};
 
 /* Qualcomm QCA / WCN7850 vendor HCI opcodes & EDL subcommands (btqca.h / hci_qca.c). */
 #define GBT_QCA_OP_EDL_PATCH          0xfc00u
@@ -239,12 +261,19 @@ struct gbt_ble_adv_dev {
     uint8_t  addr[6];
     uint8_t  addr_type;
     uint8_t  event_type;
+    uint16_t ext_event_type;
     int8_t   last_rssi;
+    int8_t   tx_power;
+    uint8_t  is_extended;
+    uint8_t  primary_phy;
+    uint8_t  secondary_phy;
+    uint8_t  adv_sid;
     uint8_t  has_name;
     uint8_t  name_complete;
     uint8_t  has_flags;
     uint8_t  ad_flags;
     uint8_t  has_mfg;
+    uint8_t  has_tx_power;
     uint16_t mfg_company_id;
     uint32_t seen_count;
     char     name[GBT_BLE_NAME_MAX];
@@ -252,12 +281,55 @@ struct gbt_ble_adv_dev {
 
 struct gbt_ble_scan_result {
     unsigned total_reports;
+    unsigned ext_pdu_reports;
+    unsigned legacy_pdu_reports;
     unsigned unique_count;
     unsigned invalid_events;
     unsigned scan_enable_ok;
     unsigned scan_disable_ok;
+    uint8_t  is_extended_scan;
+    uint8_t  used_phys;
+    uint8_t  last_hci_status;
+    uint8_t  scan_api_reset_done;
     uint32_t elapsed_ms;
     struct gbt_ble_adv_dev devs[GBT_BLE_SCAN_MAX_DEVS];
+};
+
+struct gbt_bredr_inq_dev {
+    uint8_t  addr[6];
+    uint8_t  pscan_rep_mode;
+    uint8_t  has_rssi;
+    int8_t   last_rssi;
+    int8_t   tx_power;
+    uint8_t  has_tx_power;
+    uint8_t  has_eir;
+    uint8_t  has_name;
+    uint8_t  name_complete;
+    uint8_t  has_mfg;
+    uint8_t  reserved;
+    uint16_t clock_offset;
+    uint16_t mfg_company_id;
+    uint32_t cod;
+    uint32_t seen_count;
+    char     name[GBT_BLE_NAME_MAX];
+};
+
+struct gbt_bredr_inq_result {
+    unsigned total_reports;
+    unsigned std_reports;
+    unsigned rssi_reports;
+    unsigned eir_reports;
+    unsigned unique_count;
+    unsigned invalid_events;
+    unsigned inquiry_started;
+    unsigned inquiry_complete;
+    unsigned inquiry_canceled;
+    uint8_t  inquiry_mode;
+    uint8_t  inquiry_length;
+    uint8_t  complete_status;
+    uint8_t  last_hci_status;
+    uint32_t elapsed_ms;
+    struct gbt_bredr_inq_dev devs[GBT_BREDR_INQ_MAX_DEVS];
 };
 
 struct gbt_qca_bringup_cfg {
@@ -687,6 +759,8 @@ static inline int gbt_hci_cmd_sync_ex(const struct gbt_hci_io *io, uint16_t opco
             }
             if (ev->evt_code == (uint8_t)GBT_HCI_EVT_CMD_STATUS && ev->plen >= 4u &&
                 gbt_le16(ev->payload + 2u) == opcode) {
+                if (expected_evt == (uint8_t)GBT_HCI_EVT_CMD_STATUS)
+                    return GBT_HCI_OK;
                 if (ev->payload[0] != GBT_HCI_STATUS_OK) return GBT_HCI_STATUS;
                 continue;
             }
@@ -816,11 +890,13 @@ static inline int gbt_hci_le_set_event_mask(const struct gbt_hci_io *io,
     return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
 }
 
-/* Standard HCI_LE_SET_SCAN_PARAMETERS (0x200B). scan_type=0 is passive (zero RF TX). */
-static inline int gbt_hci_le_set_scan_params(const struct gbt_hci_io *io,
+/* Standard HCI_LE_SET_SCAN_PARAMETERS (0x200B) with optional raw HCI status output. */
+static inline int gbt_hci_le_set_scan_params_st(const struct gbt_hci_io *io,
     uint8_t scan_type, uint16_t interval, uint16_t window,
-    uint8_t own_addr_type, uint8_t filter_policy, unsigned timeout_us)
+    uint8_t own_addr_type, uint8_t filter_policy, unsigned timeout_us,
+    uint8_t *out_status)
 {
+    if (out_status) *out_status = GBT_HCI_STATUS_OK;
     if (!io || scan_type > 1u || interval < 0x0004u || window < 0x0004u || window > interval)
         return GBT_HCI_ARGUMENT;
     uint8_t params[7];
@@ -836,7 +912,17 @@ static inline int gbt_hci_le_set_scan_params(const struct gbt_hci_io *io,
                                (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
     if (err != GBT_HCI_OK) return err;
     if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    if (out_status) *out_status = ev.payload[3];
     return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Standard HCI_LE_SET_SCAN_PARAMETERS (0x200B). scan_type=0 is passive (zero RF TX). */
+static inline int gbt_hci_le_set_scan_params(const struct gbt_hci_io *io,
+    uint8_t scan_type, uint16_t interval, uint16_t window,
+    uint8_t own_addr_type, uint8_t filter_policy, unsigned timeout_us)
+{
+    return gbt_hci_le_set_scan_params_st(io, scan_type, interval, window,
+                                         own_addr_type, filter_policy, timeout_us, NULL);
 }
 
 /* Standard HCI_LE_SET_SCAN_ENABLE (0x200C); skips up to 64 queued LE Meta events on stop. */
@@ -854,6 +940,135 @@ static inline int gbt_hci_le_set_scan_enable(const struct gbt_hci_io *io,
     return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
 }
 
+/* BT 5.0+ HCI_LE_SET_EXTENDED_SCAN_PARAMETERS (0x2041) for LE 1M and/or Coded PHY. */
+static inline int gbt_hci_le_set_ext_scan_params(const struct gbt_hci_io *io,
+    uint8_t own_addr_type, uint8_t filter_policy, uint8_t scanning_phys,
+    uint8_t scan_type, uint16_t interval, uint16_t window,
+    unsigned timeout_us, uint8_t *out_status)
+{
+    if (out_status) *out_status = GBT_HCI_STATUS_OK;
+    if (!io || scan_type > 1u || interval < 0x0004u || window < 0x0004u || window > interval)
+        return GBT_HCI_ARGUMENT;
+    uint8_t phys = (uint8_t)(scanning_phys & (GBT_BLE_PHY_1M_BIT | GBT_BLE_PHY_CODED_BIT));
+    if (phys == 0u || phys != scanning_phys) return GBT_HCI_ARGUMENT;
+
+    uint8_t params[13]; /* 3-byte header + up to 2 x 5-byte PHY parameter blocks */
+    size_t plen = 3u;
+    params[0] = own_addr_type;
+    params[1] = filter_policy;
+    params[2] = phys;
+    if (phys & (uint8_t)GBT_BLE_PHY_1M_BIT) {
+        params[plen++] = scan_type;
+        params[plen++] = (uint8_t)(interval & 0xffu);
+        params[plen++] = (uint8_t)((interval >> 8) & 0xffu);
+        params[plen++] = (uint8_t)(window & 0xffu);
+        params[plen++] = (uint8_t)((window >> 8) & 0xffu);
+    }
+    if (phys & (uint8_t)GBT_BLE_PHY_CODED_BIT) {
+        params[plen++] = scan_type;
+        params[plen++] = (uint8_t)(interval & 0xffu);
+        params[plen++] = (uint8_t)((interval >> 8) & 0xffu);
+        params[plen++] = (uint8_t)(window & 0xffu);
+        params[plen++] = (uint8_t)((window >> 8) & 0xffu);
+    }
+
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_LE_SET_EXT_SCAN_P, params, plen,
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    if (out_status) *out_status = ev.payload[3];
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* BT 5.0+ HCI_LE_SET_EXTENDED_SCAN_ENABLE (0x2042); skips up to 64 LE Meta events on stop. */
+static inline int gbt_hci_le_set_ext_scan_enable(const struct gbt_hci_io *io,
+    uint8_t enable, uint8_t filter_duplicates, uint16_t duration, uint16_t period,
+    unsigned timeout_us, uint8_t *out_status)
+{
+    if (out_status) *out_status = GBT_HCI_STATUS_OK;
+    if (!io || enable > 1u || filter_duplicates > 3u) return GBT_HCI_ARGUMENT;
+    uint8_t params[6];
+    params[0] = enable;
+    params[1] = filter_duplicates;
+    params[2] = (uint8_t)(duration & 0xffu);
+    params[3] = (uint8_t)((duration >> 8) & 0xffu);
+    params[4] = (uint8_t)(period & 0xffu);
+    params[5] = (uint8_t)((period >> 8) & 0xffu);
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync_ex(io, GBT_HCI_OP_LE_SET_EXT_SCAN_EN, params, sizeof(params),
+                                  (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us,
+                                  0u, enable ? 8u : 64u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    if (out_status) *out_status = ev.payload[3];
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Classic BR/EDR HCI_WRITE_INQUIRY_MODE (0x0C45): 0=std, 1=RSSI, 2=RSSI/EIR. */
+static inline int gbt_hci_write_inquiry_mode(const struct gbt_hci_io *io,
+    uint8_t mode, unsigned timeout_us, uint8_t *out_status)
+{
+    if (out_status) *out_status = GBT_HCI_STATUS_OK;
+    if (!io || mode > 2u) return GBT_HCI_ARGUMENT;
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_WRITE_INQ_MODE, &mode, 1u,
+                               (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    if (out_status) *out_status = ev.payload[3];
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Classic BR/EDR HCI_INQUIRY (0x0401) using GIAC LAP 0x9E8B33; awaits Command Status (0x0F). */
+static inline int gbt_hci_inquiry_start(const struct gbt_hci_io *io,
+    uint8_t inq_length, uint8_t max_responses, unsigned timeout_us, uint8_t *out_status)
+{
+    if (out_status) *out_status = GBT_HCI_STATUS_OK;
+    if (!io || inq_length < 1u || inq_length > 0x30u) return GBT_HCI_ARGUMENT;
+    uint8_t params[5] = { 0x33u, 0x8bu, 0x9eu, inq_length, max_responses };
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync(io, GBT_HCI_OP_INQUIRY, params, sizeof(params),
+                               (uint8_t)GBT_HCI_EVT_CMD_STATUS, &ev, timeout_us, 0u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    if (out_status) *out_status = ev.payload[0];
+    return ev.payload[0] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Classic BR/EDR HCI_INQUIRY_CANCEL (0x0402); skips up to 64 queued inquiry events. */
+static inline int gbt_hci_inquiry_cancel(const struct gbt_hci_io *io,
+    unsigned timeout_us, uint8_t *out_status)
+{
+    if (out_status) *out_status = GBT_HCI_STATUS_OK;
+    if (!io) return GBT_HCI_ARGUMENT;
+    struct gbt_hci_event ev;
+    int err = gbt_hci_cmd_sync_ex(io, GBT_HCI_OP_INQUIRY_CANCEL, NULL, 0u,
+                                  (uint8_t)GBT_HCI_EVT_CMD_COMPLETE, &ev, timeout_us,
+                                  0u, 64u);
+    if (err != GBT_HCI_OK) return err;
+    if (ev.plen < 4u) return GBT_HCI_PROTOCOL;
+    if (out_status) *out_status = ev.payload[3];
+    return ev.payload[3] == GBT_HCI_STATUS_OK ? GBT_HCI_OK : GBT_HCI_STATUS;
+}
+
+/* Shared IBS-aware 5 ms quiet drain used after scan disable or inquiry completion. */
+static inline void gbt_hci_quiet_drain(const struct gbt_hci_io *io, unsigned cmd_timeout_us)
+{
+    if (!io) return;
+    if (io->ibs && io->ibs->enabled && io->rx_exact) {
+        for (unsigned d = 0u; d < 512u; d++) {
+            uint8_t b = 0u;
+            int derr = io->rx_exact(io->context, &b, 1u, 5000u);
+            if (derr != GBT_HCI_OK) break;
+            (void)gbt_hci_ibs_handle_rx_byte(io, b, cmd_timeout_us);
+        }
+    } else if (io->drain_rx) {
+        size_t drained = 0u;
+        (void)io->drain_rx(io->context, 512u, 5000u, &drained);
+    }
+}
+
 static inline void gbt_ble_extract_ad(const uint8_t *ad, size_t ad_len,
     struct gbt_ble_adv_dev *d)
 {
@@ -866,6 +1081,9 @@ static inline void gbt_ble_extract_ad(const uint8_t *ad, size_t ad_len,
         if (ftype == (uint8_t)GBT_BLE_AD_FLAGS && flen >= 2u && !d->has_flags) {
             d->ad_flags = ad[pos + 2u];
             d->has_flags = 1u;
+        } else if (ftype == (uint8_t)GBT_BLE_AD_TX_POWER && flen >= 2u && !d->has_tx_power) {
+            d->tx_power = (int8_t)ad[pos + 2u];
+            d->has_tx_power = 1u;
         } else if (ftype == (uint8_t)GBT_BLE_AD_MFG_DATA && flen >= 3u && !d->has_mfg) {
             d->mfg_company_id = gbt_le16(ad + pos + 2u);
             d->has_mfg = 1u;
@@ -912,11 +1130,27 @@ static inline void gbt_ble_extract_name(const uint8_t *ad, size_t ad_len,
     }
 }
 
-static inline void gbt_ble_record_device(struct gbt_ble_scan_result *res,
+struct gbt_ble_adv_meta {
+    uint16_t ext_event_type;
+    uint8_t  is_extended;
+    uint8_t  primary_phy;
+    uint8_t  secondary_phy;
+    uint8_t  adv_sid;
+    int8_t   tx_power;
+    uint8_t  has_tx_power;
+};
+
+static inline void gbt_ble_record_device_meta(struct gbt_ble_scan_result *res,
     uint8_t event_type, uint8_t addr_type, const uint8_t addr[6],
-    int8_t rssi, const uint8_t *ad, size_t ad_len)
+    int8_t rssi, const struct gbt_ble_adv_meta *meta,
+    const uint8_t *ad, size_t ad_len)
 {
     res->total_reports++;
+    if (meta && meta->is_extended && !(meta->ext_event_type & (uint16_t)GBT_BLE_EXT_EVT_LEGACY_BIT))
+        res->ext_pdu_reports++;
+    else
+        res->legacy_pdu_reports++;
+
     for (unsigned i = 0u; i < res->unique_count; i++) {
         struct gbt_ble_adv_dev *d = &res->devs[i];
         unsigned same = (d->addr_type == addr_type);
@@ -927,6 +1161,17 @@ static inline void gbt_ble_record_device(struct gbt_ble_scan_result *res,
             d->last_rssi = rssi;
             d->event_type = event_type;
             d->seen_count++;
+            if (meta && meta->is_extended) {
+                d->is_extended = 1u;
+                d->ext_event_type = meta->ext_event_type;
+                if (meta->primary_phy) d->primary_phy = meta->primary_phy;
+                if (meta->secondary_phy) d->secondary_phy = meta->secondary_phy;
+                if (meta->adv_sid != 0xffu) d->adv_sid = meta->adv_sid;
+                if (meta->has_tx_power) {
+                    d->tx_power = meta->tx_power;
+                    d->has_tx_power = 1u;
+                }
+            }
             if (ad && ad_len)
                 gbt_ble_extract_ad(ad, ad_len, d);
             return;
@@ -938,11 +1183,31 @@ static inline void gbt_ble_record_device(struct gbt_ble_scan_result *res,
         gbt_hci_copy(d->addr, addr, 6u);
         d->addr_type = addr_type;
         d->event_type = event_type;
+        d->ext_event_type = meta ? meta->ext_event_type : (uint16_t)event_type;
         d->last_rssi = rssi;
+        d->tx_power = meta ? meta->tx_power : (int8_t)127;
+        d->has_tx_power = meta ? meta->has_tx_power : 0u;
+        d->is_extended = meta ? meta->is_extended : 0u;
+        d->primary_phy = meta ? meta->primary_phy : 1u;
+        d->secondary_phy = meta ? meta->secondary_phy : 0u;
+        d->adv_sid = meta ? meta->adv_sid : 0xffu;
         d->seen_count = 1u;
         if (ad && ad_len)
             gbt_ble_extract_ad(ad, ad_len, d);
     }
+}
+
+static inline void gbt_ble_record_device(struct gbt_ble_scan_result *res,
+    uint8_t event_type, uint8_t addr_type, const uint8_t addr[6],
+    int8_t rssi, const uint8_t *ad, size_t ad_len)
+{
+    struct gbt_ble_adv_meta m;
+    gbt_hci_zero(&m, sizeof(m));
+    m.ext_event_type = (uint16_t)event_type;
+    m.primary_phy = 1u;
+    m.adv_sid = 0xffu;
+    m.tx_power = (int8_t)127;
+    gbt_ble_record_device_meta(res, event_type, addr_type, addr, rssi, &m, ad, ad_len);
 }
 
 /* Overflow-safe parser for LE Meta Event (0x3E) legacy (0x02) & extended (0x0D) adv reports. */
@@ -974,14 +1239,23 @@ static inline int gbt_hci_parse_le_adv_report(const struct gbt_hci_event *ev,
     if (sub == (uint8_t)GBT_LE_SUBEVT_EXT_ADV_REPORT) {
         for (unsigned r = 0u; r < (unsigned)num; r++) {
             if (plen - pos < 24u) { res->invalid_events++; return GBT_HCI_PROTOCOL; }
+            uint16_t ext_evt_type = gbt_le16(ev->payload + pos + 0u);
             uint8_t evt_type = ev->payload[pos + 0u];
             uint8_t addr_type = ev->payload[pos + 2u];
             const uint8_t *addr = ev->payload + pos + 3u;
+            struct gbt_ble_adv_meta meta;
+            meta.ext_event_type = ext_evt_type;
+            meta.is_extended = 1u;
+            meta.primary_phy = ev->payload[pos + 9u];
+            meta.secondary_phy = ev->payload[pos + 10u];
+            meta.adv_sid = ev->payload[pos + 11u];
+            meta.tx_power = (int8_t)ev->payload[pos + 12u];
+            meta.has_tx_power = (ev->payload[pos + 12u] != 0x7fu) ? 1u : 0u;
             int8_t rssi = (int8_t)ev->payload[pos + 13u];
             uint8_t dlen = ev->payload[pos + 23u];
             if ((size_t)dlen > (plen - pos - 24u)) { res->invalid_events++; return GBT_HCI_PROTOCOL; }
-            gbt_ble_record_device(res, evt_type, addr_type, addr, rssi,
-                                  ev->payload + pos + 24u, (size_t)dlen);
+            gbt_ble_record_device_meta(res, evt_type, addr_type, addr, rssi, &meta,
+                                       ev->payload + pos + 24u, (size_t)dlen);
             pos += 24u + (size_t)dlen;
         }
         return GBT_HCI_OK;
@@ -989,16 +1263,25 @@ static inline int gbt_hci_parse_le_adv_report(const struct gbt_hci_event *ev,
     return GBT_HCI_OK;
 }
 
-/* Bounded passive BLE scan (LE_Scan_Type = 0x00, zero RF TX). Unconditionally stops scan. */
-static inline int gbt_hci_ble_passive_scan(const struct gbt_hci_io *io,
+/* Bounded passive BLE legacy scan with optional legacy/extended scan-API mutual-exclusion guard. */
+static inline int gbt_hci_ble_passive_scan_ex(const struct gbt_hci_io *io,
     unsigned duration_ms, unsigned cmd_timeout_us,
-    uint64_t (*now_us)(void *), void *now_ctx, struct gbt_ble_scan_result *res)
+    uint64_t (*now_us)(void *), void *now_ctx, unsigned *scan_api_mode,
+    struct gbt_ble_scan_result *res)
 {
     if (!io || !res || !io->tx || !io->rx_exact) return GBT_HCI_ARGUMENT;
     gbt_hci_zero(res, sizeof(*res));
     if (duration_ms < 200u) duration_ms = 200u;
     if (duration_ms > 5000u) duration_ms = 5000u;
     if (cmd_timeout_us == 0u) cmd_timeout_us = 500000u;
+
+    /* Core Spec forbids mixing legacy (0x200B) and extended (0x2041) scan APIs without HCI_Reset. */
+    if (scan_api_mode && *scan_api_mode == (unsigned)GBT_LE_SCAN_API_EXTENDED) {
+        int rerr = gbt_hci_reset(io, cmd_timeout_us, 16u);
+        if (rerr != GBT_HCI_OK) return rerr;
+        *scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+        res->scan_api_reset_done = 1u;
+    }
 
     /* Standard BT 5.4 event mask with bit 61 (LE Meta Event) enabled + LE Adv Report mask. */
     static const uint8_t evt_mask[8] = { 0xffu, 0xffu, 0xfbu, 0xffu, 0x07u, 0xf8u, 0xbfu, 0x3du };
@@ -1008,8 +1291,29 @@ static inline int gbt_hci_ble_passive_scan(const struct gbt_hci_io *io,
     if (err != GBT_HCI_OK) return err;
     err = gbt_hci_le_set_event_mask(io, le_mask, cmd_timeout_us);
     if (err != GBT_HCI_OK) return err;
-    err = gbt_hci_le_set_scan_params(io, 0x00u, 0x0060u, 0x0030u, 0x00u, 0x00u, cmd_timeout_us);
+
+    uint8_t hci_st = GBT_HCI_STATUS_OK;
+    err = gbt_hci_le_set_scan_params_st(io, 0x00u, 0x0060u, 0x0030u, 0x00u, 0x00u,
+                                        cmd_timeout_us, &hci_st);
+    res->last_hci_status = hci_st;
+    if (err == GBT_HCI_STATUS && hci_st == (uint8_t)GBT_HCI_STATUS_CMD_DISALLOWED &&
+        !res->scan_api_reset_done) {
+        int rerr = gbt_hci_reset(io, cmd_timeout_us, 16u);
+        if (rerr != GBT_HCI_OK) return rerr;
+        res->scan_api_reset_done = 1u;
+        if (scan_api_mode) *scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+        err = gbt_hci_set_event_mask(io, evt_mask, cmd_timeout_us);
+        if (err != GBT_HCI_OK) return err;
+        err = gbt_hci_le_set_event_mask(io, le_mask, cmd_timeout_us);
+        if (err != GBT_HCI_OK) return err;
+        err = gbt_hci_le_set_scan_params_st(io, 0x00u, 0x0060u, 0x0030u, 0x00u, 0x00u,
+                                            cmd_timeout_us, &hci_st);
+        res->last_hci_status = hci_st;
+    }
     if (err != GBT_HCI_OK) return err;
+    if (scan_api_mode) *scan_api_mode = (unsigned)GBT_LE_SCAN_API_LEGACY;
+    res->used_phys = (uint8_t)GBT_BLE_PHY_1M_BIT;
+
     err = gbt_hci_le_set_scan_enable(io, 0x01u, 0x00u, cmd_timeout_us);
     if (err != GBT_HCI_OK) return err;
     res->scan_enable_ok = 1u;
@@ -1043,23 +1347,379 @@ static inline int gbt_hci_ble_passive_scan(const struct gbt_hci_io *io,
 
     int stop_err = gbt_hci_le_set_scan_enable(io, 0x00u, 0x00u, cmd_timeout_us);
     res->scan_disable_ok = (stop_err == GBT_HCI_OK) ? 1u : 0u;
-    if (io->ibs && io->ibs->enabled) {
-        /* IBS-aware quiet drain so trailing 0xFE/0xFD bytes update ibs state accurately. */
-        for (unsigned d = 0u; d < 512u; d++) {
-            uint8_t b = 0u;
-            int derr = io->rx_exact(io->context, &b, 1u, 5000u);
-            if (derr != GBT_HCI_OK) break;
-            (void)gbt_hci_ibs_handle_rx_byte(io, b, cmd_timeout_us);
-        }
-    } else if (io->drain_rx) {
-        size_t drained = 0u;
-        (void)io->drain_rx(io->context, 512u, 5000u, &drained);
-    }
+    gbt_hci_quiet_drain(io, cmd_timeout_us);
     if (now_us) {
         uint64_t elapsed_ms = (now_us(now_ctx) - start) / 1000ULL;
         res->elapsed_ms = elapsed_ms <= 0xffffffffULL ? (uint32_t)elapsed_ms : 0xffffffffu;
     }
     return stop_err;
+}
+
+/* Bounded passive BLE scan (LE_Scan_Type = 0x00, zero RF TX). Unconditionally stops scan. */
+static inline int gbt_hci_ble_passive_scan(const struct gbt_hci_io *io,
+    unsigned duration_ms, unsigned cmd_timeout_us,
+    uint64_t (*now_us)(void *), void *now_ctx, struct gbt_ble_scan_result *res)
+{
+    return gbt_hci_ble_passive_scan_ex(io, duration_ms, cmd_timeout_us,
+                                       now_us, now_ctx, NULL, res);
+}
+
+/* Bounded BT 5.0/5.4 passive Extended Advertising Scan (0x2041 / 0x2042, zero RF TX).
+ * Handles legacy/extended scan-API mutual exclusion via bounded HCI_Reset, supports
+ * 1M (+ Coded PHY fallback to 1M), and unconditionally disables scanning on exit. */
+static inline int gbt_hci_ble_ext_passive_scan(const struct gbt_hci_io *io,
+    uint8_t scan_phys, unsigned duration_ms, unsigned cmd_timeout_us,
+    uint64_t (*now_us)(void *), void *now_ctx, unsigned *scan_api_mode,
+    struct gbt_ble_scan_result *res)
+{
+    if (!io || !res || !io->tx || !io->rx_exact) return GBT_HCI_ARGUMENT;
+    gbt_hci_zero(res, sizeof(*res));
+    res->is_extended_scan = 1u;
+    if (duration_ms < 200u) duration_ms = 200u;
+    if (duration_ms > 5000u) duration_ms = 5000u;
+    if (cmd_timeout_us == 0u) cmd_timeout_us = 500000u;
+
+    uint8_t active_phys = (uint8_t)(scan_phys & (GBT_BLE_PHY_1M_BIT | GBT_BLE_PHY_CODED_BIT));
+    if (active_phys == 0u) active_phys = (uint8_t)GBT_BLE_PHY_1M_BIT;
+
+    if (scan_api_mode && *scan_api_mode == (unsigned)GBT_LE_SCAN_API_LEGACY) {
+        int rerr = gbt_hci_reset(io, cmd_timeout_us, 16u);
+        if (rerr != GBT_HCI_OK) return rerr;
+        *scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+        res->scan_api_reset_done = 1u;
+    }
+
+    static const uint8_t evt_mask[8] = { 0xffu, 0xffu, 0xfbu, 0xffu, 0x07u, 0xf8u, 0xbfu, 0x3du };
+    /* Enable subevent 0x02 (bit 1), 0x0D Ext Adv Report (bit 12 = byte1 0x10), 0x11 Timeout (byte2 0x01). */
+    static const uint8_t le_mask[8]  = { 0x1fu, 0x10u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+
+    int err = gbt_hci_set_event_mask(io, evt_mask, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+    err = gbt_hci_le_set_event_mask(io, le_mask, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+
+    uint8_t hci_st = GBT_HCI_STATUS_OK;
+    err = gbt_hci_le_set_ext_scan_params(io, 0x00u, 0x00u, active_phys,
+                                         0x00u, 0x0080u, 0x0030u, cmd_timeout_us, &hci_st);
+    res->last_hci_status = hci_st;
+
+    if (err == GBT_HCI_STATUS && hci_st == (uint8_t)GBT_HCI_STATUS_CMD_DISALLOWED &&
+        !res->scan_api_reset_done) {
+        int rerr = gbt_hci_reset(io, cmd_timeout_us, 16u);
+        if (rerr != GBT_HCI_OK) return rerr;
+        res->scan_api_reset_done = 1u;
+        if (scan_api_mode) *scan_api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+        err = gbt_hci_set_event_mask(io, evt_mask, cmd_timeout_us);
+        if (err != GBT_HCI_OK) return err;
+        err = gbt_hci_le_set_event_mask(io, le_mask, cmd_timeout_us);
+        if (err != GBT_HCI_OK) return err;
+        err = gbt_hci_le_set_ext_scan_params(io, 0x00u, 0x00u, active_phys,
+                                             0x00u, 0x0080u, 0x0030u, cmd_timeout_us, &hci_st);
+        res->last_hci_status = hci_st;
+    }
+
+    if (err == GBT_HCI_STATUS && active_phys != (uint8_t)GBT_BLE_PHY_1M_BIT) {
+        /* Fallback cleanly to LE 1M PHY only if controller rejects Coded PHY scan params. */
+        active_phys = (uint8_t)GBT_BLE_PHY_1M_BIT;
+        err = gbt_hci_le_set_ext_scan_params(io, 0x00u, 0x00u, active_phys,
+                                             0x00u, 0x0060u, 0x0030u, cmd_timeout_us, &hci_st);
+        res->last_hci_status = hci_st;
+    }
+    if (err != GBT_HCI_OK) return err;
+
+    res->used_phys = active_phys;
+    if (scan_api_mode) *scan_api_mode = (unsigned)GBT_LE_SCAN_API_EXTENDED;
+
+    err = gbt_hci_le_set_ext_scan_enable(io, 0x01u, 0x00u, 0u, 0u, cmd_timeout_us, &hci_st);
+    res->last_hci_status = hci_st;
+    if (err != GBT_HCI_OK) return err;
+    res->scan_enable_ok = 1u;
+
+    uint64_t start = now_us ? now_us(now_ctx) : 0ULL;
+    uint64_t budget_us = (uint64_t)duration_ms * 1000ULL;
+    unsigned max_iters = (duration_ms / 50u) + 64u;
+    unsigned poll_us = 100000u;
+
+    for (unsigned iter = 0u; iter < max_iters; iter++) {
+        if (now_us) {
+            uint64_t elapsed = now_us(now_ctx) - start;
+            if (elapsed >= budget_us) break;
+            uint64_t rem = budget_us - elapsed;
+            poll_us = rem < 100000ULL ? (unsigned)rem : 100000u;
+            if (poll_us < 1000u) poll_us = 1000u;
+        }
+        struct gbt_hci_event ev;
+        int rerr = gbt_hci_recv_event(io, &ev, poll_us, 0u);
+        if (rerr == GBT_HCI_OK) {
+            if (ev.evt_code == (uint8_t)GBT_HCI_EVT_LE_META)
+                (void)gbt_hci_parse_le_adv_report(&ev, res);
+            continue;
+        }
+        if (rerr == GBT_HCI_TIMEOUT) {
+            if (!now_us) break;
+            continue;
+        }
+        break;
+    }
+
+    uint8_t dis_st = GBT_HCI_STATUS_OK;
+    int stop_err = gbt_hci_le_set_ext_scan_enable(io, 0x00u, 0x00u, 0u, 0u, cmd_timeout_us, &dis_st);
+    if (stop_err != GBT_HCI_OK) res->last_hci_status = dis_st;
+    res->scan_disable_ok = (stop_err == GBT_HCI_OK) ? 1u : 0u;
+    gbt_hci_quiet_drain(io, cmd_timeout_us);
+    if (now_us) {
+        uint64_t elapsed_ms = (now_us(now_ctx) - start) / 1000ULL;
+        res->elapsed_ms = elapsed_ms <= 0xffffffffULL ? (uint32_t)elapsed_ms : 0xffffffffu;
+    }
+    return stop_err;
+}
+
+/* Overflow-safe Classic BR/EDR Extended Inquiry Response (EIR, <=240 B) LTV parser. */
+static inline void gbt_bredr_extract_eir(const uint8_t *eir, size_t eir_len,
+    struct gbt_bredr_inq_dev *d)
+{
+    size_t pos = 0u;
+    while (pos < eir_len) {
+        uint8_t flen = eir[pos];
+        if (flen == 0u) break;
+        if ((size_t)flen > (eir_len - pos - 1u)) break;
+        uint8_t ftype = eir[pos + 1u];
+        if (ftype == (uint8_t)GBT_BLE_AD_TX_POWER && flen >= 2u && !d->has_tx_power) {
+            d->tx_power = (int8_t)eir[pos + 2u];
+            d->has_tx_power = 1u;
+        } else if (ftype == (uint8_t)GBT_BLE_AD_MFG_DATA && flen >= 3u && !d->has_mfg) {
+            d->mfg_company_id = gbt_le16(eir + pos + 2u);
+            d->has_mfg = 1u;
+        } else if ((ftype == (uint8_t)GBT_BLE_AD_SHORT_NAME ||
+                    ftype == (uint8_t)GBT_BLE_AD_COMPLETE_NAME) && flen > 1u) {
+            unsigned is_complete = (ftype == (uint8_t)GBT_BLE_AD_COMPLETE_NAME) ? 1u : 0u;
+            if (!d->has_name || (is_complete && !d->name_complete)) {
+                size_t nlen = (size_t)(flen - 1u);
+                if (nlen >= GBT_BLE_NAME_MAX) nlen = GBT_BLE_NAME_MAX - 1u;
+                for (size_t i = 0u; i < nlen; i++) {
+                    uint8_t c = eir[pos + 2u + i];
+                    d->name[i] = (c >= 0x20u && c <= 0x7eu) ? (char)c : '?';
+                }
+                d->name[nlen] = '\0';
+                d->has_name = 1u;
+                if (is_complete) d->name_complete = 1u;
+            }
+        }
+        pos += 1u + (size_t)flen;
+    }
+}
+
+static inline void gbt_bredr_record_device(struct gbt_bredr_inq_result *res,
+    const uint8_t addr[6], uint8_t pscan_rep_mode, uint32_t cod,
+    uint16_t clock_offset, unsigned has_rssi, int8_t rssi,
+    const uint8_t *eir, size_t eir_len)
+{
+    res->total_reports++;
+    for (unsigned i = 0u; i < res->unique_count; i++) {
+        struct gbt_bredr_inq_dev *d = &res->devs[i];
+        unsigned same = 1u;
+        for (unsigned k = 0u; same && k < 6u; k++) {
+            if (d->addr[k] != addr[k]) same = 0u;
+        }
+        if (same) {
+            d->pscan_rep_mode = pscan_rep_mode;
+            d->cod = cod;
+            d->clock_offset = clock_offset;
+            if (has_rssi) {
+                d->has_rssi = 1u;
+                d->last_rssi = rssi;
+            }
+            d->seen_count++;
+            if (eir && eir_len) {
+                d->has_eir = 1u;
+                gbt_bredr_extract_eir(eir, eir_len, d);
+            }
+            return;
+        }
+    }
+    if (res->unique_count < GBT_BREDR_INQ_MAX_DEVS) {
+        struct gbt_bredr_inq_dev *d = &res->devs[res->unique_count++];
+        gbt_hci_zero(d, sizeof(*d));
+        gbt_hci_copy(d->addr, addr, 6u);
+        d->pscan_rep_mode = pscan_rep_mode;
+        d->cod = cod;
+        d->clock_offset = clock_offset;
+        d->has_rssi = has_rssi ? 1u : 0u;
+        d->last_rssi = has_rssi ? rssi : (int8_t)127;
+        d->tx_power = (int8_t)127;
+        d->seen_count = 1u;
+        if (eir && eir_len) {
+            d->has_eir = 1u;
+            gbt_bredr_extract_eir(eir, eir_len, d);
+        }
+    }
+}
+
+/* Overflow-safe parser for BR/EDR Inquiry Result (0x02), Inquiry Result w/ RSSI (0x22),
+ * and Extended Inquiry Result (0x2F, CVE-2020-36386 safe bounds checks). */
+static inline int gbt_hci_parse_bredr_inquiry_evt(const struct gbt_hci_event *ev,
+    struct gbt_bredr_inq_result *res)
+{
+    if (!ev || !res || ev->plen < 1u) return GBT_HCI_PROTOCOL;
+    size_t plen = (size_t)ev->plen;
+
+    if (ev->evt_code == (uint8_t)GBT_HCI_EVT_INQ_COMPLETE) {
+        res->inquiry_complete = 1u;
+        res->complete_status = ev->payload[0];
+        return GBT_HCI_OK;
+    }
+
+    if (ev->evt_code == (uint8_t)GBT_HCI_EVT_INQ_RESULT) {
+        uint8_t num = ev->payload[0];
+        if ((size_t)num > (plen - 1u) / 14u) {
+            res->invalid_events++;
+            return GBT_HCI_PROTOCOL;
+        }
+        for (unsigned r = 0u; r < (unsigned)num; r++) {
+            const uint8_t *e = ev->payload + 1u + (size_t)r * 14u;
+            uint32_t cod = ((uint32_t)e[9]) | ((uint32_t)e[10] << 8) | ((uint32_t)e[11] << 16);
+            uint16_t clk = gbt_le16(e + 12u);
+            res->std_reports++;
+            gbt_bredr_record_device(res, e, e[6], cod, clk, 0u, (int8_t)127, NULL, 0u);
+        }
+        return GBT_HCI_OK;
+    }
+
+    if (ev->evt_code == (uint8_t)GBT_HCI_EVT_INQ_RESULT_RSSI) {
+        uint8_t num = ev->payload[0];
+        if ((size_t)num > (plen - 1u) / 14u) {
+            res->invalid_events++;
+            return GBT_HCI_PROTOCOL;
+        }
+        for (unsigned r = 0u; r < (unsigned)num; r++) {
+            const uint8_t *e = ev->payload + 1u + (size_t)r * 14u;
+            uint32_t cod = ((uint32_t)e[8]) | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16);
+            uint16_t clk = gbt_le16(e + 11u);
+            int8_t rssi = (int8_t)e[13];
+            res->rssi_reports++;
+            gbt_bredr_record_device(res, e, e[6], cod, clk, 1u, rssi, NULL, 0u);
+        }
+        return GBT_HCI_OK;
+    }
+
+    if (ev->evt_code == (uint8_t)GBT_HCI_EVT_EXT_INQ_RESULT) {
+        uint8_t num = ev->payload[0];
+        if (num != 1u || plen < 15u) {
+            res->invalid_events++;
+            return GBT_HCI_PROTOCOL;
+        }
+        const uint8_t *e = ev->payload + 1u;
+        uint32_t cod = ((uint32_t)e[8]) | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16);
+        uint16_t clk = gbt_le16(e + 11u);
+        int8_t rssi = (int8_t)e[13];
+        size_t eir_len = plen - 15u;
+        if (eir_len > 240u) eir_len = 240u;
+        res->eir_reports++;
+        gbt_bredr_record_device(res, e, e[6], cod, clk, 1u, rssi, e + 14u, eir_len);
+        return GBT_HCI_OK;
+    }
+
+    return GBT_HCI_OK;
+}
+
+/* Bounded Classic BR/EDR Bluetooth Inquiry (Write_Inquiry_Mode=2 EIR -> HCI_Inquiry
+ * LAP=0x9E8B33 -> parse 0x02/0x22/0x2F until 0x01 Complete or bounded HCI_Inquiry_Cancel). */
+static inline int gbt_hci_bredr_inquiry(const struct gbt_hci_io *io,
+    uint8_t inq_length, uint8_t max_responses, unsigned cmd_timeout_us,
+    uint64_t (*now_us)(void *), void *now_ctx, struct gbt_bredr_inq_result *res)
+{
+    if (!io || !res || !io->tx || !io->rx_exact) return GBT_HCI_ARGUMENT;
+    gbt_hci_zero(res, sizeof(*res));
+    if (inq_length < 1u) inq_length = 3u;
+    if (inq_length > 8u) inq_length = 8u;
+    if (cmd_timeout_us == 0u) cmd_timeout_us = 500000u;
+    res->inquiry_length = inq_length;
+
+    /* Event mask with Inquiry Complete (bit 0), Inquiry Result (bit 1),
+     * Inquiry Result w/ RSSI (bit 33), Extended Inquiry Result (bit 46), LE Meta (bit 61). */
+    static const uint8_t evt_mask[8] = { 0xffu, 0xffu, 0xfbu, 0xffu, 0x07u, 0xf8u, 0xbfu, 0x3du };
+    int err = gbt_hci_set_event_mask(io, evt_mask, cmd_timeout_us);
+    if (err != GBT_HCI_OK) return err;
+
+    /* Prefer Mode 2 (EIR + RSSI), falling back to Mode 1 (RSSI) then Mode 0 (Std). */
+    uint8_t st = GBT_HCI_STATUS_OK;
+    uint8_t mode = 2u;
+    err = gbt_hci_write_inquiry_mode(io, mode, cmd_timeout_us, &st);
+    if (err == GBT_HCI_STATUS) {
+        mode = 1u;
+        err = gbt_hci_write_inquiry_mode(io, mode, cmd_timeout_us, &st);
+        if (err == GBT_HCI_STATUS) {
+            mode = 0u;
+            err = gbt_hci_write_inquiry_mode(io, mode, cmd_timeout_us, &st);
+        }
+    }
+    res->last_hci_status = st;
+    if (err != GBT_HCI_OK) return err;
+    res->inquiry_mode = mode;
+
+    err = gbt_hci_inquiry_start(io, inq_length, max_responses, cmd_timeout_us, &st);
+    res->last_hci_status = st;
+    if (err != GBT_HCI_OK) return err;
+    res->inquiry_started = 1u;
+
+    uint64_t start = now_us ? now_us(now_ctx) : 0ULL;
+    unsigned budget_ms = ((unsigned)inq_length * 1280u) + 1500u;
+    uint64_t budget_us = (uint64_t)budget_ms * 1000ULL;
+    unsigned max_iters = (budget_ms / 50u) + 128u;
+    unsigned poll_us = 100000u;
+
+    for (unsigned iter = 0u; iter < max_iters; iter++) {
+        if (now_us) {
+            uint64_t elapsed = now_us(now_ctx) - start;
+            if (elapsed >= budget_us) break;
+            uint64_t rem = budget_us - elapsed;
+            poll_us = rem < 100000ULL ? (unsigned)rem : 100000u;
+            if (poll_us < 1000u) poll_us = 1000u;
+        }
+        struct gbt_hci_event ev;
+        int rerr = gbt_hci_recv_event(io, &ev, poll_us, 0u);
+        if (rerr == GBT_HCI_OK) {
+            if (ev.evt_code == (uint8_t)GBT_HCI_EVT_INQ_COMPLETE ||
+                ev.evt_code == (uint8_t)GBT_HCI_EVT_INQ_RESULT ||
+                ev.evt_code == (uint8_t)GBT_HCI_EVT_INQ_RESULT_RSSI ||
+                ev.evt_code == (uint8_t)GBT_HCI_EVT_EXT_INQ_RESULT) {
+                (void)gbt_hci_parse_bredr_inquiry_evt(&ev, res);
+                if (res->inquiry_complete) break;
+            }
+            continue;
+        }
+        if (rerr == GBT_HCI_TIMEOUT) {
+            if (!now_us) break;
+            continue;
+        }
+        break;
+    }
+
+    int end_err = GBT_HCI_OK;
+    if (!res->inquiry_complete) {
+        uint8_t cst = GBT_HCI_STATUS_OK;
+        int cerr = gbt_hci_inquiry_cancel(io, cmd_timeout_us, &cst);
+        if (cerr == GBT_HCI_OK) {
+            res->inquiry_canceled = 1u;
+        } else if (cerr == GBT_HCI_STATUS && cst == (uint8_t)GBT_HCI_STATUS_CMD_DISALLOWED) {
+            /* Inquiry Complete arrived concurrently right before Cancel reached controller. */
+            res->inquiry_complete = 1u;
+            res->complete_status = GBT_HCI_STATUS_OK;
+        } else {
+            res->last_hci_status = cst;
+            end_err = cerr;
+        }
+    } else if (res->complete_status != GBT_HCI_STATUS_OK) {
+        res->last_hci_status = res->complete_status;
+        end_err = GBT_HCI_STATUS;
+    }
+
+    gbt_hci_quiet_drain(io, cmd_timeout_us);
+    if (now_us) {
+        uint64_t elapsed_ms = (now_us(now_ctx) - start) / 1000ULL;
+        res->elapsed_ms = elapsed_ms <= 0xffffffffULL ? (uint32_t)elapsed_ms : 0xffffffffu;
+    }
+    return end_err;
 }
 
 /* EDL_PATCH_VER_REQ (0xFC00 [0x19]): supports WCN7850 CC-mode and legacy VSE-mode. */

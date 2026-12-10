@@ -150,6 +150,15 @@ static uint8_t *sim_cb0_walk(uint64_t iova, size_t len)
     return sim_pa_to_cpu((leaf & 0x0000fffffffff000ULL) + (iova & 4095u), len);
 }
 
+static uint32_t g_sim_2d_regs[0x10000];
+static uint32_t g_sim_ccu_buf[4096];
+static uint64_t g_sim_ccu_dst_iova = 0;
+static bool g_sim_ccu_dirty = false;
+static uint32_t g_sim_uche_buf[4096];
+static uint64_t g_sim_uche_dst_iova = 0;
+static bool g_sim_uche_dirty = false;
+static uint32_t g_sim_marker = 0;
+
 static void sim_exec_live_rb0()
 {
     uint32_t rptr = g_a750_gpu[0x806u];
@@ -185,6 +194,19 @@ static void sim_exec_live_rb0()
                 assert(ip != nullptr);
                 uint32_t ih = 0u;
                 memcpy(&ih, ip, 4u);
+                if ((ih & 0xf0000000u) == 0x40000000u) {
+                    /* PM4 Type-4 (PKT4) register write */
+                    uint32_t rcnt = ih & 0x7fu;
+                    uint32_t rbase = (ih >> 8) & 0x3ffffu;
+                    assert(rcnt > 0u && pos + 1u + rcnt <= ib_dw && rbase + rcnt <= 0x10000u);
+                    for (uint32_t k = 0u; k < rcnt; ++k) {
+                        uint32_t rv = 0u;
+                        memcpy(&rv, sim_cb0_walk(ib + (uint64_t)(pos + 1u + k) * 4u, 4u), 4u);
+                        g_sim_2d_regs[rbase + k] = rv;
+                    }
+                    pos += 1u + rcnt;
+                    continue;
+                }
                 uint32_t iop = (ih >> 16) & 0x7fu;
                 uint32_t icnt = ih & 0x7fffu;
                 if (iop == 0x3du && icnt == 3u) {
@@ -197,6 +219,53 @@ static void sim_exec_live_rb0()
                     if (!g_ib1_drop_write || writes < 2u)
                         memcpy(dp, &val, 4u);
                     ++writes;
+                } else if (iop == 0x65u && icnt == 1u) {
+                    memcpy(&g_sim_marker, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                } else if (iop == 0x2cu && icnt == 1u) {
+                    /* Adreno 750v2 CP_BLIT(BLIT_OP_SCALE) via CB0 LPAE into simulated CCU */
+                    uint32_t blit_op = 0u;
+                    memcpy(&blit_op, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                    assert(blit_op == 3u && g_sim_marker == 12u);
+                    assert(g_sim_2d_regs[0x88e5u] == 0xc0000000u && g_sim_2d_regs[0x8e07u] == 0x68u);
+                    assert(g_sim_2d_regs[0x8c00u] == g_sim_2d_regs[0x8400u]);
+                    uint64_t dst_va = (uint64_t)g_sim_2d_regs[0x8c18u] | ((uint64_t)g_sim_2d_regs[0x8c19u] << 32);
+                    uint32_t dst_pitch = g_sim_2d_regs[0x8c1au] << 6;
+                    uint32_t br = g_sim_2d_regs[0x8406u];
+                    uint32_t w = (br & 0x3fffu) + 1u, h = ((br >> 16) & 0x3fffu) + 1u;
+                    assert(w == 64u && h == 64u && dst_pitch == 256u);
+                    g_sim_ccu_dst_iova = dst_va;
+                    if (g_sim_2d_regs[0x8c00u] & (1u << 7)) {
+                        uint32_t pix = (g_sim_2d_regs[0x8c2cu] & 0xffu) |
+                                       ((g_sim_2d_regs[0x8c2du] & 0xffu) << 8) |
+                                       ((g_sim_2d_regs[0x8c2eu] & 0xffu) << 16) |
+                                       ((g_sim_2d_regs[0x8c2fu] & 0xffu) << 24);
+                        for (uint32_t k = 0u; k < 4096u; ++k) g_sim_ccu_buf[k] = pix;
+                    } else {
+                        uint64_t src_va = (uint64_t)g_sim_2d_regs[0xb2c2u] | ((uint64_t)g_sim_2d_regs[0xb2c3u] << 32);
+                        assert((g_sim_2d_regs[0xb2c4u] >> 3) == 256u);
+                        for (uint32_t k = 0u; k < 4096u; ++k) {
+                            uint8_t *sp = sim_cb0_walk(src_va + (uint64_t)k * 4u, 4u);
+                            assert(sp != nullptr);
+                            memcpy(&g_sim_ccu_buf[k], sp, 4u);
+                        }
+                    }
+                    g_sim_ccu_dirty = true;
+                } else if (iop == 0x46u && icnt == 1u) {
+                    uint32_t ev = 0u;
+                    memcpy(&ev, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                    if ((ev & 0xffu) == 0x21u && g_sim_ccu_dirty) { /* CCU_CLEAN_COLOR */
+                        memcpy(g_sim_uche_buf, g_sim_ccu_buf, sizeof(g_sim_uche_buf));
+                        g_sim_uche_dst_iova = g_sim_ccu_dst_iova;
+                        g_sim_ccu_dirty = false;
+                        g_sim_uche_dirty = true;
+                    } else if ((ev & 0xffu) == 0x31u && g_sim_uche_dirty) { /* CACHE_CLEAN */
+                        for (uint32_t k = 0u; k < 4096u; ++k) {
+                            uint8_t *dp = sim_cb0_walk(g_sim_uche_dst_iova + (uint64_t)k * 4u, 4u);
+                            assert(dp != nullptr);
+                            memcpy(dp, &g_sim_uche_buf[k], 4u);
+                        }
+                        g_sim_uche_dirty = false;
+                    }
                 }
                 pos += 1u + icnt;
             }
@@ -482,6 +551,7 @@ static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_live.h"
+#include "giulia_gpu_a750_blit.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_fence_provider.h"
 #include "giulia_gpu_platform.h"
@@ -529,6 +599,8 @@ struct GiuliaGPU : public IOService {
     int a750Ib1Command();
     int a750OnlineCommand();
     int a750OfflineCommand();
+    int a750BlitCommand();
+    int a750UabiSmokeCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     using IOService::newUserClient;
@@ -1180,6 +1252,62 @@ int main()
         assert(g_live_bufs == 5);
         while (!g_all_host_bufs.empty())
             g_all_host_bufs.back()->release();
+
+        /* 16. Milestone G5C: gpu.a750.uabi_smoke (standalone auto-online/offline + already-online) */
+        gpu.gmuFaulted = false;
+        gpu.hardwareReady = false;
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_logs.clear();
+        assert(gpu.a750UabiSmokeCommand() == 0);
+        assert(!gpu.isLiveOnline()); /* auto-offlined since it wasn't online before */
+        assert(has_log("GIULIA GPU A750 UABI_SMOKE: bo ib=0x43a00000 res=0x43a04000"));
+        assert(has_log("w0=0xcafebabe w1=0x1337c0de"));
+        assert(has_log("GIULIA GPU A750 UABI_SMOKE: result=ok err=0 smoke_ok=1 kept_online=0 acceleration=0"));
+        assert(g_live_bufs == 0 && g_live_descs == 0 && g_live_maps == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0);
+
+        /* 17. Milestone G5C: gpu.a750.blit (64x64 Fill 0xFF336699 + 64x64 Copy via CB0 L2[29] + CCU/UCHE flush) */
+        /* 17a. Standalone: auto-online -> Pass A Fill -> Pass B Copy -> auto-offline (0 leaks) */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_logs.clear();
+        assert(gpu.a750BlitCommand() == 0);
+        assert(!gpu.isLiveOnline());
+        assert(has_log("GIULIA GPU A750 BLIT: bo ib=0x43a00000 src=0x43a04000 dst=0x43a08000"));
+        assert(has_log("GIULIA GPU A750 BLIT: fill ok=1 mis=0 p0=0xff336699 pN=0xff336699"));
+        assert(has_log("GIULIA GPU A750 BLIT: copy ok=1 mis=0"));
+        assert(has_log("GIULIA GPU A750 BLIT: result=ok err=0 fill_ok=1 copy_ok=1 acceleration=0"));
+        assert(g_live_bufs == 0 && g_live_descs == 0 && g_live_maps == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0);
+
+        /* 17b. Already online: gpu.a750.online -> uabi_smoke -> blit -> stays online -> offline (0 leaks) */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.isLiveOnline());
+        g_logs.clear();
+        assert(gpu.a750UabiSmokeCommand() == 0);
+        assert(gpu.isLiveOnline());
+        assert(has_log("kept_online=1"));
+        g_logs.clear();
+        assert(gpu.a750BlitCommand() == 0);
+        assert(gpu.isLiveOnline());
+        assert(has_log("kept_online=1"));
+        assert(has_log("GIULIA GPU A750 BLIT: result=ok err=0 fill_ok=1 copy_ok=1 acceleration=0"));
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(!gpu.isLiveOnline());
+
         g_smoke_gpu = nullptr;
         IOLockFree(gpu.liveLock);
         gpu.liveLock = nullptr;
@@ -1211,6 +1339,7 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_live.h"
+#include "giulia_gpu_a750_blit.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
@@ -1379,7 +1508,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -1402,6 +1531,8 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750Ib1Command', start_body)
         self.assertNotIn('a750OnlineCommand', start_body)
         self.assertNotIn('a750OfflineCommand', start_body)
+        self.assertNotIn('a750BlitCommand', start_body)
+        self.assertNotIn('a750UabiSmokeCommand', start_body)
 
 
 if __name__ == '__main__':

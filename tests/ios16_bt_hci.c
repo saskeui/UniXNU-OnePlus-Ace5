@@ -81,6 +81,22 @@ struct mock_hw {
     unsigned peer_scan_en_seen;
     unsigned peer_scan_dis_seen;
     unsigned peer_le_feat_seen;
+    /* Wave 11B: BLE 5.0/5.4 Extended Scan + Legacy/Ext Mutex + Classic BR/EDR Inquiry mock state. */
+    unsigned peer_resets_seen;
+    unsigned peer_enforce_scan_mutex;
+    unsigned peer_scan_api_locked;   /* 0=none, 1=legacy, 2=extended (cleared on HCI_RESET) */
+    unsigned peer_reject_coded_phy;
+    unsigned peer_ext_scan_params_seen;
+    unsigned peer_ext_scan_en_seen;
+    unsigned peer_ext_scan_dis_seen;
+    uint8_t  peer_ext_scan_last_phys;
+    unsigned peer_inq_mode_seen;
+    unsigned peer_reject_eir_mode;
+    uint8_t  peer_inq_mode;
+    unsigned peer_inq_start_seen;
+    unsigned peer_inq_cancel_seen;
+    unsigned peer_omit_inq_complete;
+    unsigned peer_inq_cancel_disallowed;
     /* Strict QCA IBS simulation (reproduces live Ace 5 rx_fifo=1/48 0xFE / 0xFD storm). */
     unsigned peer_ibs_strict;
     unsigned peer_ibs_rx_asleep;
@@ -153,6 +169,19 @@ static void peer_emit_vse(const uint8_t *body, size_t len)
     pkt[2] = (uint8_t)len;
     if (len) memcpy(pkt + 3u, body, len);
     peer_emit_raw(pkt, 3u + len);
+}
+
+static void peer_emit_cmd_status(uint16_t op, uint8_t status)
+{
+    uint8_t pkt[7];
+    pkt[0] = (uint8_t)GBT_H4_EVT;
+    pkt[1] = (uint8_t)GBT_HCI_EVT_CMD_STATUS;
+    pkt[2] = 4u;
+    pkt[3] = status;
+    pkt[4] = 0x01u;
+    pkt[5] = (uint8_t)(op & 0xffu);
+    pkt[6] = (uint8_t)((op >> 8) & 0xffu);
+    peer_emit_raw(pkt, sizeof(pkt));
 }
 
 static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
@@ -292,6 +321,8 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
             rx_push_byte((uint8_t)GBT_IBS_WAKE_ACK);
             rx_push_byte(0xaau);
         }
+        hw.peer_resets_seen++;
+        hw.peer_scan_api_locked = 0u;
         uint8_t st = GBT_HCI_STATUS_OK;
         peer_emit_cc(op, &st, 1u);
     } else if (op == GBT_HCI_OP_READ_BD_ADDR) {
@@ -332,8 +363,16 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
     } else if (op == GBT_HCI_OP_LE_SET_SCAN_PARAM && plen == 7u) {
         assert(p[0] == 0x00u); /* passive scan only */
         hw.peer_scan_params_seen++;
-        uint8_t st = GBT_HCI_STATUS_OK;
-        peer_emit_cc(op, &st, 1u);
+        if (hw.peer_enforce_scan_mutex &&
+            hw.peer_scan_api_locked == (unsigned)GBT_LE_SCAN_API_EXTENDED) {
+            uint8_t st = (uint8_t)GBT_HCI_STATUS_CMD_DISALLOWED;
+            peer_emit_cc(op, &st, 1u);
+        } else {
+            if (hw.peer_enforce_scan_mutex)
+                hw.peer_scan_api_locked = (unsigned)GBT_LE_SCAN_API_LEGACY;
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+        }
     } else if (op == GBT_HCI_OP_LE_SET_SCAN_EN && plen == 2u) {
         if (p[0] == 1u) {
             hw.peer_scan_en_seen++;
@@ -394,6 +433,179 @@ static void peer_handle_hci_cmd(const uint8_t *frame, size_t len)
             uint8_t st = GBT_HCI_STATUS_OK;
             peer_emit_cc(op, &st, 1u);
         }
+    } else if (op == GBT_HCI_OP_LE_SET_EXT_SCAN_P && plen >= 8u) {
+        uint8_t phys = p[2];
+        size_t n_phys = ((phys & 0x01u) ? 1u : 0u) + ((phys & 0x04u) ? 1u : 0u);
+        assert(n_phys >= 1u && plen == (uint8_t)(3u + n_phys * 5u));
+        for (size_t k = 0u; k < n_phys; k++) assert(p[3u + k * 5u] == 0x00u); /* passive only */
+        hw.peer_ext_scan_params_seen++;
+        hw.peer_ext_scan_last_phys = phys;
+        if (hw.peer_enforce_scan_mutex &&
+            hw.peer_scan_api_locked == (unsigned)GBT_LE_SCAN_API_LEGACY) {
+            uint8_t st = (uint8_t)GBT_HCI_STATUS_CMD_DISALLOWED;
+            peer_emit_cc(op, &st, 1u);
+        } else if (hw.peer_reject_coded_phy && (phys & (uint8_t)GBT_BLE_PHY_CODED_BIT)) {
+            uint8_t st = 0x11u; /* Unsupported Feature or Parameter Value */
+            peer_emit_cc(op, &st, 1u);
+        } else {
+            if (hw.peer_enforce_scan_mutex)
+                hw.peer_scan_api_locked = (unsigned)GBT_LE_SCAN_API_EXTENDED;
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+        }
+    } else if (op == GBT_HCI_OP_LE_SET_EXT_SCAN_EN && plen == 6u) {
+        if (p[0] == 1u) {
+            hw.peer_ext_scan_en_seen++;
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+            /* Multi-report (num=2) subevent 0x0D:
+             *   Report 0: True BLE 5.0 EXT_CONN (0x0001), 1M/2M PHY, SID=5, TxP=+4, RSSI=-51,
+             *             AD Flags=0x06, Apple 0x004c, Complete Name "Ace5-BLE54-2M" (ad_len=24).
+             *   Report 1: True BLE 5.0 EXT_NONCONN (0x0000), Coded/Coded PHY, SID=0x0a,
+             *             TxP=0x7f (unavail -> AD TxP=-8), RSSI=-89, Anon (0xff), Name "LR-Coded" (ad_len=13). */
+            const uint8_t ext_multi[] = {
+                0x04u, 0x3eu, (uint8_t)(2u + (24u + 24u) + (24u + 13u)),
+                0x0du, 0x02u,
+                /* Report 0 (24 + 24 = 48 B) */
+                0x01u, 0x00u, /* ext_evt = EXT_CONN (bit4=0 -> extended PDU) */
+                0x01u,        /* addr_type = rnd */
+                0x54, 0x50, 0x78, 0x50, 0xbe, 0xef,
+                0x01u, 0x02u, /* pri_phy=1M, sec_phy=2M */
+                0x05u,        /* adv_sid=5 */
+                0x04u,        /* tx_power=+4 dBm */
+                (uint8_t)(int8_t)-51, /* rssi */
+                0x00u, 0x00u, 0x00u, 0,0,0,0,0,0, /* periodic + direct */
+                24u,          /* ad_len = 3 + 6 + 15 */
+                2u, 0x01u, 0x06u,
+                5u, 0xffu, 0x4cu, 0x00u, 0x10u, 0x07u,
+                14u, 0x09u, 'A','c','e','5','-','B','L','E','5','4','-','2','M',
+                /* Report 1 (24 + 13 = 37 B) */
+                0x00u, 0x00u, /* ext_evt = EXT_NONCONN (bit4=0 -> extended PDU) */
+                0xffu,        /* addr_type = anonymous */
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x03u, 0x03u, /* pri_phy=Coded, sec_phy=Coded */
+                0x0au,        /* adv_sid=10 */
+                0x7fu,        /* tx_power unavailable in header */
+                (uint8_t)(int8_t)-89, /* rssi */
+                0x00u, 0x00u, 0x00u, 0,0,0,0,0,0,
+                13u,          /* ad_len = 3 + 10 */
+                2u, 0x0au, (uint8_t)(int8_t)-8, /* AD TX Power = -8 dBm */
+                9u, 0x08u, 'L','R','-','C','o','d','e','d'
+            };
+            /* Legacy-wrapped subevent 0x0D report (evt=0x0013 bit4=1). */
+            const uint8_t ext_leg[] = {
+                0x04u, 0x3eu, (uint8_t)(2u + 24u + 13u),
+                0x0du, 0x01u,
+                0x13u, 0x00u, /* LEG_ADV_IND */
+                0x00u,        /* pub */
+                0x67, 0xc2, 0xd8, 0x94, 0xf0, 0xe8,
+                0x01u, 0x00u, /* pri_phy=1M, sec_phy=none */
+                0xffu, 0x7fu, /* no SID, no TxP */
+                (uint8_t)(int8_t)-64,
+                0x00u, 0x00u, 0x00u, 0,0,0,0,0,0,
+                13u,
+                5u, 0xffu, 0xa8u, 0x06u, 0x01u, 0x02u,
+                6u, 0x09u, 'm','i','d','e','a'
+            };
+            peer_emit_raw(ext_multi, sizeof(ext_multi));
+            peer_emit_raw(ext_leg, sizeof(ext_leg));
+        } else {
+            hw.peer_ext_scan_dis_seen++;
+            const uint8_t trailing_ext[] = {
+                0x04u, 0x3eu, 26u, 0x0du, 0x01u, 0x13u, 0x00u, 0x00u,
+                0x67, 0xc2, 0xd8, 0x94, 0xf0, 0xe8,
+                0x01u, 0x00u, 0xffu, 0x7fu, (uint8_t)(int8_t)-65,
+                0x00u, 0x00u, 0x00u, 0,0,0,0,0,0, 0u
+            };
+            for (unsigned k = 0u; k < 4u; k++) peer_emit_raw(trailing_ext, sizeof(trailing_ext));
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+        }
+    } else if (op == GBT_HCI_OP_WRITE_INQ_MODE && plen == 1u) {
+        hw.peer_inq_mode_seen++;
+        if (hw.peer_reject_eir_mode && p[0] == 2u) {
+            uint8_t st = 0x11u;
+            peer_emit_cc(op, &st, 1u);
+        } else {
+            hw.peer_inq_mode = p[0];
+            uint8_t st = GBT_HCI_STATUS_OK;
+            peer_emit_cc(op, &st, 1u);
+        }
+    } else if (op == GBT_HCI_OP_INQUIRY && plen == 5u) {
+        assert(p[0] == 0x33u && p[1] == 0x8bu && p[2] == 0x9eu); /* GIAC LAP 0x9E8B33 */
+        hw.peer_inq_start_seen++;
+        peer_emit_cmd_status(op, GBT_HCI_STATUS_OK);
+
+        /* 1. Event 0x2F: Extended Inquiry Result (255 B payload = 1 + 14 + 240 EIR). */
+        uint8_t eir_pkt[258];
+        memset(eir_pkt, 0, sizeof(eir_pkt));
+        eir_pkt[0] = (uint8_t)GBT_H4_EVT;
+        eir_pkt[1] = (uint8_t)GBT_HCI_EVT_EXT_INQ_RESULT;
+        eir_pkt[2] = 255u;
+        eir_pkt[3] = 1u; /* num_responses = 1 */
+        eir_pkt[4] = 0x10u; eir_pkt[5] = 0x20u; eir_pkt[6] = 0x30u;
+        eir_pkt[7] = 0x40u; eir_pkt[8] = 0x50u; eir_pkt[9] = 0x60u;
+        eir_pkt[10] = 1u;   /* pscan_rep_mode */
+        eir_pkt[11] = 0u;   /* reserved */
+        eir_pkt[12] = 0x04u; eir_pkt[13] = 0x04u; eir_pkt[14] = 0x24u; /* CoD 0x240404 audio-video */
+        eir_pkt[15] = 0x34u; eir_pkt[16] = 0x12u; /* clock_offset 0x1234 */
+        eir_pkt[17] = (uint8_t)(int8_t)-47;       /* RSSI -47 dBm */
+        /* EIR LTV structures at offset 18: Complete Name "WH-1000XM5", TX Power +4, Sony 0x012d. */
+        const uint8_t eir_body[] = {
+            11u, 0x09u, 'W','H','-','1','0','0','0','X','M','5',
+            2u,  0x0au, 0x04u,
+            4u,  0xffu, 0x2du, 0x01u, 0x99u
+        };
+        memcpy(eir_pkt + 18u, eir_body, sizeof(eir_body));
+        peer_emit_raw(eir_pkt, sizeof(eir_pkt));
+
+        /* 2. Event 0x22: Inquiry Result with RSSI (multi-response num=2: phone + dup of WH-1000XM5). */
+        const uint8_t rssi_pkt[] = {
+            0x04u, 0x22u, (uint8_t)(1u + 2u * 14u),
+            2u,
+            /* Dev B: phone CoD 0x5a020c, RSSI -62 */
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01,
+            0x01u, 0x00u,
+            0x0cu, 0x02u, 0x5au,
+            0x78u, 0x56u,
+            (uint8_t)(int8_t)-62,
+            /* Dup of Dev A: updates RSSI -47 -> -45 while preserving EIR name! */
+            0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u,
+            0x01u, 0x00u,
+            0x04u, 0x04u, 0x24u,
+            0x35u, 0x12u,
+            (uint8_t)(int8_t)-45
+        };
+        peer_emit_raw(rssi_pkt, sizeof(rssi_pkt));
+
+        /* 3. Event 0x02: Standard Inquiry Result (num=1: peripheral CoD 0x002540). */
+        const uint8_t std_pkt[] = {
+            0x04u, 0x02u, 15u,
+            1u,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x09,
+            0x02u, 0x00u, 0x00u,
+            0x40u, 0x25u, 0x00u,
+            0x22u, 0x11u
+        };
+        peer_emit_raw(std_pkt, sizeof(std_pkt));
+
+        if (!hw.peer_omit_inq_complete) {
+            const uint8_t done_pkt[4] = { 0x04u, 0x01u, 1u, GBT_HCI_STATUS_OK };
+            peer_emit_raw(done_pkt, sizeof(done_pkt));
+        }
+    } else if (op == GBT_HCI_OP_INQUIRY_CANCEL && plen == 0u) {
+        hw.peer_inq_cancel_seen++;
+        /* Emit 2 trailing 0x22 inquiry results right before 0x0402 CC! */
+        const uint8_t trailing_inq[] = {
+            0x04u, 0x22u, 15u, 1u,
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01,
+            0x01u, 0x00u, 0x0cu, 0x02u, 0x5au, 0x79u, 0x56u, (uint8_t)(int8_t)-63
+        };
+        peer_emit_raw(trailing_inq, sizeof(trailing_inq));
+        peer_emit_raw(trailing_inq, sizeof(trailing_inq));
+        uint8_t st = hw.peer_inq_cancel_disallowed ?
+            (uint8_t)GBT_HCI_STATUS_CMD_DISALLOWED : (uint8_t)GBT_HCI_STATUS_OK;
+        peer_emit_cc(op, &st, 1u);
     }
 }
 
@@ -2143,6 +2355,195 @@ static void test_wave10b_uart_rx_unget_and_stash_bounds(void)
     assert(gbt_uart_rx_unget(&g_uart, 0x00u) == GBT_UART_ARGUMENT);
 }
 
+/* --- Suite 21: Wave 11B BLE 5.0/5.4 Extended Scan (0x2041/0x2042, Multi-Report 0x0D, PHY, IBS) --- */
+static void test_wave11b_ble_ext_scan_multi_report_phy_and_ibs(void)
+{
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    hw.peer_ibs_strict = 1u;
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_retransmit_fd = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND);
+
+    unsigned api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+    struct gbt_ble_scan_result sr;
+    uint8_t want_phys = (uint8_t)(GBT_BLE_PHY_1M_BIT | GBT_BLE_PHY_CODED_BIT);
+    assert(gbt_hci_ble_ext_passive_scan(&hci_io, want_phys, 200u, 5000u,
+                                        mock_now_us, &hw, &api_mode, &sr) == GBT_HCI_OK);
+    assert(api_mode == (unsigned)GBT_LE_SCAN_API_EXTENDED);
+    assert(sr.is_extended_scan == 1u && sr.used_phys == want_phys);
+    assert(sr.scan_enable_ok == 1u && sr.scan_disable_ok == 1u && sr.scan_api_reset_done == 0u);
+    assert(hw.peer_ext_scan_params_seen == 1u && hw.peer_ext_scan_en_seen == 1u &&
+           hw.peer_ext_scan_dis_seen == 1u && hw.peer_ext_scan_last_phys == want_phys);
+    assert(sr.total_reports == 3u && sr.ext_pdu_reports == 2u && sr.legacy_pdu_reports == 1u);
+    assert(sr.unique_count == 3u && sr.invalid_events == 0u);
+
+    /* Dev 0: True BLE 5.0 Extended PDU on 1M/2M PHY, SID=5, TxP=+4, Apple 0x004c, "Ace5-BLE54-2M". */
+    assert(sr.devs[0].is_extended == 1u && sr.devs[0].ext_event_type == 0x0001u);
+    assert(sr.devs[0].primary_phy == 1u && sr.devs[0].secondary_phy == 2u);
+    assert(sr.devs[0].adv_sid == 5u && sr.devs[0].has_tx_power == 1u && sr.devs[0].tx_power == 4);
+    assert(sr.devs[0].last_rssi == -51 && sr.devs[0].has_flags == 1u && sr.devs[0].ad_flags == 0x06u);
+    assert(sr.devs[0].has_mfg == 1u && sr.devs[0].mfg_company_id == 0x004cu);
+    assert(sr.devs[0].has_name == 1u && strcmp(sr.devs[0].name, "Ace5-BLE54-2M") == 0);
+
+    /* Dev 1: Coded/Coded anonymous report with AD TX Power fallback (-8 dBm) & "LR-Coded". */
+    assert(sr.devs[1].is_extended == 1u && sr.devs[1].ext_event_type == 0x0000u);
+    assert(sr.devs[1].addr_type == 0xffu && sr.devs[1].primary_phy == 3u && sr.devs[1].secondary_phy == 3u);
+    assert(sr.devs[1].adv_sid == 0x0au && sr.devs[1].has_tx_power == 1u && sr.devs[1].tx_power == -8);
+    assert(sr.devs[1].last_rssi == -89 && strcmp(sr.devs[1].name, "LR-Coded") == 0);
+
+    /* Dev 2: Legacy PDU wrapped in 0x0D report (0x0013), 1M/none, mfg=0x06a8, "midea". */
+    assert(sr.devs[2].is_extended == 1u && sr.devs[2].ext_event_type == 0x0013u);
+    assert(sr.devs[2].primary_phy == 1u && sr.devs[2].secondary_phy == 0u && sr.devs[2].adv_sid == 0xffu);
+    assert(sr.devs[2].has_tx_power == 0u && sr.devs[2].mfg_company_id == 0x06a8u);
+    assert(strcmp(sr.devs[2].name, "midea") == 0);
+
+    /* IBS handshake verified cleanly end-to-end. */
+    assert(g_ibs.rx_sleep_ind == 1u && g_ibs.tx_wake_ind >= 1u && g_ibs.rx_wake_ack >= 1u);
+    assert(g_ibs.rx_wake_ind >= 1u && g_ibs.tx_wake_ack >= 1u && g_ibs.wake_timeouts == 0u);
+
+    /* Coded PHY rejection falls back cleanly to LE 1M PHY only! */
+    hw.peer_reject_coded_phy = 1u;
+    hw.peer_ext_scan_params_seen = 0u;
+    assert(gbt_hci_ble_ext_passive_scan(&hci_io, want_phys, 200u, 5000u,
+                                        mock_now_us, &hw, &api_mode, &sr) == GBT_HCI_OK);
+    assert(hw.peer_ext_scan_params_seen == 2u && sr.used_phys == (uint8_t)GBT_BLE_PHY_1M_BIT);
+
+    /* Adversarial truncated multi-report 0x0D rejected safely without OOB read. */
+    struct gbt_hci_event bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.evt_code = (uint8_t)GBT_HCI_EVT_LE_META;
+    bad.plen = 26u;
+    bad.payload[0] = (uint8_t)GBT_LE_SUBEVT_EXT_ADV_REPORT;
+    bad.payload[1] = 2u; /* claims 2 reports in 26 bytes -> 2nd report truncated */
+    assert(gbt_hci_parse_le_adv_report(&bad, &sr) == GBT_HCI_PROTOCOL);
+    assert(sr.invalid_events == 1u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
+/* --- Suite 22: Wave 11B Legacy vs Extended LE Scan Mutual Exclusion & Auto-Reset --- */
+static void test_wave11b_scan_api_mutual_exclusion_auto_reset(void)
+{
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    hw.peer_enforce_scan_mutex = 1u;
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+
+    unsigned api_mode = (unsigned)GBT_LE_SCAN_API_NONE;
+    struct gbt_ble_scan_result sr;
+
+    /* 1. Start with Legacy bt.scan -> locks controller into LEGACY mode (0 resets). */
+    assert(gbt_hci_ble_passive_scan_ex(&hci_io, 200u, 5000u, mock_now_us, &hw, &api_mode, &sr) == GBT_HCI_OK);
+    assert(api_mode == (unsigned)GBT_LE_SCAN_API_LEGACY && sr.scan_api_reset_done == 0u);
+    assert(hw.peer_scan_api_locked == (unsigned)GBT_LE_SCAN_API_LEGACY && hw.peer_resets_seen == 0u);
+
+    /* 2. Switch Legacy -> Extended via tracked api_mode -> proactive HCI_Reset avoids 0x0C! */
+    assert(gbt_hci_ble_ext_passive_scan(&hci_io, (uint8_t)GBT_BLE_PHY_1M_BIT, 200u, 5000u,
+                                        mock_now_us, &hw, &api_mode, &sr) == GBT_HCI_OK);
+    assert(api_mode == (unsigned)GBT_LE_SCAN_API_EXTENDED && sr.scan_api_reset_done == 1u);
+    assert(hw.peer_scan_api_locked == (unsigned)GBT_LE_SCAN_API_EXTENDED && hw.peer_resets_seen == 1u);
+
+    /* 3. Switch Extended -> Legacy via UNTRACKED caller (NULL api_mode) -> hits real 0x0C,
+     *    auto-issues HCI_Reset, retries 0x200B, and succeeds cleanly! */
+    assert(gbt_hci_ble_passive_scan(&hci_io, 200u, 5000u, mock_now_us, &hw, &sr) == GBT_HCI_OK);
+    assert(sr.scan_api_reset_done == 1u && sr.last_hci_status == GBT_HCI_STATUS_OK);
+    assert(hw.peer_scan_api_locked == (unsigned)GBT_LE_SCAN_API_LEGACY && hw.peer_resets_seen == 2u);
+
+    /* 4. Switch Legacy -> Extended via UNTRACKED caller (NULL api_mode) -> hits real 0x0C,
+     *    auto-issues HCI_Reset, retries 0x2041, and succeeds cleanly! */
+    assert(gbt_hci_ble_ext_passive_scan(&hci_io, (uint8_t)GBT_BLE_PHY_1M_BIT, 200u, 5000u,
+                                        mock_now_us, &hw, NULL, &sr) == GBT_HCI_OK);
+    assert(sr.scan_api_reset_done == 1u && sr.last_hci_status == GBT_HCI_STATUS_OK);
+    assert(hw.peer_scan_api_locked == (unsigned)GBT_LE_SCAN_API_EXTENDED && hw.peer_resets_seen == 3u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
+/* --- Suite 23: Wave 11B Classic BR/EDR Inquiry (0x0C45/0x0401/0x0402, 0x2F EIR, CVE-2020-36386) --- */
+static void test_wave11b_bredr_classic_inquiry_eir_and_cancel(void)
+{
+    /* Part A: Full EIR Inquiry under strict bidirectional QCA IBS with 0xFE sitting in FIFO. */
+    reset_hw();
+    gbt_ibs_reset(&g_ibs, 1u);
+    assert(gbt_uart_init_fifo(&uart_io, &g_uart, 115200u, 1u) == GBT_UART_OK);
+    hw.peer_ibs_strict = 1u;
+    hw.peer_ibs_rx_asleep = 1u;
+    hw.peer_ibs_tx_asleep = 1u;
+    hw.peer_ibs_retransmit_fd = 1u;
+    rx_push_byte((uint8_t)GBT_IBS_SLEEP_IND);
+
+    struct gbt_bredr_inq_result inq;
+    assert(gbt_hci_bredr_inquiry(&hci_io, 3u, 0u, 5000u, mock_now_us, &hw, &inq) == GBT_HCI_OK);
+    assert(hw.peer_inq_mode_seen == 1u && hw.peer_inq_mode == 2u && hw.peer_inq_start_seen == 1u);
+    assert(hw.peer_inq_cancel_seen == 0u);
+    assert(inq.inquiry_mode == 2u && inq.inquiry_length == 3u && inq.inquiry_started == 1u);
+    assert(inq.inquiry_complete == 1u && inq.complete_status == 0u && inq.inquiry_canceled == 0u);
+    assert(inq.total_reports == 4u && inq.eir_reports == 1u && inq.rssi_reports == 2u &&
+           inq.std_reports == 1u && inq.unique_count == 3u && inq.invalid_events == 0u);
+
+    /* Dev 0: WH-1000XM5 from 0x2F EIR, dup-updated by 0x22 RSSI (-47 -> -45), Sony 0x012d, TXP +4. */
+    assert(inq.devs[0].cod == 0x240404u && inq.devs[0].has_eir == 1u && inq.devs[0].seen_count == 2u);
+    assert(inq.devs[0].has_rssi == 1u && inq.devs[0].last_rssi == -45);
+    assert(inq.devs[0].has_tx_power == 1u && inq.devs[0].tx_power == 4);
+    assert(inq.devs[0].has_mfg == 1u && inq.devs[0].mfg_company_id == 0x012du);
+    assert(inq.devs[0].has_name == 1u && strcmp(inq.devs[0].name, "WH-1000XM5") == 0);
+
+    /* Dev 1: Phone from 0x22 RSSI, CoD 0x5a020c, RSSI -62. */
+    assert(inq.devs[1].cod == 0x5a020cu && inq.devs[1].has_rssi == 1u && inq.devs[1].last_rssi == -62);
+    assert(inq.devs[1].has_name == 0u);
+
+    /* Dev 2: Peripheral from 0x02 standard Inquiry Result, CoD 0x002540, no RSSI. */
+    assert(inq.devs[2].cod == 0x002540u && inq.devs[2].has_rssi == 0u);
+
+    /* IBS counters verified clean. */
+    assert(g_ibs.rx_sleep_ind == 1u && g_ibs.tx_wake_ind >= 1u && g_ibs.rx_wake_ack >= 1u);
+    assert(g_ibs.rx_wake_ind >= 1u && g_ibs.tx_wake_ack >= 1u && g_ibs.wake_timeouts == 0u);
+
+    /* Part B: Missing Inquiry Complete (0x01) -> bounded timeout triggers HCI_Inquiry_Cancel (0x0402)! */
+    hw.peer_omit_inq_complete = 1u;
+    hw.peer_reject_eir_mode = 1u; /* also tests mode 2 -> mode 1 fallback! */
+    hw.peer_inq_cancel_seen = 0u;
+    assert(gbt_hci_bredr_inquiry(&hci_io, 1u, 0u, 5000u, NULL, NULL, &inq) == GBT_HCI_OK);
+    assert(inq.inquiry_mode == 1u && inq.inquiry_complete == 0u && inq.inquiry_canceled == 1u);
+    assert(hw.peer_inq_cancel_seen == 1u && inq.unique_count == 3u);
+
+    /* Part C: Concurrent Inquiry Complete race -> 0x0402 returns 0x0C Command Disallowed -> benign OK! */
+    hw.peer_inq_cancel_disallowed = 1u;
+    assert(gbt_hci_bredr_inquiry(&hci_io, 1u, 0u, 5000u, NULL, NULL, &inq) == GBT_HCI_OK);
+    assert(inq.inquiry_complete == 1u && inq.inquiry_canceled == 0u);
+
+    /* Part D: CVE-2020-36386 & malformed 0x02/0x22/0x2F bounds regression under ASan+UBSan! */
+    struct gbt_hci_event bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.evt_code = (uint8_t)GBT_HCI_EVT_EXT_INQ_RESULT;
+    bad.plen = 10u; /* < 15 B minimum */
+    bad.payload[0] = 1u;
+    assert(gbt_hci_parse_bredr_inquiry_evt(&bad, &inq) == GBT_HCI_PROTOCOL);
+
+    bad.plen = 255u;
+    bad.payload[0] = 2u; /* 0x2F must have num_responses == 1 */
+    assert(gbt_hci_parse_bredr_inquiry_evt(&bad, &inq) == GBT_HCI_PROTOCOL);
+
+    bad.evt_code = (uint8_t)GBT_HCI_EVT_INQ_RESULT_RSSI;
+    bad.plen = 15u;
+    bad.payload[0] = 50u; /* 50 * 14 > 14 */
+    assert(gbt_hci_parse_bredr_inquiry_evt(&bad, &inq) == GBT_HCI_PROTOCOL);
+
+    bad.evt_code = (uint8_t)GBT_HCI_EVT_INQ_RESULT;
+    bad.plen = 10u;
+    bad.payload[0] = 2u; /* 2 * 14 > 9 */
+    assert(gbt_hci_parse_bredr_inquiry_evt(&bad, &inq) == GBT_HCI_PROTOCOL);
+    assert(inq.invalid_events == 4u);
+
+    assert(gbt_uart_shutdown(&uart_io, &g_uart) == GBT_UART_OK);
+    gbt_ibs_reset(&g_ibs, 0u);
+}
+
 int main(void)
 {
     test_ro_probe_zero_writes_and_clock_gates();
@@ -2165,6 +2566,9 @@ int main(void)
     test_wave10b_ibs_sleep_wake_and_rx_fifo_1_48_regression();
     test_wave10b_ble_ad_flags_mfg_and_le_features();
     test_wave10b_uart_rx_unget_and_stash_bounds();
-    printf("ios16_bt_hci: all 20 suites passed\n");
+    test_wave11b_ble_ext_scan_multi_report_phy_and_ibs();
+    test_wave11b_scan_api_mutual_exclusion_auto_reset();
+    test_wave11b_bredr_classic_inquiry_eir_and_cancel();
+    printf("ios16_bt_hci: all 23 suites passed\n");
     return 0;
 }
