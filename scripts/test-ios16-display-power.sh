@@ -9,5 +9,8 @@ clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 clang -std=c11 -Wall -Wextra -Wconversion -Wno-sign-conversion -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   tests/ios16_display_dpu.c -o "$test_dir/dpu"
 "$test_dir/dpu"
+clang -std=c11 -Wall -Wextra -Wconversion -Wno-sign-conversion -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  tests/ios16_display_compositor.c -o "$test_dir/compositor"
+"$test_dir/compositor"
 python3 tests/ios16_display_power_runtime.py
 python3 tests/ios16_display_dpu_runtime.py
