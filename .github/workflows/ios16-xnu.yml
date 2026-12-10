@@ -41,6 +41,9 @@ env:
   MACOS_VERSION: '13.5'
   KERNEL_CONFIG: DEVELOPMENT
   MACHINE_CONFIG: SWEET
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_UPGRADE: '1'
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
 jobs:
   build:
     if: ${{ github.repository_owner == 'saskeui' }}
@@ -75,7 +78,9 @@ jobs:
           BEARSSL_PIN: 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
         run: |
           set -euo pipefail
-          brew install openssl@3
+          if ! brew list --versions openssl@3 >/dev/null 2>&1; then
+            brew install openssl@3
+          fi
           openssl_prefix=$(brew --prefix openssl@3)
           test -f "$openssl_prefix/include/openssl/evp.h"
           test -f "$openssl_prefix/lib/libcrypto.dylib"
@@ -200,7 +205,11 @@ jobs:
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
       - name: Select compatible Xcode and dependencies
         run: |
-          brew install jq gum bash cmake ninja
+          for pkg in jq gum bash cmake ninja; do
+            if ! brew list --versions "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
