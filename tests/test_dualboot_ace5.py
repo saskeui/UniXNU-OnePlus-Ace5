@@ -532,6 +532,7 @@ class TestPreflightAndBackupAce5(unittest.TestCase):
             self.assertFalse(r3["boot_a_status"]["pass"])
 
 
+@unittest.skipUnless(shutil.which("fdtput"), "fdtput not installed")
 class TestPackPayloadAvbAndSparse(unittest.TestCase):
     def _stage_inputs(self, td: Path) -> tuple[Path, Path, Path, Path]:
         fw = _build_synthetic_firmware_v4()

@@ -665,7 +665,7 @@ bool GiuliaGPU::start(IOService *provider)
     setProperty("GPUChipID",(unsigned long long)0x43051401,32);
     setProperty("GPUModel","Adreno750v2"); setProperty("HardwareReady",false);
     setProperty("BringupStage","host-memory-prepared");
-    setProperty(kIOUserClientClassKey,"GiuliaGPUUserClient");
+    setProperty("IOUserClientClass","GiuliaGPUUserClient");
     /* Pool adapter only: it establishes no mapping and performs no device
      * write until the worker is pinned and the platform is healthy. */
     hfiAllocInit();
