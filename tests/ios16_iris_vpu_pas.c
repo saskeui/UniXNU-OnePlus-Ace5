@@ -468,6 +468,37 @@ static void mock_fw_process_cmdq(struct mock_hw *hw)
         }
         givp_wr32(qh_msg + 52, new_msg_wr / 4u);
         hw->reg_intr_status |= GIVP_WRAPPER_INTR_A2HCPU_BIT;
+    } else if (pkt_type == GIVP_HFI_PROP_IMAGE_VERSION) {
+        static const char k_ver[] = "VIDEO.VPU.3.3-00068-PROD-1";
+        uint8_t ver_resp[96];
+        uint32_t ver_total = 96u;
+        memset(ver_resp, 0, sizeof(ver_resp));
+        givp_wr32(ver_resp + 0, ver_total);
+        givp_wr32(ver_resp + 4, 0u);
+        givp_wr32(ver_resp + 8, 101u);
+        givp_wr32(ver_resp + 28, 1u);
+        givp_wr32(ver_resp + 32 + 0, ver_total - 32u);
+        givp_wr32(ver_resp + 32 + 4, GIVP_HFI_PROP_IMAGE_VERSION);
+        givp_wr32(ver_resp + 32 + 8, GIVP_HFI_FW_FLAGS_SUCCESS);
+        givp_wr32(ver_resp + 32 + 12, GIVP_HFI_PAYLOAD_STRING);
+        givp_wr32(ver_resp + 32 + 16, GIVP_HFI_PORT_NONE);
+        givp_wr32(ver_resp + 32 + 20, pkt_id);
+        memcpy(ver_resp + 64, k_ver, sizeof(k_ver));
+
+        qh_msg = hw->ring->qtbl_va + 288u + GIVP_HFI_QID_MSG * 56u;
+        qbase_msg = hw->ring->qtbl_va + givp_hfi_queue_offset(GIVP_HFI_QID_MSG, q_bytes);
+        msg_wr_off = givp_rd32(qh_msg + 52) * 4u;
+        new_msg_wr = msg_wr_off + ver_total;
+        if (new_msg_wr < q_bytes) {
+            memcpy(qbase_msg + msg_wr_off, ver_resp, ver_total);
+        } else {
+            first_part = q_bytes - msg_wr_off;
+            memcpy(qbase_msg + msg_wr_off, ver_resp, first_part);
+            memcpy(qbase_msg, ver_resp + first_part, ver_total - first_part);
+            new_msg_wr -= q_bytes;
+        }
+        givp_wr32(qh_msg + 52, new_msg_wr / 4u);
+        hw->reg_intr_status |= GIVP_WRAPPER_INTR_A2HCPU_BIT;
     } else if (pkt_type == GIVP_HFI_CMD_POWER_COLLAPSE) {
         if (!hw->fail_hfi_pc_busy) {
             hw->reg_ctrl_status |= GIVP_CTRL_STATUS_PC_READY;
@@ -719,6 +750,13 @@ static void test_full_cold_boot_and_pc_prep(void)
         CHECK(rc == GIVP_OK, "HFI CMDQ + MSGQ wrap-around write/read succeeds");
     }
 
+    /* Query HFI_PROP_IMAGE_VERSION -> firmware build string. */
+    rc = givp_hfi_get_image_version(&ops, &ring, &st, 20u);
+    CHECK(rc == GIVP_OK && st.hfi_image_ver_ok == 1u
+          && strcmp(st.fw_image_version, "VIDEO.VPU.3.3-00068-PROD-1") == 0,
+          "HFI_PROP_IMAGE_VERSION retrieves Iris v3.3 firmware string");
+    CHECK(sizeof(struct givp_state) <= 16384u, "givp_state size <= 16384 B");
+
     /* HFI_SYS_PC_PREP handshake -> PC_READY. */
     rc = givp_hfi_sys_pc_prep(&ops, &ring, &st, 10u);
     CHECK(rc == GIVP_OK && st.hfi_pc_ready == 1u && st.phase == GIVP_PHASE_PC_READY,
@@ -727,8 +765,10 @@ static void test_full_cold_boot_and_pc_prep(void)
     /* Status formatter checks. */
     CHECK(giulia_iris_vpu_format_status(&st, status_buf, sizeof(status_buf)) > 40u,
           "status formatter produces full line");
-    CHECK(strstr(status_buf, "GIULIA IRIS VPU: phase=pc-ready rc=ok pas9=1") != NULL,
-          "status line contains phase/rc/pas9");
+    CHECK(strstr(status_buf, "GIULIA IRIS VPU: phase=pc-ready rc=ok pas9=1 auth=1") != NULL,
+          "status line contains phase/rc/pas9/auth");
+    CHECK(strstr(status_buf, "imgver=VIDEO.VPU.3.3-00068-PROD-1") != NULL,
+          "status line contains firmware image version");
     CHECK(giulia_iris_vpu_format_status(&st, tiny_buf, sizeof(tiny_buf)) == sizeof(tiny_buf) - 1u,
           "tiny buffer truncates safely with NUL");
     CHECK(giulia_iris_vpu_format_status(NULL, status_buf, sizeof(status_buf)) > 0u,

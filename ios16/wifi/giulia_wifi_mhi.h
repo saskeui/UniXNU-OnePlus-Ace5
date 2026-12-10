@@ -57,8 +57,9 @@ struct gwm_state {
     uint32_t stage,error,soc,major,bhi,bhie,chdb,erdb,ee,bhi_status,bhie_status;
     uint32_t last_register,last_value,sequence;
     uint32_t mhi_status,bhi_ee,bhi_errcode,bhi_errdbg[3],rddm_status,rddm_armed;
-    uint32_t rddm_bt[6],rddm_frame[4];
-    unsigned rddm_bt_count,rddm_elf_phnum;
+    uint32_t rddm_bt[6],rddm_frame[4],rddm_err[4];
+    uint32_t rddm_sfr_size,rddm_sram_base,rddm_sram_size,rddm_sram_off;
+    unsigned rddm_bt_count,rddm_bt_mode,rddm_elf_phnum,rddm_sram_verified;
     char rddm_sfr[GWM_RDDM_SFR_MAX];
     unsigned bus_master,quarantined,running;
     unsigned ev_cons[2],ev_free[2],cmd_wp,cmd_pending,cmd_slot,cmd_channel,cmd_result;
@@ -177,35 +178,187 @@ static inline int gwm_parse_hex32(const char *p,const char **end_out,uint32_t *o
     if(end_out) *end_out=p;
     *out=v;return 1;
 }
-static inline int gwm_rddm_va_u32(const volatile unsigned char *buf,size_t len,
-                                  uint32_t phoff,uint32_t phentsz,uint32_t phnum,
-                                  uint32_t va,uint32_t *out)
+struct gwm_rddm_seg { uint32_t vaddr,size; size_t off; unsigned writable; };
+static inline int gwm_rddm_seg_u32(const volatile unsigned char *buf,size_t len,
+                                   const struct gwm_rddm_seg *segs,unsigned seg_count,
+                                   uint32_t va,uint32_t *out)
 {
-    for(uint32_t i=0;i<phnum;i++) {
-        size_t ph=(size_t)phoff+(size_t)i*phentsz;
-        if(gwm_u32(buf+ph)!=1u) continue;
-        uint32_t p_off=gwm_u32(buf+ph+4),p_vaddr=gwm_u32(buf+ph+8),p_filesz=gwm_u32(buf+ph+16);
-        if(p_filesz<4u || p_off>len || p_filesz>len-p_off) continue;
-        if(va<p_vaddr || va-p_vaddr>p_filesz-4u) continue;
-        *out=gwm_u32(buf+p_off+(va-p_vaddr));return 1;
+    for(unsigned i=0;i<seg_count;i++) {
+        if(segs[i].size<4u || segs[i].off>len || segs[i].size>len-segs[i].off) continue;
+        if(va<segs[i].vaddr || va-segs[i].vaddr>segs[i].size-4u) continue;
+        *out=gwm_u32(buf+segs[i].off+(va-segs[i].vaddr));return 1;
     }
     return 0;
 }
-/* Walk Hexagon allocframe [prev_fp, lr] chain inside an ELF32 BHIe RDDM dump
- * starting from the LR reported in "Asserted in:0x<pc>:0x<lr>". */
+static inline int gwm_rddm_verify_sram(const volatile unsigned char *buf,size_t len,
+                                       size_t off,uint32_t size)
+{
+    if(off>len || size>len-off) return 0;
+    if(size>=0x100720u && gwm_match_volatile(buf+off+0x100709u,len-(off+0x100709u),"cmnos_thread_patch.c"))
+        return 1;
+    if(size>=0x072280u && gwm_match_volatile(buf+off+0x072278u,len-(off+0x072278u),"Q6-SFR"))
+        return 1;
+    return 0;
+}
+static inline int gwm_rddm_walk_allocframe(const volatile unsigned char *buf,size_t len,
+                                           const struct gwm_rddm_seg *segs,unsigned seg_count,
+                                           uint32_t target_lr,struct gwm_state *s)
+{
+    unsigned char lr_lo=(unsigned char)(target_lr&0xffu);
+    for(unsigned i=0;i<seg_count;i++) {
+        if(!segs[i].writable || segs[i].size<8u || segs[i].off>len || segs[i].size>len-segs[i].off) continue;
+        uint32_t align=(8u-(segs[i].vaddr&7u))&7u;
+        for(uint32_t off=align;off<=segs[i].size-8u;off+=8u) {
+            if(buf[segs[i].off+off+4u]!=lr_lo) continue;
+            if(gwm_u32(buf+segs[i].off+off+4u)!=target_lr) continue;
+            uint32_t cur_va=segs[i].vaddr+off;
+            uint32_t prev_fp=gwm_u32(buf+segs[i].off+off);
+            if((prev_fp&7u) || prev_fp<=cur_va || prev_fp-cur_va>0x1000u) continue;
+            uint32_t caller_lr=0;
+            if(!gwm_rddm_seg_u32(buf,len,segs,seg_count,prev_fp+4u,&caller_lr)) continue;
+            if(caller_lr<0x01000000u || caller_lr>=0x02000000u || (caller_lr&3u)) continue;
+            uint32_t fp=prev_fp;
+            for(unsigned depth=0;depth<6;depth++) {
+                uint32_t nfp=0,nlr=0;
+                if(!gwm_rddm_seg_u32(buf,len,segs,seg_count,fp,&nfp) ||
+                   !gwm_rddm_seg_u32(buf,len,segs,seg_count,fp+4u,&nlr)) break;
+                if(nlr<0x01000000u || nlr>=0x02000000u || (nlr&3u)) break;
+                s->rddm_bt[s->rddm_bt_count++]=nlr;
+                if((nfp&7u) || nfp<=fp || nfp-fp>0x2000u) break;
+                fp=nfp;
+            }
+            if(off>=16u) {
+                for(unsigned k=0;k<4;k++) s->rddm_frame[k]=gwm_u32(buf+segs[i].off+off-16u+k*4u);
+            } else {
+                for(unsigned k=0;k<4;k++) (void)gwm_rddm_seg_u32(buf,len,segs,seg_count,prev_fp+8u+k*4u,&s->rddm_frame[k]);
+            }
+            return s->rddm_bt_count>0;
+        }
+    }
+    return 0;
+}
+static inline int gwm_rddm_scan_stack_fallback(const volatile unsigned char *buf,size_t len,
+                                               const struct gwm_rddm_seg *segs,unsigned seg_count,
+                                               uint32_t target_pc,uint32_t target_lr,struct gwm_state *s)
+{
+    uint32_t needles[2]={target_lr,target_pc};
+    for(unsigned ni=0;ni<2;ni++) {
+        uint32_t needle=needles[ni];
+        if(!needle || (needle&3u)) continue;
+        unsigned char lo=(unsigned char)(needle&0xffu);
+        for(unsigned i=0;i<seg_count;i++) {
+            if(!segs[i].writable || segs[i].size<0x1000u || segs[i].off>len || segs[i].size>len-segs[i].off) continue;
+            for(uint32_t off=0;off<=segs[i].size-4u;off+=4u) {
+                uint32_t va=segs[i].vaddr+off;
+                if(va>=0x01418000u && va<0x01424000u) continue; /* skip ROM patch table */
+                if(buf[segs[i].off+off]!=lo) continue;
+                if(gwm_u32(buf+segs[i].off+off)!=needle) continue;
+                uint32_t lo_off=off>=0x40u?off-0x40u:0u;
+                uint32_t hi_off=off+0x200u<=segs[i].size?off+0x200u:segs[i].size;
+                for(uint32_t q=lo_off;q+4u<=hi_off && s->rddm_bt_count<6;q+=4u) {
+                    if(q==off) continue;
+                    uint32_t w=gwm_u32(buf+segs[i].off+q);
+                    if(w<0x01200000u || w>=0x01ff0000u || (w&3u)) continue;
+                    if(w==target_lr || w==target_pc) continue;
+                    unsigned dup=0;
+                    for(unsigned k=0;k<s->rddm_bt_count;k++) if(s->rddm_bt[k]==w) dup=1;
+                    if(!dup) s->rddm_bt[s->rddm_bt_count++]=w;
+                }
+                if(off>=16u) {
+                    for(unsigned k=0;k<4;k++) s->rddm_frame[k]=gwm_u32(buf+segs[i].off+off-16u+k*4u);
+                } else if(off+16u<=segs[i].size) {
+                    for(unsigned k=0;k<4;k++) s->rddm_frame[k]=gwm_u32(buf+segs[i].off+off+k*4u);
+                }
+                if(s->rddm_bt_count) return 1;
+            }
+        }
+    }
+    return 0;
+}
+/* Parse Qualcomm BHIe rddm_header (version=1, 64-byte rddm_table_info entries:
+ * Q6-SFR + contiguous 4 MiB Q6-SRAM at 0x01400000) or ELF32 fallback within
+ * [0..0x1000), then walk Hexagon allocframe [prev_fp, lr] stack chain from
+ * "Asserted in:0x<pc>:0x<lr>". */
 static inline void gwm_extract_rddm_bt(const volatile unsigned char *buf,size_t len,struct gwm_state *s)
 {
-    s->rddm_bt_count=0;s->rddm_elf_phnum=0;
+    s->rddm_bt_count=0;s->rddm_bt_mode=0;s->rddm_elf_phnum=0;s->rddm_sram_verified=0;
+    s->rddm_sfr_size=0;s->rddm_sram_base=0;s->rddm_sram_size=0;s->rddm_sram_off=0;
     for(unsigned i=0;i<6;i++) s->rddm_bt[i]=0;
-    for(unsigned i=0;i<4;i++) s->rddm_frame[i]=0;
+    for(unsigned i=0;i<4;i++) {s->rddm_frame[i]=0;s->rddm_err[i]=0;}
     if(!buf || len<16) return;
     for(unsigned i=0;i<4;i++) s->rddm_frame[i]=gwm_u32(buf+(size_t)i*4u);
-    if(len<52 || buf[0]!=0x7fu || buf[1]!='E' || buf[2]!='L' || buf[3]!='F' ||
-       buf[4]!=1u || buf[5]!=1u) return;
-    uint32_t phoff=gwm_u32(buf+28),phentsz=gwm_u16(buf+42),phnum=gwm_u16(buf+44);
-    if(phentsz<32u || !phnum || phnum>64u || phoff>len ||
-       (size_t)phnum*phentsz>len-phoff) return;
-    s->rddm_elf_phnum=phnum;
+    struct gwm_rddm_seg segs[32];
+    unsigned seg_count=0,is_elf=0;
+    uint32_t ver=gwm_u32(buf),hdr_sz=gwm_u32(buf+4);
+    if(ver==1u && hdr_sz>=72u && hdr_sz<=0x1000u && ((hdr_sz-8u)%64u)==0u && hdr_sz<=len) {
+        unsigned n=(hdr_sz-8u)/64u;
+        if(n>32u) n=32u;
+        s->rddm_elf_phnum=n;
+        size_t cur_off=hdr_sz;
+        for(unsigned i=0;i<n;i++) {
+            const volatile unsigned char *ent=buf+8u+(size_t)i*64u;
+            uint64_t base64=gwm_u64(ent),sz64=gwm_u64(ent+16u);
+            if(i==0 && sz64<=0xffffffffull) s->rddm_sfr_size=(uint32_t)sz64;
+            if(base64<0x100000000ull && sz64>=8u && sz64<=len && seg_count<32u) {
+                size_t seg_off=cur_off;
+                uint32_t vaddr=(uint32_t)base64,size=(uint32_t)sz64;
+                if(vaddr==0x01400000u && size>=0x200000u) {
+                    size_t cands[4]={cur_off,(cur_off+0xfffu)&~(size_t)0xfffu,0x1000u,hdr_sz};
+                    for(unsigned c=0;c<4;c++) {
+                        if(gwm_rddm_verify_sram(buf,len,cands[c],size)) {
+                            seg_off=cands[c];s->rddm_sram_verified=1u;break;
+                        }
+                    }
+                    if(!s->rddm_sram_verified && len>0x100720u) {
+                        size_t scan_end=len-20u<0x140000u?len-20u:0x140000u;
+                        for(size_t pos=0x100709u;pos<scan_end;pos++) {
+                            if(buf[pos]!='c') continue;
+                            if(gwm_match_volatile(buf+pos,len-pos,"cmnos_thread_patch.c")) {
+                                size_t cand=pos-0x100709u;
+                                if(cand<=len && size<=len-cand) {
+                                    seg_off=cand;s->rddm_sram_verified=1u;break;
+                                }
+                            }
+                        }
+                    }
+                    s->rddm_sram_base=vaddr;s->rddm_sram_size=size;s->rddm_sram_off=(uint32_t)seg_off;
+                }
+                if(seg_off<=len && size<=len-seg_off) {
+                    segs[seg_count].vaddr=vaddr;segs[seg_count].size=size;
+                    segs[seg_count].off=seg_off;segs[seg_count].writable=1u;
+                    seg_count++;
+                }
+            }
+            if(sz64<=len && cur_off<=len-(size_t)sz64) cur_off+=(size_t)sz64;
+            else cur_off=len;
+        }
+        /* Capture amss20.bin Q6 coredump/err_fatal words at 0x0140eaa8 (+132,+136,+140,+156). */
+        const uint32_t err_offs[4]={132u,136u,140u,156u};
+        for(unsigned k=0;k<4;k++) (void)gwm_rddm_seg_u32(buf,len,segs,seg_count,0x0140eaa8u+err_offs[k],&s->rddm_err[k]);
+    } else {
+        size_t max_elf=len>=52u?(len-52u<0x1000u?len-52u:0x1000u):0u;
+        for(size_t eb=0;eb<=max_elf && len>=52u;eb+=4u) {
+            if(buf[eb]!=0x7fu || buf[eb+1u]!='E' || buf[eb+2u]!='L' || buf[eb+3u]!='F' ||
+               buf[eb+4u]!=1u || buf[eb+5u]!=1u) continue;
+            size_t elen=len-eb;
+            uint32_t phoff=gwm_u32(buf+eb+28u),phentsz=gwm_u16(buf+eb+42u),phnum=gwm_u16(buf+eb+44u);
+            if(phentsz<32u || !phnum || phnum>64u || phoff>elen ||
+               (size_t)phnum*phentsz>elen-phoff) break;
+            s->rddm_elf_phnum=phnum;is_elf=1u;
+            for(uint32_t i=0;i<phnum && seg_count<32u;i++) {
+                size_t ph=eb+(size_t)phoff+(size_t)i*phentsz;
+                if(gwm_u32(buf+ph)!=1u) continue;
+                uint32_t p_off=gwm_u32(buf+ph+4u),p_vaddr=gwm_u32(buf+ph+8u);
+                uint32_t p_filesz=gwm_u32(buf+ph+16u),p_flags=gwm_u32(buf+ph+24u);
+                if(p_filesz<4u || p_off>elen || p_filesz>elen-p_off) continue;
+                segs[seg_count].vaddr=p_vaddr;segs[seg_count].size=p_filesz;
+                segs[seg_count].off=eb+p_off;segs[seg_count].writable=(p_flags&2u)!=0u;
+                seg_count++;
+            }
+            break;
+        }
+    }
+    if(!seg_count) return;
     uint32_t target_pc=0,target_lr=0;
     const char *p=s->rddm_sfr;
     size_t sfr_pos=0;
@@ -216,41 +369,11 @@ static inline void gwm_extract_rddm_bt(const volatile unsigned char *buf,size_t 
     const char *q=p+sfr_pos+12u;
     if(!gwm_parse_hex32(q,&q,&target_pc) || *q!=':' ||
        !gwm_parse_hex32(q+1,&q,&target_lr) || !target_lr || (target_lr&3u)) return;
-    unsigned char lr_lo=(unsigned char)(target_lr&0xffu);
-    for(uint32_t i=0;i<phnum;i++) {
-        size_t ph=(size_t)phoff+(size_t)i*phentsz;
-        if(gwm_u32(buf+ph)!=1u) continue;
-        uint32_t p_off=gwm_u32(buf+ph+4),p_vaddr=gwm_u32(buf+ph+8);
-        uint32_t p_filesz=gwm_u32(buf+ph+16),p_flags=gwm_u32(buf+ph+24);
-        if(!(p_flags&2u) || p_filesz<8u || p_off>len || p_filesz>len-p_off) continue;
-        uint32_t align=(8u-(p_vaddr&7u))&7u;
-        for(uint32_t off=align;off<=p_filesz-8u;off+=8u) {
-            if(buf[p_off+off+4u]!=lr_lo) continue;
-            if(gwm_u32(buf+p_off+off+4u)!=target_lr) continue;
-            uint32_t cur_va=p_vaddr+off;
-            uint32_t prev_fp=gwm_u32(buf+p_off+off);
-            if((prev_fp&7u) || prev_fp<=cur_va || prev_fp-cur_va>0x1000u) continue;
-            uint32_t caller_lr=0;
-            if(!gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,prev_fp+4u,&caller_lr)) continue;
-            if(caller_lr<0x01000000u || caller_lr>=0x02000000u || (caller_lr&3u)) continue;
-            uint32_t fp=prev_fp;
-            for(unsigned depth=0;depth<6;depth++) {
-                uint32_t nfp=0,nlr=0;
-                if(!gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,fp,&nfp) ||
-                   !gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,fp+4u,&nlr)) break;
-                if(nlr<0x01000000u || nlr>=0x02000000u || (nlr&3u)) break;
-                s->rddm_bt[s->rddm_bt_count++]=nlr;
-                if((nfp&7u) || nfp<=fp || nfp-fp>0x2000u) break;
-                fp=nfp;
-            }
-            if(off>=16u) {
-                for(unsigned k=0;k<4;k++) s->rddm_frame[k]=gwm_u32(buf+p_off+off-16u+k*4u);
-            } else {
-                for(unsigned k=0;k<4;k++) (void)gwm_rddm_va_u32(buf,len,phoff,phentsz,phnum,prev_fp+8u+k*4u,&s->rddm_frame[k]);
-            }
-            return;
-        }
+    if(gwm_rddm_walk_allocframe(buf,len,segs,seg_count,target_lr,s)) {
+        s->rddm_bt_mode=is_elf?3u:1u;return;
     }
+    if(gwm_rddm_scan_stack_fallback(buf,len,segs,seg_count,target_pc,target_lr,s))
+        s->rddm_bt_mode=2u;
 }
 /* Arm BHIe RXVEC for 7.5 MiB RDDM capture (Ace 5 DT qcom,wlan-ramdump-dynamic)
  * inside the unused upper MHI slice [0xa00000..0x1180000) before CE at 0x1200000. */

@@ -531,6 +531,9 @@ struct mock_live_hw {
     uint32_t nfc_rx_fifo_cnt;
     uint32_t nfc_rx_fifo_pos;
     int nfc_inject_nack;
+    int nfc_standby_nacks_left;
+    int nfc_require_ven_reset;
+    int nfc_ven_saw_low;
     int nfc_inject_timeout;
     /* Open-drain GPIO-I2C bitbang state machine */
     uint8_t od_prev_sda;
@@ -547,9 +550,11 @@ struct mock_live_hw {
     uint32_t od_rx_src_len;
     uint32_t od_rx_src_pos;
     uint32_t od_out_high_violations;
-    /* VideoCC / Iris VPU GDSC simulation */
+    /* VideoCC / Iris VPU & CamCC / Titan 880 GDSC simulation */
     int vpu_mvs0c_allow_pwron;
+    int cam_titan_allow_pwron;
     uint32_t writes_iris;
+    uint32_t writes_cam_hw;
     uint32_t total_writes;
     uint32_t delays_us;
 };
@@ -709,6 +714,10 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
     if (space == GMSP_SPACE_IRIS_VPU) {
         m->writes_iris++;
     }
+    if (space == GMSP_SPACE_CAM_CPAS || space == GMSP_SPACE_CAM_ICP ||
+        space == GMSP_SPACE_CAM_CCI0) {
+        m->writes_cam_hw++;
+    }
     mock_set(&m->base, space, offset, value);
 
     /* GCC reactive state: QUP1 S0 vote/RCG + VIDEO AHB/XO/AXI0 CBCRs */
@@ -719,14 +728,31 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
         mock_set(&m->base, GMSP_SPACE_GCC, GMSP_GCC_QUP1_S0_CBCR, s0);
     } else if (space == GMSP_SPACE_GCC &&
                (offset == GMSP_GCC_VIDEO_AHB_CBCR || offset == GMSP_GCC_VIDEO_XO_CBCR ||
-                offset == GMSP_GCC_VIDEO_AXI0_CBCR)) {
+                offset == GMSP_GCC_VIDEO_AXI0_CBCR || offset == GMSP_GCC_CAM_AHB_CBCR ||
+                offset == GMSP_GCC_CAM_XO_CBCR || offset == GMSP_GCC_CAM_HF_AXI_CBCR ||
+                offset == GMSP_GCC_CAM_SF_AXI_CBCR)) {
         if ((value & GMSP_CBCR_CLK_ENABLE) != 0u) {
-            /* Emulate SM8650 HWCG (bit1=1 keeps CLK_OFF=1 unless non-HWCG, both accepted). */
             mock_set(&m->base, GMSP_SPACE_GCC, offset,
                      (value & GMSP_CBCR_HW_CTL) ? (value | GMSP_CBCR_CLK_OFF) : (value & ~GMSP_CBCR_CLK_OFF));
         } else {
             mock_set(&m->base, GMSP_SPACE_GCC, offset, value | GMSP_CBCR_CLK_OFF);
         }
+    } else if (space == GMSP_SPACE_CAMCC && offset == GMSP_CAMCC_TITAN_TOP_GDSCR) {
+        if ((value & GMSP_GDSCR_SW_COLLAPSE) == 0u && m->cam_titan_allow_pwron) {
+            mock_set(&m->base, GMSP_SPACE_CAMCC, offset, value | GMSP_GDSCR_PWR_ON);
+        } else {
+            mock_set(&m->base, GMSP_SPACE_CAMCC, offset, value & ~GMSP_GDSCR_PWR_ON);
+        }
+    } else if (space == GMSP_SPACE_CAMCC &&
+               (offset == GMSP_CAMCC_SLOW_AHB_CMD_RCGR || offset == GMSP_CAMCC_FAST_AHB_CMD_RCGR ||
+                offset == GMSP_CAMCC_ICP_CMD_RCGR || offset == GMSP_CAMCC_CCI0_CMD_RCGR)) {
+        mock_set(&m->base, GMSP_SPACE_CAMCC, offset, value & ~(GMSP_RCG_CMD_UPDATE | GMSP_RCG_CMD_ROOT_OFF));
+    } else if (space == GMSP_SPACE_CAMCC &&
+               (offset == GMSP_CAMCC_CPAS_AHB_CBCR || offset == GMSP_CAMCC_CORE_AHB_CBCR ||
+                offset == GMSP_CAMCC_ICP_AHB_CBCR || offset == GMSP_CAMCC_ICP_CLK_CBCR ||
+                offset == GMSP_CAMCC_CCI0_CBCR)) {
+        uint32_t next = (value & GMSP_CBCR_CLK_ENABLE) ? (value & ~GMSP_CBCR_CLK_OFF) : (value | GMSP_CBCR_CLK_OFF);
+        mock_set(&m->base, GMSP_SPACE_CAMCC, offset, next);
     } else if (space == GMSP_SPACE_VIDEOCC && offset == GMSP_VIDEOCC_MVS0C_GDSCR) {
         if ((value & GMSP_GDSCR_SW_COLLAPSE) == 0u && m->vpu_mvs0c_allow_pwron) {
             mock_set(&m->base, GMSP_SPACE_VIDEOCC, offset, value | GMSP_GDSCR_PWR_ON);
@@ -757,7 +783,10 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
             if (m->nfc_inject_timeout) {
                 mock_set(&m->base, GMSP_SPACE_NFC_I2C, GMSP_GENI_STATUS, 1u);
                 mock_set(&m->base, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS, 0u);
-            } else if (m->nfc_inject_nack) {
+            } else if (m->nfc_inject_nack || m->nfc_require_ven_reset || m->nfc_standby_nacks_left > 0) {
+                if (m->nfc_standby_nacks_left > 0 && op == GMSP_GENI_I2C_OP_WRITE) {
+                    m->nfc_standby_nacks_left--;
+                }
                 mock_set(&m->base, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS,
                          GMSP_GENI_M_IRQ_NACK | GMSP_GENI_M_IRQ_CMD_DONE);
             } else if (op == GMSP_GENI_I2C_OP_READ) {
@@ -787,7 +816,9 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
                 mock_set(&m->base, GMSP_SPACE_NFC_I2C, GMSP_GENI_RX_FIFO_STATUS, m->nfc_rx_fifo_cnt);
                 mock_set(&m->base, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS, GMSP_GENI_M_IRQ_CMD_DONE);
             }
-        } else if (offset == GMSP_GENI_TX_FIFO && !m->nfc_inject_timeout && !m->nfc_inject_nack) {
+        } else if (offset == GMSP_GENI_TX_FIFO && !m->nfc_inject_timeout &&
+                   !m->nfc_inject_nack && !m->nfc_require_ven_reset &&
+                   (mock_live_get(m, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_STATUS) & GMSP_GENI_M_IRQ_NACK) == 0u) {
             for (uint32_t b = 0u; b < 4u && m->nfc_tx_len < m->nfc_tx_expect && m->nfc_tx_len < 32u; b++) {
                 m->nfc_tx[m->nfc_tx_len++] = (uint8_t)((value >> (b * 8u)) & 0xffu);
             }
@@ -799,10 +830,18 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
         }
     } else if (space == GMSP_SPACE_TLMM) {
         uint32_t gpio = offset / GMSP_TLMM_STRIDE;
+        uint32_t pin_off = offset % GMSP_TLMM_STRIDE;
         if (gpio == GMSP_NFC_GPIO_SDA || gpio == GMSP_NFC_GPIO_SCL) {
             uint32_t scfg = mock_live_get(m, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF);
             if (((scfg >> GMSP_TLMM_MUX_SHIFT) & GMSP_TLMM_MUX_MASK) == 0u) {
                 mock_live_od_step(m);
+            }
+        } else if (gpio == GMSP_NFC_GPIO_VEN && pin_off == GMSP_TLMM_IO_OFF && m->nfc_require_ven_reset) {
+            if ((value & GMSP_TLMM_IO_OUT_BIT) == 0u) {
+                m->nfc_ven_saw_low = 1;
+            } else if (m->nfc_ven_saw_low) {
+                /* Rising edge of VEN after LOW pulse wakes SN220T out of deep reset. */
+                m->nfc_require_ven_reset = 0;
             }
         }
     }
@@ -874,7 +913,42 @@ static void seed_live_ace5_cold_state(struct mock_live_hw *m)
     mock_set_gpio(&m->base, GMSP_NFC_GPIO_SDA, 0u, 0u, 1u, 0u);
     mock_set_gpio(&m->base, GMSP_NFC_GPIO_SCL, 0u, 0u, 1u, 0u);
     mock_set_gpio(&m->base, GMSP_NFC_GPIO_VEN, 0u, 0u, 1u, 0u);
+    mock_set_gpio(&m->base, GMSP_NFC_GPIO_CLKREQ, 0u, 0u, 0u, 0u);
     mock_set_gpio(&m->base, GMSP_NFC_GPIO_IRQ, 0u, 0u, 0u, 0u);
+    mock_set_gpio(&m->base, GMSP_NFC_GPIO_VBAT, 0u, 0u, 0u, 0u);
+
+    /* CamCC & Titan 880 Camera registers */
+    mock_set(&m->base, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, 0x80000003u);
+    mock_set(&m->base, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR, 0x80000000u);
+    mock_set(&m->base, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR, 0x80000002u);
+    mock_set(&m->base, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR, 0x80000002u);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_PLL0_MODE, 0x100u);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, GMSP_GDSCR_SW_COLLAPSE);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_BPS_GDSCR, GMSP_GDSCR_SW_COLLAPSE);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_IPE0_GDSCR, GMSP_GDSCR_SW_COLLAPSE);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_IFE0_GDSCR, GMSP_GDSCR_SW_COLLAPSE);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_SLOW_AHB_CMD_RCGR, GMSP_RCG_CMD_ROOT_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_SLOW_AHB_CFG_RCGR, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_FAST_AHB_CMD_RCGR, GMSP_RCG_CMD_ROOT_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_FAST_AHB_CFG_RCGR, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CMD_RCGR, GMSP_RCG_CMD_ROOT_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CFG_RCGR, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CMD_RCGR, GMSP_RCG_CMD_ROOT_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CFG_RCGR, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, GMSP_CBCR_CLK_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR, GMSP_CBCR_CLK_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, GMSP_CBCR_CLK_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, GMSP_CBCR_CLK_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CBCR, GMSP_CBCR_CLK_OFF);
+    mock_set(&m->base, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_CAM_VERSION, 0x08080000u);
+    mock_set(&m->base, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_CPAS_VERSION, 0x08000100u);
+    mock_set(&m->base, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_HW_CAPS, 0x00001f01u);
+    mock_set(&m->base, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_FW_VERSION, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_INIT_RESP, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_DBG_STATUS, 0x00000080u);
+    mock_set(&m->base, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_OB_IRQ_STATUS, 0x0u);
+    mock_set(&m->base, GMSP_SPACE_CAM_CCI0, GMSP_CAM_CCI_HW_VERSION, 0x10080000u);
+    mock_set(&m->base, GMSP_SPACE_CAM_CCI0, GMSP_CAM_CCI_IRQ_STATUS_0, 0x0u);
 }
 
 static void test_nfc_live_probe(void)
@@ -939,7 +1013,27 @@ static void test_nfc_live_probe(void)
     assert(res.step_failed == GMSP_NFC_STEP_VEN_OFF && res.writes_se0 == 0u && res.writes_tlmm == 0u);
     assert(res.restore_failed == 0u && res.vote1_after == 0x463c03ffu);
 
-    /* 6. Formatter edge cases. */
+    /* 6. Standby wakeup retry: NACK attempt 1 -> 3 ms delay -> ACK attempt 2 without VEN toggle! */
+    seed_live_ace5_cold_state(&m);
+    gmsp_nfc_probe_default_cfg(&cfg);
+    m.nfc_standby_nacks_left = 1;
+    assert(gmsp_nfc_live_probe(&io, &cfg, &res) == GMSP_OK);
+    assert(res.tx_attempts == 2u && res.ven_toggled == 0u);
+    assert(res.i2c_acked == 1u && res.nci_rsp_ok == 1u && res.nci_ntf_ok == 1u);
+    assert(res.restore_failed == 0u);
+
+    /* 7. SN220T VEN hard reset recovery: NACK x3 -> VEN low 20ms -> high 20ms -> ACK attempt 4! */
+    seed_live_ace5_cold_state(&m);
+    gmsp_nfc_probe_default_cfg(&cfg);
+    m.nfc_require_ven_reset = 1;
+    assert(gmsp_nfc_live_probe(&io, &cfg, &res) == GMSP_OK);
+    assert(res.ven_toggled == 1u && res.tx_attempts == 4u && m.nfc_ven_saw_low == 1);
+    assert(res.i2c_acked == 1u && res.nci_rsp_ok == 1u && res.nci_ntf_ok == 1u);
+    assert(res.restore_failed == 0u);
+    /* Verify VEN GPIO 34 restored to original config (OE=0). */
+    assert((mock_live_get(&m, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE) & GMSP_TLMM_OE_BIT) == 0u);
+
+    /* 8. Formatter edge cases. */
     char tiny[12];
     assert(giulia_media_nfc_format_probe(&res, tiny, sizeof(tiny)) == 11u && tiny[11] == '\0');
     assert(giulia_media_nfc_format_probe(&res, tiny, 0u) == 0u);
@@ -991,11 +1085,66 @@ static void test_vpu_live_probe(void)
     assert(res.videocc_probed == 1u && res.writes_videocc == 0u && res.writes_iris == 0u);
     assert(m.base.space_reads[GMSP_SPACE_IRIS_VPU] == 0u && res.restore_failed == 0u);
 
-    /* 4. Formatter edge cases. */
+    /* 4. VPU power lease acquire + release round-trip (used by platform.vpu.start). */
+    {
+        struct gmsp_vpu_power_lease lease;
+        seed_live_ace5_cold_state(&m);
+        m.vpu_mvs0c_allow_pwron = 1;
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_OK);
+        assert(lease.active == 1u && lease.mvs0c_uncollapsed == 1u);
+        gmsp_vpu_power_release(&io, &lease);
+        assert(lease.active == 0u && lease.restore_failed == 0u);
+        assert(mock_live_get(&m, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR) == 0x80000002u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+    }
+
+    /* 5. Formatter edge cases. */
     char tiny[12];
     assert(giulia_media_vpu_format_probe(&res, tiny, sizeof(tiny)) == 11u && tiny[11] == '\0');
     assert(giulia_media_vpu_format_probe(&res, tiny, 0u) == 0u);
     assert(giulia_media_vpu_format_probe(NULL, buf, sizeof(buf)) > 0u);
+}
+
+static void test_cam_live_probe(void)
+{
+    struct mock_live_hw m;
+    struct gmsp_live_io io = { &m, mock_live_read32, mock_live_write32, mock_live_delay_us };
+    struct gmsp_cam_probe_cfg cfg;
+    struct gmsp_cam_probe_result res;
+    char buf[512];
+
+    /* 1. TITAN_TOP GDSC requires RPMh (PWR_ON stays 0): audits CamCC, ZERO CPAS/ICP/CCI reads, restores! */
+    seed_live_ace5_cold_state(&m);
+    m.cam_titan_allow_pwron = 0;
+    gmsp_cam_probe_default_cfg(&cfg);
+    assert(gmsp_cam_live_probe(&io, &cfg, &res) == GMSP_E_GDSC_OFF);
+    assert(res.camcc_probed == 1u && res.titan_gdsc_on == 0u && res.titan_requires_rpmh == 1u);
+    assert(res.cpas_probed == 0u && m.base.space_reads[GMSP_SPACE_CAM_CPAS] == 0u);
+    assert(res.icp_probed == 0u && m.base.space_reads[GMSP_SPACE_CAM_ICP] == 0u);
+    assert(res.cci0_probed == 0u && m.base.space_reads[GMSP_SPACE_CAM_CCI0] == 0u);
+    assert(res.writes_cam_hw == 0u && m.writes_cam_hw == 0u && res.writes_tlmm == 0u);
+    assert(res.restore_failed == 0u && res.cam_ahb_after == 0x80000003u);
+
+    /* 2. TITAN_TOP GDSC uncollapses -> reads Titan 880 CPAS + ICP v2.1 + CCI0 HW versions + restores! */
+    seed_live_ace5_cold_state(&m);
+    m.cam_titan_allow_pwron = 1;
+    assert(gmsp_cam_live_probe(&io, &cfg, &res) == GMSP_OK);
+    assert(res.camcc_probed == 1u && res.titan_gdsc_on == 1u && res.cpas_clk_on == 1u);
+    assert(res.cpas_probed == 1u && res.cpas_cam_ver == 0x08080000u && res.cpas_hw_ver == 0x08000100u);
+    assert(res.icp_probed == 1u && res.icp_dbg_status == 0x00000080u);
+    assert(res.cci0_probed == 1u && res.cci0_hw_ver == 0x10080000u);
+    assert(res.writes_cam_hw == 0u && m.writes_cam_hw == 0u && res.writes_tlmm == 0u);
+    assert(res.restore_failed == 0u && res.cam_ahb_after == 0x80000003u);
+    assert((res.titan_gdscr_after & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+    assert(giulia_media_cam_format_probe(&res, buf, sizeof(buf)) > 40u);
+    assert(strstr(buf, "GIULIA CAM: probe rc=0 step=0 camcc=1 titan(on=1,rpmh=0") != NULL);
+    assert(strstr(buf, "cpas(ok=1,cam=0x8080000,hw=0x8000100)") != NULL);
+    assert(strstr(buf, "cci0(ok=1,ver=0x10080000)") != NULL);
+    assert(strstr(buf, ",hw=0,tlmm=0) restored=1") != NULL);
+
+    /* 3. Struct size bounds check (<= 16384 B). */
+    assert(sizeof(res) <= 16384u && sizeof(struct gmsp_nfc_probe_result) <= 16384u);
+    assert(giulia_media_cam_format_probe(NULL, buf, sizeof(buf)) > 0u);
 }
 
 int main(void)
@@ -1007,6 +1156,7 @@ int main(void)
     test_combined_and_formatter();
     test_nfc_live_probe();
     test_vpu_live_probe();
+    test_cam_live_probe();
     puts("ios16_media_sensors_probe: ALL PASS");
     return 0;
 }

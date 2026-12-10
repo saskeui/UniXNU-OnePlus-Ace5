@@ -773,11 +773,14 @@ static void gw_worker(void *v,wait_result_t) {
         r->mhi.bhi_errdbg[0],r->mhi.bhi_errdbg[1],r->mhi.bhi_errdbg[2],
         r->mhi.rddm_status,r->mhi.rddm_sfr[0]?r->mhi.rddm_sfr:"none");
     if(r->mhi.error && (r->mhi.rddm_status>>30)==2)
-        IOLog("GIULIA MHI: rddm elf_ph=%u bt_n=%u bt=0x%x,0x%x,0x%x,0x%x,0x%x,0x%x frame=0x%x,0x%x,0x%x,0x%x\n",
-            r->mhi.rddm_elf_phnum,r->mhi.rddm_bt_count,
+        IOLog("GIULIA MHI: rddm tbl=%u mode=%u sram=0x%x:0x%x@0x%x(v=%u) sfr_sz=0x%x bt_n=%u bt=0x%x,0x%x,0x%x,0x%x,0x%x,0x%x frame=0x%x,0x%x,0x%x,0x%x err=0x%x,0x%x,0x%x,0x%x\n",
+            r->mhi.rddm_elf_phnum,r->mhi.rddm_bt_mode,
+            r->mhi.rddm_sram_base,r->mhi.rddm_sram_size,r->mhi.rddm_sram_off,r->mhi.rddm_sram_verified,
+            r->mhi.rddm_sfr_size,r->mhi.rddm_bt_count,
             r->mhi.rddm_bt[0],r->mhi.rddm_bt[1],r->mhi.rddm_bt[2],
             r->mhi.rddm_bt[3],r->mhi.rddm_bt[4],r->mhi.rddm_bt[5],
-            r->mhi.rddm_frame[0],r->mhi.rddm_frame[1],r->mhi.rddm_frame[2],r->mhi.rddm_frame[3]);
+            r->mhi.rddm_frame[0],r->mhi.rddm_frame[1],r->mhi.rddm_frame[2],r->mhi.rddm_frame[3],
+            r->mhi.rddm_err[0],r->mhi.rddm_err[1],r->mhi.rddm_err[2],r->mhi.rddm_err[3]);
     IOLockLock(r->lock);gw_shutdown(r);IOLockUnlock(r->lock);
     gn_deliver(r);
     gw_unpublish(r);

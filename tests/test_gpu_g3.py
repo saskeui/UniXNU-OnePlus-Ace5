@@ -62,6 +62,10 @@ static uint32_t g_a750_pdc[0x4000 / 4];
 static uint32_t g_a750_gpu[0x40000 / 4];
 static uint8_t g_a750_zap_carveout[0x2000];
 static std::vector<uint32_t *> g_live_4k_bufs;
+struct DmaSeg { uint64_t pa; uint8_t *cpu; size_t len; };
+static std::vector<DmaSeg> g_live_dma_segs;
+struct IOBufferMemoryDescriptor;
+static std::vector<IOBufferMemoryDescriptor *> g_all_host_bufs;
 static uint64_t g_next_host_pa = 0x8cb800000ULL;
 static uint32_t g_a750_hfi_ram[0x12000 / 4];
 static uint32_t g_a750_log_ram[0x10000 / 4];
@@ -112,6 +116,115 @@ static void sync_aon_window()
 
 static void IOSleep(unsigned) {}
 
+static uint8_t *sim_pa_to_cpu(uint64_t pa, size_t len)
+{
+    for (const DmaSeg &s : g_live_dma_segs) {
+        if (pa >= s.pa && len <= s.len && pa - s.pa <= s.len - len)
+            return s.cpu + (size_t)(pa - s.pa);
+    }
+    return nullptr;
+}
+
+static uint8_t *sim_cb0_walk(uint64_t iova, size_t len)
+{
+    const uint32_t cb0 = 0x20000u;
+    uint64_t ttbr0 = (uint64_t)g_a750_smmu[(cb0 + 0x20u) / 4u] |
+                     ((uint64_t)g_a750_smmu[(cb0 + 0x24u) / 4u] << 32);
+    uint64_t tbl_pa = ttbr0 & 0x0000fffffffff000ULL;
+    if (iova >= 0x100000000ULL || (iova & 4095u) + len > 4096u)
+        return nullptr;
+    for (unsigned lvl = 1u; lvl < 3u; ++lvl) {
+        uint64_t *tbl = (uint64_t *)sim_pa_to_cpu(tbl_pa, 4096u);
+        if (!tbl) return nullptr;
+        unsigned shift = 39u - 9u * lvl;
+        size_t idx = (size_t)((iova >> shift) & (lvl == 1u ? 3u : 511u));
+        uint64_t d = tbl[idx];
+        if ((d & 3u) != 3u) return nullptr;
+        tbl_pa = d & 0x0000fffffffff000ULL;
+    }
+    uint64_t *l3 = (uint64_t *)sim_pa_to_cpu(tbl_pa, 4096u);
+    if (!l3) return nullptr;
+    uint64_t leaf = l3[(size_t)((iova >> 12) & 511u)];
+    if ((leaf & 3u) != 3u || (leaf & (1u << 10)) == 0u)
+        return nullptr;
+    return sim_pa_to_cpu((leaf & 0x0000fffffffff000ULL) + (iova & 4095u), len);
+}
+
+static void sim_exec_live_rb0()
+{
+    uint32_t rptr = g_a750_gpu[0x806u];
+    uint32_t wptr = g_a750_gpu[0x807u];
+    uint64_t rb_base = (uint64_t)g_a750_gpu[0x800u] | ((uint64_t)g_a750_gpu[0x801u] << 32);
+    uint64_t rptr_addr = (uint64_t)g_a750_gpu[0x804u] | ((uint64_t)g_a750_gpu[0x805u] << 32);
+    const uint32_t mask = 0x1fffu;
+    if (!sim_cb0_walk(rb_base + (uint64_t)rptr * 4u, 4u))
+        return;
+    while (rptr != wptr) {
+        uint8_t *p = sim_cb0_walk(rb_base + (uint64_t)rptr * 4u, 4u);
+        assert(p != nullptr);
+        uint32_t hdr = 0u;
+        memcpy(&hdr, p, 4u);
+        uint32_t op = (hdr >> 16) & 0x7fu;
+        uint32_t cnt = hdr & 0x7fffu;
+        uint32_t args[8]{};
+        assert(cnt <= 8u);
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            uint8_t *ap = sim_cb0_walk(rb_base + (uint64_t)((rptr + 1u + k) & mask) * 4u, 4u);
+            assert(ap != nullptr);
+            memcpy(&args[k], ap, 4u);
+        }
+        if (op == 0x66u) {
+            g_a750_gpu[0xf400u] = 0u;
+        } else if (op == 0x3fu && cnt == 3u) {
+            uint64_t ib = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
+            uint32_t ib_dw = args[2];
+            uint32_t pos = 0u;
+            unsigned writes = 0u;
+            while (pos < ib_dw) {
+                uint8_t *ip = sim_cb0_walk(ib + (uint64_t)pos * 4u, 4u);
+                assert(ip != nullptr);
+                uint32_t ih = 0u;
+                memcpy(&ih, ip, 4u);
+                uint32_t iop = (ih >> 16) & 0x7fu;
+                uint32_t icnt = ih & 0x7fffu;
+                if (iop == 0x3du && icnt == 3u) {
+                    uint32_t lo = 0u, hi = 0u, val = 0u;
+                    memcpy(&lo, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                    memcpy(&hi, sim_cb0_walk(ib + (uint64_t)(pos + 2u) * 4u, 4u), 4u);
+                    memcpy(&val, sim_cb0_walk(ib + (uint64_t)(pos + 3u) * 4u, 4u), 4u);
+                    uint8_t *dp = sim_cb0_walk((uint64_t)lo | ((uint64_t)hi << 32), 4u);
+                    assert(dp != nullptr);
+                    if (!g_ib1_drop_write || writes < 2u)
+                        memcpy(dp, &val, 4u);
+                    ++writes;
+                }
+                pos += 1u + icnt;
+            }
+        } else if (op == 0x3du) {
+            uint64_t dst = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
+            if (cnt == 3u) {
+                uint8_t *dp = sim_cb0_walk(dst, 4u);
+                assert(dp != nullptr);
+                memcpy(dp, &args[2], 4u);
+            } else if (cnt == 4u) {
+                uint8_t *dp = sim_cb0_walk(dst, 8u);
+                assert(dp != nullptr);
+                memcpy(dp, &args[2], 4u);
+                memcpy(dp + 4u, &args[3], 4u);
+            }
+        } else if (op == 0x46u && cnt == 4u) {
+            uint64_t dst = (uint64_t)args[1] | ((uint64_t)args[2] << 32);
+            uint8_t *dp = sim_cb0_walk(dst, 4u);
+            assert(dp != nullptr);
+            memcpy(dp, &args[3], 4u);
+        }
+        rptr = (rptr + 1u + cnt) & mask;
+    }
+    g_a750_gpu[0x806u] = rptr;
+    if (uint8_t *rp = sim_cb0_walk(rptr_addr, 4u))
+        memcpy(rp, &rptr, 4u);
+}
+
 static void IODelay(unsigned us)
 {
     ++g_delay_calls;
@@ -128,46 +241,7 @@ static void IODelay(unsigned us)
             g_a750_smmu[(0x20000u + 0x58u) / 4u] = 0u;
     }
     if (g_a750_gpu[0x808u] == 1u && g_a750_gpu[0x806u] != g_a750_gpu[0x807u]) {
-        uint32_t wptr = g_a750_gpu[0x807u];
-        g_a750_gpu[0x806u] = wptr;
-        if (wptr == 12u)
-            g_a750_gpu[0xf400u] = 0u; /* CP_SET_SECURE_MODE(0) clears RBBM_SECVID_TRUST_CNTL */
-        uint32_t *ib_buf = nullptr;
-        uint32_t *scr_buf = nullptr;
-        for (uint32_t *b : g_live_4k_bufs) {
-            if (b[0] == 0xdead1b00u && b[0x40u / 4u] == 0xdead1b01u && b[0x100u / 4u] == 0xdead1b02u)
-                scr_buf = b;
-            else if (b[0] == 0x70100001u)
-                ib_buf = b;
-        }
-        for (uint32_t *fb : g_live_4k_bufs) {
-            if (fb[0x100u / 4u] == 0xdead0000u || fb[0x100u / 4u] == 0xa750beefu ||
-                fb[0x100u / 4u] == 0xa7501b01u) {
-                fb[0] = wptr;
-                if (scr_buf && ib_buf && wptr >= 28u) {
-                    /* Execute real IB1 CP_MEM_WRITE stream into scratch BO */
-                    uint32_t pos = 0u;
-                    unsigned writes = 0u;
-                    while (pos < 15u) {
-                        uint32_t hdr = ib_buf[pos];
-                        uint32_t op = (hdr >> 16) & 0x7fu;
-                        uint32_t cnt = hdr & 0x7fffu;
-                        if (op == 0x3du && cnt == 3u) {
-                            uint32_t off = ib_buf[pos + 1u] - 0x400b0000u;
-                            if (!g_ib1_drop_write || writes < 2u)
-                                scr_buf[off / 4u] = ib_buf[pos + 3u];
-                            ++writes;
-                        }
-                        pos += 1u + cnt;
-                    }
-                    fb[0x100u / 4u] = 0xa7501b01u;
-                    *(uint64_t *)&fb[0x108u / 4u] = 0xa7501b01ULL;
-                } else if (!scr_buf && wptr >= 25u) {
-                    fb[0x100u / 4u] = 0xa750beefu;
-                    fb[0x140u / 4u] = 0xa7500001u;
-                }
-            }
-        }
+        sim_exec_live_rb0();
     }
 }
 
@@ -260,6 +334,7 @@ struct IOUserClient : public IOService {
     void detach(IOService *) { attached = false; prov = nullptr; }
     void terminate() { terminated = true; if (attached && prov) { stop(prov); detach(prov); } }
     virtual IOReturn clientClose() { return kIOReturnSuccess; }
+    virtual IOReturn clientMemoryForType(UInt32, IOOptionBits *, struct IOMemoryDescriptor **) { return kIOReturnUnsupported; }
     virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return kIOReturnUnsupported; }
 };
 #define OSDeclareDefaultStructors(cls)
@@ -273,55 +348,16 @@ struct IOMemoryMap {
     void release() { --g_live_maps; delete this; }
 };
 
-struct IOBufferMemoryDescriptor {
-    void *cpu = nullptr;
-    void *raw_alloc = nullptr;
-    uint64_t pa = 0;
-    IOByteCount len = 0;
-    bool owned = false;
-    void *getBytesNoCopy() { return cpu; }
-    uint64_t getPhysicalSegment(unsigned, IOByteCount *span, unsigned) {
-        if (span) *span = len;
-        return pa;
-    }
-    IOByteCount getLength() { return len; }
-    void release() {
-        if (owned) {
-            for (auto it = g_live_4k_bufs.begin(); it != g_live_4k_bufs.end(); ++it) {
-                if ((void *)(*it) == cpu) { g_live_4k_bufs.erase(it); break; }
-            }
-            free(raw_alloc);
-            --g_live_bufs;
-            delete this;
-        }
-    }
-};
-
-static IOBufferMemoryDescriptor *gpuAllocateHostMemory(size_t bytes, bool)
-{
-    assert(bytes && (bytes & 0x3fffu) == 0u);
-    void *raw = calloc(1u, bytes + 0x4000u);
-    assert(raw != nullptr);
-    uintptr_t aligned = ((uintptr_t)raw + 0x3fffu) & ~(uintptr_t)0x3fffu;
-    uint64_t pa = g_next_host_pa;
-    g_next_host_pa += ((bytes + 0xfffffu) & ~(size_t)0xfffffu);
-    ++g_live_bufs;
-    if (bytes == 0x4000u)
-        g_live_4k_bufs.push_back((uint32_t *)aligned);
-    return new IOBufferMemoryDescriptor{(void *)aligned, raw, pa, bytes, true};
-}
-
-static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_t bytes)
-{
-    return cpu && !(pa & 0x3fff) && span >= bytes && pa < (1ULL << 36);
-}
-
 struct IOMemoryDescriptor {
-    uint64_t pa, bytes;
-    uint32_t dir;
+    uint64_t pa = 0, bytes = 0;
+    uint32_t dir = 0;
     uint8_t *backing = nullptr;
     size_t backingLen = 0;
-    uint64_t getLength() const { return backing ? backingLen : bytes; }
+    int refCount = 1;
+    virtual ~IOMemoryDescriptor() = default;
+    virtual void retain() { ++refCount; }
+    virtual void *getBytesNoCopy() { return backing; }
+    virtual uint64_t getLength() const { return backing ? backingLen : bytes; }
     uint64_t readBytes(uint64_t off, void *dst, uint64_t len) const {
         if (!backing || off > backingLen || len > backingLen - off) return 0;
         memcpy(dst, backing + off, (size_t)len);
@@ -336,7 +372,8 @@ struct IOMemoryDescriptor {
     {
         ++g_desc_creates;
         assert(dir == kIODirectionIn || dir == kIODirectionInOut);
-        auto *d = new IOMemoryDescriptor{pa, bytes, dir, nullptr, 0};
+        auto *d = new IOMemoryDescriptor();
+        d->pa = pa; d->bytes = bytes; d->dir = dir;
         ++g_live_descs;
         return d;
     }
@@ -373,8 +410,64 @@ struct IOMemoryDescriptor {
         ++g_live_maps;
         return new IOMemoryMap{va};
     }
-    void release() { --g_live_descs; delete this; }
+    virtual void release() { if (--refCount == 0) { --g_live_descs; delete this; } }
 };
+
+struct IOBufferMemoryDescriptor : public IOMemoryDescriptor {
+    void *cpu = nullptr;
+    void *raw_alloc = nullptr;
+    IOByteCount len = 0;
+    bool owned = false;
+    IOBufferMemoryDescriptor() = default;
+    IOBufferMemoryDescriptor(void *c, void *r, uint64_t p, IOByteCount l, bool o)
+        : cpu(c), raw_alloc(r), len(l), owned(o) { pa = p; bytes = l; }
+    void *getBytesNoCopy() override { return cpu; }
+    uint64_t getPhysicalSegment(IOByteCount off, IOByteCount *span, unsigned) {
+        if (off >= len) { if (span) *span = 0; return 0; }
+        if (span) *span = len - off;
+        return pa + off;
+    }
+    uint64_t getLength() const override { return len; }
+    void release() override {
+        if (!owned) return;
+        if (--refCount == 0) {
+            for (auto it = g_live_4k_bufs.begin(); it != g_live_4k_bufs.end(); ++it) {
+                if ((void *)(*it) == cpu) { g_live_4k_bufs.erase(it); break; }
+            }
+            for (auto it = g_live_dma_segs.begin(); it != g_live_dma_segs.end(); ++it) {
+                if (it->pa == pa && it->cpu == (uint8_t *)cpu) { g_live_dma_segs.erase(it); break; }
+            }
+            for (auto it = g_all_host_bufs.begin(); it != g_all_host_bufs.end(); ++it) {
+                if (*it == this) { g_all_host_bufs.erase(it); break; }
+            }
+            free(raw_alloc);
+            --g_live_bufs;
+            delete this;
+        }
+    }
+};
+
+static IOBufferMemoryDescriptor *gpuAllocateHostMemory(size_t bytes, bool)
+{
+    assert(bytes && (bytes & 0x3fffu) == 0u);
+    void *raw = calloc(1u, bytes + 0x4000u);
+    assert(raw != nullptr);
+    uintptr_t aligned = ((uintptr_t)raw + 0x3fffu) & ~(uintptr_t)0x3fffu;
+    uint64_t pa = g_next_host_pa;
+    g_next_host_pa += ((bytes + 0xfffffu) & ~(size_t)0xfffffu);
+    ++g_live_bufs;
+    if (bytes == 0x4000u)
+        g_live_4k_bufs.push_back((uint32_t *)aligned);
+    g_live_dma_segs.push_back({pa, (uint8_t *)aligned, bytes});
+    auto *d = new IOBufferMemoryDescriptor((void *)aligned, raw, pa, bytes, true);
+    g_all_host_bufs.push_back(d);
+    return d;
+}
+
+static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_t bytes)
+{
+    return cpu && !(pa & 0x3fff) && span >= bytes && pa < (1ULL << 36);
+}
 
 #define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
 
@@ -388,6 +481,7 @@ struct IOMemoryDescriptor {
 #include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
+#include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_fence_provider.h"
 #include "giulia_gpu_platform.h"
@@ -409,6 +503,8 @@ struct GiuliaGPU : public IOService {
     bool gmuWindowMapped = false, gmuActive = false, manualMemoryPinned = false, platformPoisoned = false;
     bool zapAuthenticated = false, hardwareReady = false;
     uint32_t nextUserClientId = 1u;
+    struct gg_a750_live_state *liveState = nullptr;
+    IOLock *liveLock = nullptr;
     unsigned retains = 0;
     uint64_t gmuRoot = 0x8cb7b8000ULL, gpuRoot = 0x8cb738000ULL;
     struct ggs_state scmState{};
@@ -431,10 +527,22 @@ struct GiuliaGPU : public IOService {
     int a750StartCommand();
     int a750RingCommand();
     int a750Ib1Command();
+    int a750OnlineCommand();
+    int a750OfflineCommand();
+    int a750OfflineLocked(bool fromWatchdog);
+    void a750WatchdogTick();
     using IOService::newUserClient;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            IOUserClient **handler) override;
     bool isHardwareReady() const;
+    bool isLiveOnline() const;
+    uint32_t liveEpoch() const;
+    int liveMapBo(IOBufferMemoryDescriptor *mem, uint64_t aligned_size, uint64_t iova,
+                  uint32_t flags, uint32_t *epoch_out);
+    void liveUnmapBo(uint64_t iova, uint64_t aligned_size, uint32_t mapped_epoch);
+    int liveDispatchRing(struct ggu_context *ctx, uint32_t selector,
+                         const void *in_buf, size_t in_len,
+                         void *out_buf, size_t out_cap, size_t *out_used);
     uint32_t allocUserContextId();
     int uabiReadTimestamp(uint64_t *ts_out);
     int uabiValidateHwFenceEpoch(uint64_t epoch, uint32_t queue_index);
@@ -512,6 +620,77 @@ int GiuliaGPU::readRegister(void *, unsigned window, uint32_t offset, uint32_t *
 
 #include "giulia_gpu_gmu_impl.h"
 #include "giulia_gpu_userclient_impl.h"
+
+/* Real iOS 16 userspace smoke tool compiled directly against GiuliaGPU + GiuliaGPUUserClient! */
+static GiuliaGPU *g_smoke_gpu = nullptr;
+static IOUserClient *g_smoke_uc = nullptr;
+static std::vector<std::pair<uint32_t, IOMemoryDescriptor *>> g_smoke_maps;
+
+#define GIULIA_GPU_SMOKE_HOST_MOCK 1
+#define GIULIA_GPU_SMOKE_NO_MAIN   1
+#include "tools/giulia_gpu_smoke.c"
+
+extern "C" {
+task_port_t mach_task_self(void) { return 1u; }
+void *IOServiceMatching(const char *name) { return (void *)name; }
+io_service_t IOServiceGetMatchingService(uint32_t, void *matching) {
+    return (matching && strcmp((const char *)matching, "GiuliaGPU") == 0 && g_smoke_gpu) ? 1u : 0u;
+}
+kern_return_t IOObjectRelease(io_service_t) { return KERN_SUCCESS; }
+kern_return_t IOServiceOpen(io_service_t svc, task_port_t, uint32_t type, io_connect_t *connect) {
+    if (svc != 1u || !g_smoke_gpu || !connect) return kIOReturnBadArgument;
+    IOUserClient *uc = nullptr;
+    IOReturn r = g_smoke_gpu->newUserClient(nullptr, nullptr, type, &uc);
+    if (r != kIOReturnSuccess || !uc) return r;
+    g_smoke_uc = uc;
+    *connect = 1u;
+    return KERN_SUCCESS;
+}
+kern_return_t IOServiceClose(io_connect_t conn) {
+    if (conn != 1u || !g_smoke_uc) return kIOReturnBadArgument;
+    g_smoke_uc->clientClose();
+    g_smoke_uc->release();
+    g_smoke_uc = nullptr;
+    return KERN_SUCCESS;
+}
+kern_return_t IOConnectCallStructMethod(io_connect_t conn, uint32_t selector,
+                                        const void *inStruct, size_t inCnt,
+                                        void *outStruct, size_t *outCnt) {
+    if (conn != 1u || !g_smoke_uc) return kIOReturnBadArgument;
+    IOExternalMethodArguments a{};
+    a.structureInput = inStruct;
+    a.structureInputSize = (uint32_t)inCnt;
+    a.structureOutput = outStruct;
+    a.structureOutputSize = outCnt ? (uint32_t)*outCnt : 0u;
+    IOReturn r = g_smoke_uc->externalMethod(selector, &a, nullptr, nullptr, nullptr);
+    if (outCnt) *outCnt = a.structureOutputSize;
+    return r;
+}
+kern_return_t IOConnectMapMemory64(io_connect_t conn, uint32_t memoryType, task_port_t,
+                                   mach_vm_address_t *atAddress, mach_vm_size_t *ofSize, IOOptionBits) {
+    if (conn != 1u || !g_smoke_uc || !atAddress || !ofSize) return kIOReturnBadArgument;
+    IOOptionBits opts = 0u;
+    IOMemoryDescriptor *mem = nullptr;
+    IOReturn r = g_smoke_uc->clientMemoryForType(memoryType, &opts, &mem);
+    if (r != kIOReturnSuccess || !mem) return r;
+    assert(opts == kIOMapWriteCombineCache);
+    g_smoke_maps.push_back({memoryType, mem});
+    *atAddress = (mach_vm_address_t)(uintptr_t)mem->getBytesNoCopy();
+    *ofSize = (mach_vm_size_t)mem->getLength();
+    return KERN_SUCCESS;
+}
+kern_return_t IOConnectUnmapMemory64(io_connect_t conn, uint32_t memoryType, task_port_t, mach_vm_address_t) {
+    if (conn != 1u) return kIOReturnBadArgument;
+    for (auto it = g_smoke_maps.begin(); it != g_smoke_maps.end(); ++it) {
+        if (it->first == memoryType) {
+            it->second->release();
+            g_smoke_maps.erase(it);
+            return KERN_SUCCESS;
+        }
+    }
+    return kIOReturnNotFound;
+}
+}
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) {
@@ -921,11 +1100,91 @@ int main()
         a = {};
         assert(uc->externalMethod(99u, &a, nullptr, nullptr, nullptr) == kIOReturnUnsupported);
 
-        /* clientClose + release reclaims leaked nrsp2 BO + frees uabiCtx, boBackings, clientLock */
+        /* clientClose + release reclaims leaked nrsp2 BO + frees uabiCtx, boSlots, clientLock */
         assert(uc->clientClose() == kIOReturnSuccess);
         uc->release();
         assert(g_live_ucs == 0 && g_live_locks == 0 && g_live_bufs == 0 &&
                g_live_allocs == 0 && g_live_bytes == 0 && g_live_descs == 0 && g_live_maps == 0);
+    }
+
+    /* 14. Milestone G5B: gpu.a750.online -> real iOS userspace giulia_gpu_smoke.c
+     *     (IOConnectMapMemory64 via clientMemoryForType + live CB0 LPAE user-BO map +
+     *     real RB0 CP_INDIRECT_BUFFER -> CP_MEM_WRITE 0xCAFEBABE/0x1337C0DE + HW fence)
+     *     -> gpu.a750.offline with ZERO LSan/ASan/UBSan leaks! */
+    {
+        uint32_t cb0 = GG_A750_SMMU_CB_BASE + GG_A750_SMMU_GPU_BANK * GG_A750_SMMU_CB_STRIDE;
+        gpu.liveLock = IOLockAlloc();
+        gpu.gmuFaulted = false;
+        gpu.hardwareReady = false;
+        g_debug_bootarg = 0;
+        g_logs.clear();
+        assert(gpu.a750OnlineCommand() == 1);
+        assert(has_log("GIULIA GPU A750 ONLINE: rejected reason=debug-bootarg-required"));
+
+        g_debug_bootarg = 1;
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 1u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_logs.clear();
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.isLiveOnline() && gpu.isHardwareReady());
+        assert(has_log("GIULIA GPU A750 RING: step=kept_online"));
+        assert(has_log("GIULIA GPU A750 ONLINE: result=ok"));
+        assert(has_log("va=0x40100000..0x43c00000"));
+
+        /* Idempotent re-online & mutual exclusion with transient ring/ib1 commands */
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.a750RingCommand() == 1);
+        assert(has_log("GIULIA GPU A750 RING: rejected reason=already-online-use-offline-first"));
+        assert(gpu.a750Ib1Command() == 1);
+        assert(has_log("GIULIA GPU A750 IB1: rejected reason=already-online-use-offline-first"));
+
+        /* Execute the REAL standalone iOS 16 userspace smoke tool end-to-end! */
+        g_smoke_gpu = &gpu;
+        assert(giulia_gpu_smoke_run() == 0);
+        assert(g_smoke_maps.empty() && g_live_ucs == 0);
+        assert(gpu.liveState && gpu.liveState->ring.total_submits == 1u);
+        assert(gpu.liveState->cb0.mapped_bos == 0u && gpu.liveState->cb0.mapped_pages == 0u);
+        assert(gpu.liveState->cb0.tlb_flushes == 4u); /* 2 map + 2 unmap */
+
+        /* Clean gpu.a750.offline restores CB0, detaches LPAC, frees all 5 DMA buffers + MMIO maps */
+        g_logs.clear();
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(!gpu.isLiveOnline() && !gpu.hardwareReady && gpu.liveState == nullptr);
+        assert(has_log("GIULIA GPU A750 OFFLINE: result=ok reason=manual"));
+        assert(has_log("submits=1 bos=0 halt=1 restored=1 hardware_ready=0"));
+        assert(g_live_bufs == 0 && g_live_descs == 0 && g_live_maps == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0);
+
+        /* 15. Watchdog AO fault detection while online -> clean watchdog offline + 0 leaks */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_SECVID_TRUST_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.isLiveOnline());
+        g_logs.clear();
+        gpu.a750WatchdogTick(); /* Healthy tick: stays online */
+        assert(gpu.isLiveOnline());
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0x00000002u; /* Inject AO CB0 TF */
+        gpu.a750WatchdogTick();
+        assert(!gpu.isLiveOnline() && gpu.gmuFaulted && !gpu.hardwareReady && gpu.liveState == nullptr);
+        assert(has_log("GIULIA GPU A750 WATCHDOG: fault"));
+        assert(has_log("GIULIA GPU A750 OFFLINE: result=ok reason=watchdog"));
+        /* Verify all 5 DMA buffers were intentionally retained on faulted CB0 (safety invariant) */
+        assert(g_live_bufs == 5);
+        while (!g_all_host_bufs.empty())
+            g_all_host_bufs.back()->release();
+        g_smoke_gpu = nullptr;
+        IOLockFree(gpu.liveLock);
+        gpu.liveLock = nullptr;
+        assert(g_live_ucs == 0 && g_live_locks == 0 && g_live_bufs == 0 && g_live_descs == 0 &&
+               g_live_maps == 0 && g_live_allocs == 0 && g_live_bytes == 0);
     }
     return 0;
 }
@@ -951,6 +1210,7 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
+#include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
@@ -967,6 +1227,7 @@ struct IOMemoryMap;
 struct IOBufferMemoryDescriptor;
 struct IOLock;
 struct ggf_provider;
+struct gg_a750_live_state;
 typedef void *thread_t;
 
 struct GiuliaGPUMirror : public IOService {
@@ -1026,6 +1287,8 @@ struct GiuliaGPUMirror : public IOService {
     bool gmuWindowMapped, gmuActive, gmuFaulted, smmuActive, hardwareReady;
     unsigned gmuLoadCalls, gmuStartCalls, smmuAsid, smmuBank, smmuSlot;
     uint32_t nextUserClientId;
+    struct gg_a750_live_state *liveState;
+    IOLock *liveLock;
     struct ggp_report powerObservation;
     struct gpp_report firmwarePower;
     unsigned firmwarePowerState;
@@ -1116,7 +1379,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -1137,6 +1400,8 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750StartCommand', start_body)
         self.assertNotIn('a750RingCommand', start_body)
         self.assertNotIn('a750Ib1Command', start_body)
+        self.assertNotIn('a750OnlineCommand', start_body)
+        self.assertNotIn('a750OfflineCommand', start_body)
 
 
 if __name__ == '__main__':

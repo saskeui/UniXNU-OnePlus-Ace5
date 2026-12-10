@@ -148,9 +148,11 @@
 #define GSPF_TONE_DEFAULT_FREQ_HZ       440u
 #define GSPF_TONE_MIN_FREQ_HZ           100u  /* Ace 5 speaker DT sipa_min_freq */
 #define GSPF_TONE_MAX_FREQ_HZ           2000u /* Ace 5 speaker DT sipa_max_freq */
-#define GSPF_TONE_SAFE_MAX_PEAK         2067u /* <= -24.00 dBFS (2067 / 32767) */
-#define GSPF_TONE_DEFAULT_FADE_FRAMES   240u  /* 5 ms linear ramp at 48 kHz */
-#define GSPF_TONE_MAX_FRAMES            48000u /* max 1.0 s per bounded render */
+#define GSPF_TONE_SAFE_MAX_PEAK         2067u   /* <= -24.00 dBFS (2067 / 32767) */
+#define GSPF_TONE_DEFAULT_FADE_FRAMES   240u    /* 5 ms linear ramp at 48 kHz */
+#define GSPF_TONE_PERIOD_FRAMES         960u    /* 20 ms = 3840 B stereo 16-bit LE */
+#define GSPF_TONE_1500MS_FRAMES         72000u  /* 1.5 s @ 48 kHz (75 x 20 ms) */
+#define GSPF_TONE_MAX_FRAMES            144000u /* max 3.0 s per bounded render */
 #define GSPF_CH_MASK_LEFT               1u
 #define GSPF_CH_MASK_RIGHT              2u
 #define GSPF_CH_MASK_STEREO             3u

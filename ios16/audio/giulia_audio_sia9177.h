@@ -2156,4 +2156,442 @@ static inline size_t gsia9177_format_live_probe(
     buf[written] = '\0';
     return written;
 }
+
+/* ============================================================================
+ * Opt-In GENI SE7 I2C4 16-bit Big-Endian Write & Reversible Bus Session
+ * Used ONLY by double-opt-in playback control (`audio.adsp.tone`).
+ * Never reachable from read-only `audio.status` / `audio.map` / `audio.amp.probe`.
+ * ============================================================================
+ */
+static inline int gsia9177_geni_i2c_write_reg16(const struct gsia9177_live_io *io,
+    uint8_t addr7, uint8_t reg, uint16_t val16, uint32_t timeout_us,
+    uint32_t *last_m_irq_out, uint32_t *writes_se7, uint32_t *aborts)
+{
+    uint8_t wire[3] = { 0u, 0u, 0u };
+    uint32_t st = 0u;
+    uint32_t m_irq_acc = 0u;
+    uint32_t stat = 0u;
+    uint32_t tx_word;
+    uint32_t m_param;
+    uint32_t max_ticks;
+    uint32_t tick;
+    int done = 0;
+
+    if (last_m_irq_out) {
+        *last_m_irq_out = 0u;
+    }
+    if (!io || !io->read32 || !io->write32 ||
+        addr7 > GSIA9177_I2C_SLV_ADDR_MASK ||
+        gsia9177_i2c_encode_write(reg, val16, wire) != GSIA9177_OK) {
+        return GSIA9177_EINVAL;
+    }
+    if (timeout_us == 0u) {
+        timeout_us = GSIA9177_LIVE_DEFAULT_TIMEOUT_US;
+    }
+    if (timeout_us > GSIA9177_LIVE_MAX_TIMEOUT_US) {
+        timeout_us = GSIA9177_LIVE_MAX_TIMEOUT_US;
+    }
+    max_ticks = (timeout_us + GSIA9177_LIVE_POLL_STEP_US - 1u) / GSIA9177_LIVE_POLL_STEP_US;
+    if (max_ticks == 0u) {
+        max_ticks = 1u;
+    }
+
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_STATUS, &st) != 0 ||
+        st == 0xffffffffu) {
+        return GSIA9177_EIO;
+    }
+    if ((st & GSIA9177_GENI_STATUS_ACTIVE) != 0u) {
+        return GSIA9177_EBUS;
+    }
+
+    /* 3-byte MSB-first I2C write [reg, hi, lo] with STOP (STOP_STRETCH=0). */
+    tx_word = (uint32_t)wire[0] | ((uint32_t)wire[1] << 8) | ((uint32_t)wire[2] << 16);
+    m_param = ((uint32_t)addr7 & GSIA9177_I2C_SLV_ADDR_MASK) << GSIA9177_I2C_SLV_ADDR_SHFT;
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_TX_TRANS_LEN, 3u, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_CMD0,
+            (GSIA9177_I2C_OP_WRITE << GSIA9177_M_OPCODE_SHFT) | m_param, writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_FIFO, tx_word, writes_se7) != 0) {
+        (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        return GSIA9177_EIO;
+    }
+
+    for (tick = 0u; tick < max_ticks; tick++) {
+        if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_STATUS, &stat) != 0 ||
+            stat == 0xffffffffu) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+            return GSIA9177_EIO;
+        }
+        if (stat != 0u) {
+            m_irq_acc |= stat;
+            (void)gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, stat, writes_se7);
+            if ((stat & GSIA9177_M_IRQ_CMD_DONE) != 0u) {
+                done = 1;
+                break;
+            }
+            if ((stat & (GSIA9177_M_IRQ_ERR_MASK | GSIA9177_M_IRQ_CMD_ABORT)) != 0u) {
+                break;
+            }
+        }
+        if (io->delay_us) {
+            (void)io->delay_us(io->cookie, GSIA9177_LIVE_POLL_STEP_US);
+        }
+    }
+    if (last_m_irq_out) {
+        *last_m_irq_out = m_irq_acc;
+    }
+    if ((m_irq_acc & GSIA9177_M_IRQ_ERR_MASK) != 0u) {
+        if (!done) {
+            (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        }
+        return gsia9177_classify_m_irq_err(m_irq_acc);
+    }
+    if (!done) {
+        (void)gsia9177_geni_i2c_abort(io, writes_se7, aborts);
+        return GSIA9177_ETIMEOUT;
+    }
+    return GSIA9177_OK;
+}
+
+struct gsia9177_i2c4_session {
+    uint32_t orig_vote1;
+    uint32_t orig_s7_cmd;
+    uint32_t orig_s7_cfg;
+    uint32_t vote_added;
+    uint32_t orig_sda_cfg;
+    uint32_t orig_scl_cfg;
+    uint32_t orig_se_ser_clk;
+    uint32_t orig_se_scl;
+    uint32_t orig_se_dma;
+    uint32_t orig_se_m_irq_en;
+    uint32_t orig_se_irq_en;
+    uint32_t orig_se_out_ctrl;
+    uint32_t writes_gcc;
+    uint32_t writes_tlmm;
+    uint32_t writes_se7;
+    uint32_t aborts_issued;
+    uint32_t last_m_irq;
+    uint8_t opened;
+    uint8_t clk_cfg_changed;
+    uint8_t pinmux_changed;
+    uint8_t se_configured;
+    uint8_t se_fifo_depth;
+    uint8_t restore_failed;
+    uint8_t reserved[2];
+};
+
+static inline int gsia9177_i2c4_session_close(const struct gsia9177_live_io *io,
+    struct gsia9177_i2c4_session *s)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+
+    if (!io || !io->read32 || !io->write32 || !s) {
+        return GSIA9177_EINVAL;
+    }
+    if (s->se_configured) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, 0u, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SER_M_CLK_CFG, s->orig_se_ser_clk, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_SCL_COUNTERS, s->orig_se_scl, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_MODE_EN, s->orig_se_dma, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, s->orig_se_m_irq_en, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SE_IRQ_EN, s->orig_se_irq_en, &s->writes_se7) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_OUTPUT_CTRL, s->orig_se_out_ctrl, &s->writes_se7) != 0) {
+            s->restore_failed = 1u;
+        }
+        s->se_configured = 0u;
+    }
+    if (s->pinmux_changed) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                s->orig_sda_cfg, &s->writes_tlmm) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                s->orig_scl_cfg, &s->writes_tlmm) != 0) {
+            s->restore_failed = 1u;
+        }
+        s->pinmux_changed = 0u;
+    }
+    if (s->clk_cfg_changed) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CFG_RCGR,
+                s->orig_s7_cfg, &s->writes_gcc) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR,
+                (s->orig_s7_cmd & ~GSIA9177_RCG_CMD_ROOT_OFF) | GSIA9177_RCG_CMD_UPDATE,
+                &s->writes_gcc) != 0) {
+            s->restore_failed = 1u;
+        } else {
+            for (i = 0u; i < GSIA9177_GCC_POLL_ITERS; i++) {
+                if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR, &cur_val) != 0 ||
+                    (cur_val & GSIA9177_RCG_CMD_UPDATE) == 0u) {
+                    break;
+                }
+                if (io->delay_us) {
+                    (void)io->delay_us(io->cookie, 10u);
+                }
+            }
+        }
+        s->clk_cfg_changed = 0u;
+    }
+    if (s->vote_added != 0u) {
+        if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &cur_val) == 0 &&
+            cur_val != 0xffffffffu) {
+            if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1,
+                    cur_val & ~s->vote_added, &s->writes_gcc) != 0) {
+                s->restore_failed = 1u;
+            }
+        } else {
+            s->restore_failed = 1u;
+        }
+        s->vote_added = 0u;
+    }
+    s->opened = 0u;
+    return s->restore_failed ? GSIA9177_EIO : GSIA9177_OK;
+}
+
+static inline int gsia9177_i2c4_session_open(const struct gsia9177_live_io *io,
+    unsigned use_400khz, struct gsia9177_i2c4_session *s)
+{
+    uint32_t gcc_s_ahb = 0xffffffffu;
+    uint32_t gcc_core = 0xffffffffu;
+    uint32_t gcc_s7 = 0xffffffffu;
+    uint32_t gcc_vote1 = 0xffffffffu;
+    uint32_t se_fw = 0u, se_status = 0u, se_if_dis = 0u, se_hw0 = 0u;
+    uint32_t se_dma_dbg = 0u, se_dma_tx = 0u, se_dma_rx = 0u;
+    uint32_t cur_val = 0u;
+    uint32_t orig_sda_io = 0xffffffffu, orig_scl_io = 0xffffffffu;
+    unsigned s_ahb_on, core_on, s7_on, i;
+
+    if (!io || !io->read32 || !io->write32 || !s) {
+        return GSIA9177_EINVAL;
+    }
+    gsia9177_zero(s, sizeof(*s));
+
+    if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S_AHB_CBCR, &gcc_s_ahb) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_CORE_CBCR, &gcc_core) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CBCR, &gcc_s7) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &gcc_vote1) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR, &s->orig_s7_cmd) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CFG_RCGR, &s->orig_s7_cfg) != 0 ||
+        gcc_s_ahb == 0xffffffffu || gcc_core == 0xffffffffu ||
+        gcc_s7 == 0xffffffffu || gcc_vote1 == 0xffffffffu) {
+        return GSIA9177_EIO;
+    }
+    s->orig_vote1 = gcc_vote1;
+    s_ahb_on = (!(gcc_s_ahb & GSIA9177_CBCR_CLK_OFF) ||
+                ((gcc_s_ahb & GSIA9177_CBCR_HW_CTL) && (gcc_vote1 & GSIA9177_GCC_VOTE_S_AHB_BIT))) ? 1u : 0u;
+    core_on = !(gcc_core & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+    s7_on = !(gcc_s7 & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+
+    if (!s_ahb_on && (gcc_vote1 & GSIA9177_GCC_VOTE_S_AHB_BIT) == 0u) {
+        s->vote_added |= GSIA9177_GCC_VOTE_S_AHB_BIT;
+    }
+    if (!core_on && (gcc_vote1 & GSIA9177_GCC_VOTE_CORE_BIT) == 0u) {
+        s->vote_added |= GSIA9177_GCC_VOTE_CORE_BIT;
+    }
+    if (!s7_on) {
+        uint32_t pre_div = s->orig_s7_cfg & GSIA9177_RCG_CFG_DIV_MASK;
+        uint32_t src_sel = (s->orig_s7_cfg & GSIA9177_RCG_CFG_SRC_MASK) >> GSIA9177_RCG_CFG_SRC_SHIFT;
+        uint32_t rcg_mode = s->orig_s7_cfg & GSIA9177_RCG_CFG_MODE_MASK;
+        if (src_sel != 0u || rcg_mode != 0u || pre_div > 1u ||
+            (s->orig_s7_cfg & GSIA9177_RCG_CFG_HW_CLK_CTRL) == 0u) {
+            uint32_t next_cfg = (s->orig_s7_cfg & ~GSIA9177_RCG_CFG_MASK) | GSIA9177_RCG_CFG_XO_19M2;
+            if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CFG_RCGR,
+                    next_cfg, &s->writes_gcc) != 0 ||
+                gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR,
+                    (s->orig_s7_cmd & ~GSIA9177_RCG_CMD_ROOT_OFF) | GSIA9177_RCG_CMD_UPDATE,
+                    &s->writes_gcc) != 0) {
+                (void)gsia9177_i2c4_session_close(io, s);
+                return GSIA9177_EIO;
+            }
+            s->clk_cfg_changed = 1u;
+            for (i = 0u; i < GSIA9177_GCC_POLL_ITERS; i++) {
+                if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CMD_RCGR, &cur_val) != 0) {
+                    (void)gsia9177_i2c4_session_close(io, s);
+                    return GSIA9177_EIO;
+                }
+                if ((cur_val & GSIA9177_RCG_CMD_UPDATE) == 0u) {
+                    break;
+                }
+                if (io->delay_us) {
+                    (void)io->delay_us(io->cookie, 10u);
+                }
+            }
+            if ((cur_val & GSIA9177_RCG_CMD_UPDATE) != 0u) {
+                (void)gsia9177_i2c4_session_close(io, s);
+                return GSIA9177_ECLOCK;
+            }
+        }
+        if ((gcc_vote1 & GSIA9177_GCC_VOTE_S7_BIT) == 0u) {
+            s->vote_added |= GSIA9177_GCC_VOTE_S7_BIT;
+        }
+    }
+    if (s->vote_added != 0u) {
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1,
+                s->orig_vote1 | s->vote_added, &s->writes_gcc) != 0) {
+            (void)gsia9177_i2c4_session_close(io, s);
+            return GSIA9177_EIO;
+        }
+        for (i = 0u; i < GSIA9177_GCC_POLL_ITERS; i++) {
+            if (io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S_AHB_CBCR, &gcc_s_ahb) != 0 ||
+                io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_CORE_CBCR, &gcc_core) != 0 ||
+                io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_I2C_S7_CBCR, &gcc_s7) != 0 ||
+                io->read32(io->cookie, GSIA9177_SPACE_GCC, GSIA9177_GCC_APCS_VOTE1, &gcc_vote1) != 0) {
+                (void)gsia9177_i2c4_session_close(io, s);
+                return GSIA9177_EIO;
+            }
+            s_ahb_on = (!(gcc_s_ahb & GSIA9177_CBCR_CLK_OFF) ||
+                        ((gcc_s_ahb & GSIA9177_CBCR_HW_CTL) && (gcc_vote1 & GSIA9177_GCC_VOTE_S_AHB_BIT))) ? 1u : 0u;
+            core_on = !(gcc_core & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+            s7_on = !(gcc_s7 & GSIA9177_CBCR_CLK_OFF) ? 1u : 0u;
+            if (s_ahb_on && core_on && s7_on) {
+                break;
+            }
+            if (io->delay_us) {
+                (void)io->delay_us(io->cookie, 10u);
+            }
+        }
+    }
+    if (!s_ahb_on || !core_on || !s7_on) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_ECLOCK;
+    }
+
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_FW_REV_RO, &se_fw) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_STATUS, &se_status) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IF_DISABLE_RO, &se_if_dis) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_HW_PARAM_0, &se_hw0) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_DEBUG0, &se_dma_dbg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_TX_LEN, &se_dma_tx) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_RX_LEN, &se_dma_rx) != 0 ||
+        se_fw == 0xffffffffu || se_status == 0xffffffffu ||
+        ((se_fw >> GSIA9177_GENI_PROTO_SHFT) & GSIA9177_GENI_PROTO_MASK) != GSIA9177_GENI_PROTO_I2C ||
+        (se_if_dis & 1u) != 0u) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_EIO;
+    }
+    if ((se_status & GSIA9177_GENI_STATUS_ACTIVE) != 0u ||
+        (se_dma_dbg != 0xffffffffu && (se_dma_dbg & GSIA9177_GENI_DMA_ACTIVE_MASK) != 0u) ||
+        (se_dma_tx != 0xffffffffu && se_dma_tx != 0u) ||
+        (se_dma_rx != 0xffffffffu && se_dma_rx != 0u)) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_EBUS;
+    }
+    {
+        uint32_t d = (se_hw0 >> 16) & 0xffu;
+        s->se_fifo_depth = (uint8_t)((d >= 4u && d <= 64u) ? d : GSIA9177_I2C_HUB_FIFO_DEPTH);
+    }
+
+    if (io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF, &s->orig_sda_cfg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_IO_OFF, &orig_sda_io) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF, &s->orig_scl_cfg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_IO_OFF, &orig_scl_io) != 0 ||
+        s->orig_sda_cfg == 0xffffffffu || s->orig_scl_cfg == 0xffffffffu ||
+        orig_sda_io == 0xffffffffu || orig_scl_io == 0xffffffffu ||
+        gsia9177_pin_is_egpio_remote(s->orig_sda_cfg) || gsia9177_pin_is_egpio_remote(s->orig_scl_cfg)) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_EIO;
+    }
+    if ((((s->orig_sda_cfg >> GSIA9177_TLMM_FUNC_SHIFT) & GSIA9177_TLMM_FUNC_MASK) != GSIA9177_GPIO_I2C4_FUNC) ||
+        ((s->orig_sda_cfg & GSIA9177_TLMM_OE_BIT) != 0u) ||
+        (((s->orig_scl_cfg >> GSIA9177_TLMM_FUNC_SHIFT) & GSIA9177_TLMM_FUNC_MASK) != GSIA9177_GPIO_I2C4_FUNC) ||
+        ((s->orig_scl_cfg & GSIA9177_TLMM_OE_BIT) != 0u)) {
+        uint32_t sda_new = (s->orig_sda_cfg & ~GSIA9177_TLMM_I2C4_CFG_MASK) | GSIA9177_TLMM_I2C4_ACTIVE_CFG;
+        uint32_t scl_new = (s->orig_scl_cfg & ~GSIA9177_TLMM_I2C4_CFG_MASK) | GSIA9177_TLMM_I2C4_ACTIVE_CFG;
+        if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SDA * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                sda_new, &s->writes_tlmm) != 0 ||
+            gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM,
+                GSIA9177_GPIO_SCL * GSIA9177_TLMM_STRIDE + GSIA9177_TLMM_CFG_OFF,
+                scl_new, &s->writes_tlmm) != 0) {
+            (void)gsia9177_i2c4_session_close(io, s);
+            return GSIA9177_EIO;
+        }
+        s->pinmux_changed = 1u;
+        if (io->delay_us) {
+            (void)io->delay_us(io->cookie, 50u);
+        }
+    }
+
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SER_M_CLK_CFG, &s->orig_se_ser_clk);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_SCL_COUNTERS, &s->orig_se_scl);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_MODE_EN, &s->orig_se_dma);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, &s->orig_se_m_irq_en);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SE_IRQ_EN, &s->orig_se_irq_en);
+    (void)io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_OUTPUT_CTRL, &s->orig_se_out_ctrl);
+    s->se_configured = 1u;
+
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_GSI_EVENT_EN, 0u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SE_IRQ_EN, 0u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_CLEAR, 0xffffffffu, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_S_IRQ_CLEAR, 0xffffffffu, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_S_IRQ_EN, 0u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_DMA_MODE_EN, 0u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_CGC_CTRL, GSIA9177_GENI_DEFAULT_CGC_EN, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_OUTPUT_CTRL, GSIA9177_GENI_DEFAULT_IO_CTRL, &s->writes_se7) != 0) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_EIO;
+    }
+    if (io->delay_us) {
+        (void)io->delay_us(io->cookie, 10u);
+    }
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_FORCE_DEFAULT, GSIA9177_GENI_FORCE_DEFAULT_BIT, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_WATERMARK, 0u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_WATERMARK, 1u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_RFR_WATERMARK, (uint32_t)(s->se_fifo_depth - 1u), &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_PACKING_CFG0, GSIA9177_I2C_PACKING_CFG0, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_TX_PACKING_CFG1, GSIA9177_I2C_PACKING_CFG1, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_PACKING_CFG0, GSIA9177_I2C_PACKING_CFG0, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_RX_PACKING_CFG1, GSIA9177_I2C_PACKING_CFG1, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_BYTE_GRAN, 0u, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_SER_M_CLK_CFG,
+            use_400khz ? GSIA9177_I2C_HUB_400K_SER_CLK : GSIA9177_I2C_HUB_100K_SER_CLK, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_I2C_SCL_COUNTERS,
+            use_400khz ? GSIA9177_I2C_HUB_400K_SCL_CNT : GSIA9177_I2C_HUB_100K_SCL_CNT, &s->writes_se7) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_I2C4, GSIA9177_GENI_M_IRQ_EN, GSIA9177_M_IRQ_POLL_EN, &s->writes_se7) != 0) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_EIO;
+    }
+
+    if (io->read32(io->cookie, GSIA9177_SPACE_I2C4, GSIA9177_GENI_IOS, &cur_val) != 0 ||
+        cur_val == 0xffffffffu ||
+        (cur_val & GSIA9177_GENI_IOS_IDLE_HIGH) != GSIA9177_GENI_IOS_IDLE_HIGH) {
+        (void)gsia9177_i2c4_session_close(io, s);
+        return GSIA9177_EBUS;
+    }
+    s->opened = 1u;
+    return GSIA9177_OK;
+}
+
+static inline int gsia9177_i2c4_session_set_reset(const struct gsia9177_live_io *io,
+    struct gsia9177_i2c4_session *s, unsigned channel, unsigned asserted)
+{
+    const struct gsia9177_channel_info *info;
+    uint32_t rst_base;
+    uint32_t cfg = 0xffffffffu;
+    uint32_t io_val = 0xffffffffu;
+    uint32_t next_io;
+
+    if (!io || !io->read32 || !io->write32 || !s || channel >= GSIA9177_CHANNEL_COUNT) {
+        return GSIA9177_EINVAL;
+    }
+    info = gsia9177_channel_desc(channel);
+    if (!info) {
+        return GSIA9177_EINVAL;
+    }
+    rst_base = (uint32_t)info->reset_gpio * GSIA9177_TLMM_STRIDE;
+    if (io->read32(io->cookie, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_CFG_OFF, &cfg) != 0 ||
+        io->read32(io->cookie, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_IO_OFF, &io_val) != 0 ||
+        cfg == 0xffffffffu || io_val == 0xffffffffu ||
+        gsia9177_pin_is_egpio_remote(cfg)) {
+        return GSIA9177_EIO;
+    }
+    next_io = asserted ? (io_val | GSIA9177_TLMM_IO_OUT_BIT) : (io_val & ~GSIA9177_TLMM_IO_OUT_BIT);
+    if (gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_IO_OFF, next_io, &s->writes_tlmm) != 0 ||
+        gsia9177_live_wr32(io, GSIA9177_SPACE_TLMM, rst_base + GSIA9177_TLMM_CFG_OFF,
+            (cfg & ~GSIA9177_TLMM_RST_CFG_MASK) | GSIA9177_TLMM_RST_OUT_CFG, &s->writes_tlmm) != 0) {
+        return GSIA9177_EIO;
+    }
+    return GSIA9177_OK;
+}
 #endif

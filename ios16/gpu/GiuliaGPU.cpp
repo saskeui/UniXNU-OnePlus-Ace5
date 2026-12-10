@@ -51,6 +51,7 @@ extern "C" { extern unsigned long gPhysBase, gPhysSize, gVirtBase; }
 #include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
+#include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "../platform/giulia_platform_power.h"
@@ -249,6 +250,8 @@ class GiuliaGPU : public IOService {
     bool gmuWindowMapped,gmuActive,gmuFaulted,smmuActive,hardwareReady;
     unsigned gmuLoadCalls,gmuStartCalls,smmuAsid,smmuBank,smmuSlot;
     uint32_t nextUserClientId;
+    struct gg_a750_live_state *liveState;
+    IOLock *liveLock;
     bool gmuEnsureWindow();
     struct ggb_config gmuConfigValues();
     struct gg_gmu_ops gmuOps();
@@ -259,6 +262,10 @@ class GiuliaGPU : public IOService {
     int a750StartCommand();
     int a750RingCommand();
     int a750Ib1Command();
+    int a750OnlineCommand();
+    int a750OfflineCommand();
+    int a750OfflineLocked(bool fromWatchdog);
+    void a750WatchdogTick();
     static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
     static int gmuProbeDelay(void *,unsigned);
     static int a750Read32(void *,unsigned,uint32_t,uint32_t *);
@@ -310,6 +317,14 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            IOUserClient **handler) override;
     bool isHardwareReady() const;
+    bool isLiveOnline() const;
+    uint32_t liveEpoch() const;
+    int liveMapBo(IOBufferMemoryDescriptor *mem, uint64_t aligned_size, uint64_t iova,
+                  uint32_t flags, uint32_t *epoch_out);
+    void liveUnmapBo(uint64_t iova, uint64_t aligned_size, uint32_t mapped_epoch);
+    int liveDispatchRing(struct ggu_context *ctx, uint32_t selector,
+                         const void *in_buf, size_t in_len,
+                         void *out_buf, size_t out_cap, size_t *out_used);
     uint32_t allocUserContextId();
     int uabiReadTimestamp(uint64_t *ts_out);
     int uabiValidateHwFenceEpoch(uint64_t epoch, uint32_t queue_index);
@@ -348,6 +363,7 @@ bool GiuliaGPU::init(OSDictionary *dictionary)
     gmuWindowMapped=gmuActive=gmuFaulted=smmuActive=hardwareReady=false;
     gmuLoadCalls=gmuStartCalls=smmuAsid=smmuBank=smmuSlot=0;
     nextUserClientId=1u;
+    liveState=NULL; liveLock=NULL;
     firmwarePowerState=GGPH_INVALID;bzero(&firmwarePower,sizeof(firmwarePower));
     bzero(allocations,sizeof(allocations));
     bzero(registerMemory,sizeof(registerMemory)); bzero(registerMaps,sizeof(registerMaps));
@@ -356,7 +372,14 @@ bool GiuliaGPU::init(OSDictionary *dictionary)
     /* Process-context bootstrap; IRQ/fence ownership queries never allocate. */
     if(gpr_global_initialize()!=GPR_OK)return false;
 #endif
-    runtimeLock=IOLockAlloc();return runtimeLock!=NULL;
+    runtimeLock=IOLockAlloc();
+    liveLock=IOLockAlloc();
+    if(!runtimeLock || !liveLock) {
+        if(liveLock){IOLockFree(liveLock);liveLock=NULL;}
+        if(runtimeLock){IOLockFree(runtimeLock);runtimeLock=NULL;}
+        return false;
+    }
+    return true;
 }
 
 static bool gpuFirmwareError(unsigned code,uint64_t at,const char *reason,uint64_t expected,uint64_t observed)
@@ -874,6 +897,8 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_A750_START)self->a750StartCommand();
         if(requests&GGT_A750_RING)self->a750RingCommand();
         if(requests&GGT_A750_IB1)self->a750Ib1Command();
+        if(requests&GGT_A750_ONLINE)self->a750OnlineCommand();
+        if(requests&GGT_A750_OFFLINE)self->a750OfflineCommand();
         if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();
@@ -889,6 +914,7 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         /* Answer firmware memory requests only while pinned and healthy. The
          * pump is bounded and never retries a refused or unsent reply. */
         self->hfiPumpOnce(2);
+        self->a750WatchdogTick();
         IOLockUnlock(self->runtimeLock);IOSleep(25);IOLockLock(self->runtimeLock);
     }
     self->workerRunning=false;
@@ -942,6 +968,12 @@ void GiuliaGPU::stop(IOService *provider)
     if(hfiAllocReady)
         IOLog("GIULIA GPU HFI ALLOC: stop quarantine=%u allocations=%u published=%u retained_until_reboot=1\n",
             hfiPump.quarantined,hfiAllocPool.pool?hfiAllocPool.pool->count:0,hfiAllocPool.published);
+    /* Quiesce any persistent live G5B hardware ring cleanly before stopping. */
+    if(liveLock) {
+        IOLockLock(liveLock);
+        (void)a750OfflineLocked(false);
+        IOLockUnlock(liveLock);
+    }
     /* Read-only stages only: unwinding them confirms nothing about hardware. */
     if(stackReady)(void)ggsk_retreat(&stackState);
     releaseResources();
@@ -958,6 +990,7 @@ void GiuliaGPU::free()
      * resources; failed starts never leave a worker or an open mailbox. */
     releaseResources();
     if(terminalOwner){gg_terminal_finish(&gpuTerminal);terminalOwner=false;}
+    if(liveLock){IOLockFree(liveLock);liveLock=NULL;}
     if(runtimeLock){IOLockFree(runtimeLock);runtimeLock=NULL;}
     if(!manualMemoryPinned) {
         if(secureData){IOFree(secureData,sizeof(*secureData)*GGS_SEC_SEGMENTS);secureData=NULL;}

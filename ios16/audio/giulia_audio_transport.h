@@ -15,7 +15,7 @@
 #include <stddef.h>
 
 #define GAT_PACKET_MAX 4096u
-#define GAT_INTENTS_MAX 16u
+#define GAT_INTENTS_MAX 64u
 #define GAT_SMEM_DESC 478u
 #define GAT_SMEM_TX 479u
 #define GAT_SMEM_RX 480u
@@ -147,6 +147,23 @@ static inline int gat_smem_alloc_locked(struct gat_smem *p,unsigned item,size_t 
 #define GAT_SMP2P_BYTES 340u
 #define GAT_SMP2P_FATAL (1u<<0)
 #define GAT_SMP2P_READY (1u<<1)
+#define GAT_SMP2P_HANDOVER (1u<<2)
+#define GAT_SMP2P_STOP_ACK (1u<<3)
+#define GAT_SMP2P_OUT_STOP (1u<<0)
+static inline int gat_smp2p_set_outbound(volatile void *ptr,size_t bytes,
+                                        uint32_t mask,uint32_t value,
+                                        void (*barrier)(void *),void *ctx)
+{
+    volatile uint8_t *p=(volatile uint8_t *)ptr;
+    if(!p||bytes!=GAT_SMP2P_BYTES||((uintptr_t)p&3)||!barrier)return GAT_INVALID;
+    if(p[4]!=1||gat_le32(p)!=0x504d5324u||gat_le16(p+14)<1u)return GAT_INVALID;
+    barrier(ctx);
+    uint32_t cur=*(volatile uint32_t *)(volatile void *)(p+36);
+    uint32_t next=(cur&~mask)|(value&mask);
+    *(volatile uint32_t *)(volatile void *)(p+36)=next;
+    barrier(ctx);
+    return GAT_OK;
+}
 static inline int gat_smp2p_init_outbound(volatile void *ptr,size_t bytes,
                                          void (*barrier)(void *),void *ctx,int owns_fresh_edge)
 {

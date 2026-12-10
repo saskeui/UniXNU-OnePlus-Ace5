@@ -144,7 +144,7 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
             kernel_source((root / 'ios16/terminal/giulia_terminal.inc').read_text()))
     if audio:
         code = code.replace('audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0',
-                            'audio=audio.status,audio.map,audio.amp.probe,audio.adsp.status,audio.adsp.start,audio.adsp.stop,audio.preflight,audio.start,audio.stop,audio.test runtime=1 provider_required=1 hardware_verified=0')
+                            'audio=audio.status,audio.map,audio.amp.probe,audio.adsp.status,audio.adsp.start,audio.adsp.stop,audio.adsp.spf,audio.adsp.tone,audio.preflight,audio.start,audio.stop,audio.test runtime=1 provider_required=1 hardware_verified=0')
     if modem:
         code='extern int giulia_modem_terminal(const char *);\n'+code
         code=code.replace('    if(gaudio_command(cmd))return 1;',
@@ -192,9 +192,9 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          '    else if (giulia_terminal_command(u.command)) {}\n'
          '    else if (!strcmp(u.command,"ping"))')
     edit(usb, 'commands help status ping replay',
-         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe bt.start bt.scan bt.stop screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
+         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe bt.start bt.info bt.scan bt.stop screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
          + ' keys.status power.status battery.status idle.status idle.ret.probe slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip usb.ncm.status usb.ncm.txtest usb.ncm.ping usb.ncm.ipv4'
-         + (' audio.adsp.status audio.adsp.start audio.adsp.stop audio.preflight audio.start audio.stop audio.test' if audio else ''))
+         + (' audio.adsp.status audio.adsp.start audio.adsp.stop audio.adsp.spf audio.adsp.tone audio.preflight audio.start audio.stop audio.test' if audio else ''))
     if modem:
         edit(usb, 'audio.status audio.map',
              'audio.status audio.map modem.status modem.start modem.stop modem.suspend modem.resume modem.mpss.status modem.mpss.start modem.mpss.stop')

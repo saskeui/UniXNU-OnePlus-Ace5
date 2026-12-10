@@ -44,6 +44,9 @@ void IOSleep(unsigned);
 void *IOMalloc(size_t);
 void IOFree(void *, size_t);
 void IOLog(const char *, ...);
+struct IOLock;
+void IOLockLock(IOLock *);
+void IOLockUnlock(IOLock *);
 extern "C" int giulia_gpu_cache_publish(const void *, size_t);
 IOBufferMemoryDescriptor *gpuAllocateHostMemory(size_t, bool);
 bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
@@ -57,6 +60,8 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_gpu_a750_ring.h"
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
+#include "giulia_gpu_a750_live.h"
+#include "giulia_gpu_userclient.h"
 #include "giulia_gpu_platform.h"
 #include "giulia_gpu_hfi.h"
 #include "giulia_platform_power.h"
@@ -79,6 +84,8 @@ struct GiuliaGPU {
     IOBufferMemoryDescriptor *tableMemory, *gpuTableMemory;
     IOBufferMemoryDescriptor *allocations[GG_FW_MAX_BLOCKS];
     unsigned gmuLoadCalls, gmuStartCalls, smmuAsid, smmuBank, smmuSlot;
+    struct gg_a750_live_state *liveState;
+    IOLock *liveLock;
     void retain();
     bool gmuEnsureWindow();
     struct ggb_config gmuConfigValues();
@@ -90,6 +97,16 @@ struct GiuliaGPU {
     int a750StartCommand();
     int a750RingCommand();
     int a750Ib1Command();
+    int a750OnlineCommand();
+    int a750OfflineCommand();
+    int a750OfflineLocked(bool);
+    void a750WatchdogTick();
+    bool isLiveOnline() const;
+    uint32_t liveEpoch() const;
+    int liveMapBo(IOBufferMemoryDescriptor *, uint64_t, uint64_t, uint32_t, uint32_t *);
+    void liveUnmapBo(uint64_t, uint64_t, uint32_t);
+    int liveDispatchRing(struct ggu_context *, uint32_t, const void *, size_t, void *, size_t, size_t *);
+    int uabiReadTimestamp(uint64_t *);
     static int platformScmCall(void *, struct ggs_regs *);
     static int platformScmDelay(void *, unsigned);
     static int readRegister(void *, unsigned, uint32_t, uint32_t *);

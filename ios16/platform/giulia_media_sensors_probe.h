@@ -1301,6 +1301,23 @@ static inline size_t giulia_media_sensors_format_status(
 #define GMSP_VIDEOCC_XO_CMD_RCGR        0x810cu /* video_cc_xo_clk_src     */
 #define GMSP_VIDEOCC_XO_CBCR            0x8124u /* videocc-pineapple.c:694 */
 
+/* Additional CamCC v2 (0x0ade0000) & Titan 880 read-only version offsets
+ * (camcc-pineapple.c, cam_cpastop_hw.c, cam_cci_hwreg.h, cam_icp_v2_reg.h). */
+#define GMSP_CAMCC_PLL0_MODE            0x00000u
+#define GMSP_CAMCC_FAST_AHB_CMD_RCGR    0x10018u
+#define GMSP_CAMCC_FAST_AHB_CFG_RCGR    0x1001cu
+#define GMSP_CAMCC_SLOW_AHB_CMD_RCGR    0x10034u
+#define GMSP_CAMCC_SLOW_AHB_CFG_RCGR    0x10038u
+#define GMSP_CAMCC_ICP_CMD_RCGR         0x131a4u
+#define GMSP_CAMCC_ICP_CFG_RCGR         0x131a8u
+#define GMSP_CAMCC_CCI0_CMD_RCGR        0x131ccu
+#define GMSP_CAMCC_CCI0_CFG_RCGR        0x131d0u
+#define GMSP_CAM_CPAS_HW_CAPS           0x008u
+#define GMSP_CAM_CCI_IRQ_STATUS_0       0xc0cu
+#define GMSP_CAM_ICP_FW_VERSION         0x024u /* HFI_REG_FW_VERSION (GP[1]) */
+#define GMSP_CAM_ICP_INIT_RESP          0x02cu /* HFI_REG_ICP_HOST_INIT_RESP */
+#define GMSP_CAM_ICP_OB_IRQ_STATUS      0x20cu /* cam_icp_v2_1_hw_info       */
+
 #define GMSP_IRIS_WRAP_HW_VERSION       0x0b0000u /* WRAPPER_BASE + 0x00   */
 
 /* TLMM active pinmux constants for QUP1 SE0 I2C (runtime.dts:L1448-L1476). */
@@ -1322,11 +1339,14 @@ static inline size_t giulia_media_sensors_format_status(
                                          GMSP_TLMM_OE_BIT)
 #define GMSP_TLMM_GPIO_OD_IN_CFG        (GMSP_TLMM_PULL_UP)
 #define GMSP_TLMM_GPIO_OD_LOW_CFG       (GMSP_TLMM_PULL_UP | GMSP_TLMM_OE_BIT)
+/* GPIO push-pull output for non-TZ SN220T VEN (GPIO 34: func=0, no pull, 2mA, OE=1). */
+#define GMSP_TLMM_GPIO_VEN_OUT_CFG      (GMSP_TLMM_OE_BIT)
 
 /* Standard QUPv3 GENI I2C FIFO & control registers (i2c-msm-geni.c / geni-se.h). */
 #define GMSP_GENI_FORCE_DEFAULT         0x020u
 #define GMSP_GENI_OUTPUT_CTRL           0x024u
 #define GMSP_GENI_CGC_CTRL              0x028u
+#define GMSP_GENI_CLK_SEL               0x07cu
 #define GMSP_GENI_BYTE_GRAN             0x254u
 #define GMSP_GENI_TX_PACKING_CFG0       0x260u
 #define GMSP_GENI_TX_PACKING_CFG1       0x264u
@@ -1419,6 +1439,19 @@ static inline size_t giulia_media_sensors_format_status(
 #define GMSP_LIVE_NTF_WAIT_DEFAULT_US   30000u
 #define GMSP_LIVE_POLL_STEP_US          50u
 #define GMSP_NFC_NCI_MAX_BYTES          32u
+/* OnePlusOSS vendor/nxp/opensource/driver/nfc/common.h timing constants. */
+#define GMSP_NFC_STANDBY_RETRIES        3u     /* MAX_RETRY_COUNT           */
+#define GMSP_NFC_RETRY_WAIT_US          3000u  /* WRITE_RETRY_WAIT_TIME_US  */
+#define GMSP_NFC_VEN_WAIT_US            20000u /* NFC_GPIO_SET_WAIT_TIME_US */
+#define GMSP_NFC_RESET_SETTLE_US        10000u /* NCI_RESET_RESP_READ_DELAY */
+
+/* Opt-in Camera probe step codes. */
+#define GMSP_CAM_STEP_NONE              0u
+#define GMSP_CAM_STEP_GCC_CLK           1u
+#define GMSP_CAM_STEP_CAMCC             2u
+#define GMSP_CAM_STEP_TITAN_GDSC        3u
+#define GMSP_CAM_STEP_CPAS_CLK          4u
+#define GMSP_CAM_STEP_CPAS_MMIO         5u
 
 /* Opt-in NFC probe step & transport codes. */
 #define GMSP_NFC_STEP_NONE              0u
@@ -1457,7 +1490,9 @@ struct gmsp_nfc_probe_cfg {
     uint8_t use_400khz;
     uint8_t allow_gpio_od_fallback;
     uint8_t restore_state;
-    uint8_t _pad;
+    uint8_t allow_ven_reset;
+    uint8_t max_standby_retries;
+    uint8_t _pad[3];
 };
 
 struct gmsp_nfc_probe_result {
@@ -1478,6 +1513,9 @@ struct gmsp_nfc_probe_result {
     uint32_t writes_tlmm;
     uint32_t writes_se0;
     uint32_t aborts_issued;
+    uint32_t ven_cfg_before;
+    uint32_t clkreq_cfg;
+    uint32_t vbat_cfg;
     uint8_t rsp[GMSP_NFC_NCI_MAX_BYTES];
     uint8_t ntf[GMSP_NFC_NCI_MAX_BYTES];
     uint8_t rsp_len;
@@ -1497,7 +1535,89 @@ struct gmsp_nfc_probe_result {
     uint8_t nci_version;
     uint8_t nxp_mfg_id;
     uint8_t restore_failed;
+    uint8_t tx_attempts;
+    uint8_t ven_toggled;
+    uint8_t clkreq_high;
+    uint8_t vbat_high;
     uint8_t _pad[3];
+};
+
+struct gmsp_cam_probe_cfg {
+    uint8_t try_titan_top_enable;
+    uint8_t probe_icp;
+    uint8_t probe_cci0;
+    uint8_t restore_state;
+};
+
+struct gmsp_cam_probe_result {
+    int32_t rc;
+    uint32_t step_failed;
+    uint32_t cam_ahb_before;
+    uint32_t cam_ahb_after;
+    uint32_t cam_xo_before;
+    uint32_t cam_hf_axi_before;
+    uint32_t cam_sf_axi_before;
+    uint32_t pll0_mode;
+    uint32_t titan_gdscr_before;
+    uint32_t titan_gdscr_after;
+    uint32_t bps_gdscr;
+    uint32_t ipe0_gdscr;
+    uint32_t ife0_gdscr;
+    uint32_t cpas_ahb_cbcr;
+    uint32_t core_ahb_cbcr;
+    uint32_t icp_ahb_cbcr;
+    uint32_t icp_clk_cbcr;
+    uint32_t cci0_cbcr;
+    uint32_t cpas_cam_ver;
+    uint32_t cpas_hw_ver;
+    uint32_t cpas_hw_caps;
+    uint32_t icp_fw_ver;
+    uint32_t icp_init_resp;
+    uint32_t icp_dbg_status;
+    uint32_t icp_irq_status;
+    uint32_t cci0_hw_ver;
+    uint32_t cci0_irq_status0;
+    uint32_t writes_gcc;
+    uint32_t writes_camcc;
+    uint32_t writes_cam_hw; /* invariant: ALWAYS 0 */
+    uint32_t writes_tlmm;   /* invariant: ALWAYS 0 */
+    uint8_t camcc_probed;
+    uint8_t titan_gdsc_on;
+    uint8_t titan_uncollapsed;
+    uint8_t titan_requires_rpmh;
+    uint8_t cpas_clk_on;
+    uint8_t cpas_probed;
+    uint8_t icp_clk_on;
+    uint8_t icp_probed;
+    uint8_t cci0_clk_on;
+    uint8_t cci0_probed;
+    uint8_t restore_failed;
+    uint8_t _pad;
+};
+
+struct gmsp_vpu_power_lease {
+    uint32_t orig_vid_ahb;
+    uint32_t orig_vid_xo;
+    uint32_t orig_vid_axi0;
+    uint32_t orig_vcc_ahb;
+    uint32_t orig_vcc_xo;
+    uint32_t orig_mvs0c_gdscr;
+    uint32_t orig_mvs0c_cbcr;
+    uint32_t orig_mvs0_cmd;
+    uint32_t orig_mvs0_cfg;
+    uint32_t writes_gcc;
+    uint32_t writes_videocc;
+    uint8_t active;
+    uint8_t voted_vid_ahb;
+    uint8_t voted_vid_xo;
+    uint8_t voted_vid_axi0;
+    uint8_t voted_vcc_ahb;
+    uint8_t voted_vcc_xo;
+    uint8_t mvs0c_uncollapsed;
+    uint8_t changed_mvs0_rcg;
+    uint8_t voted_mvs0c_clk;
+    uint8_t restore_failed;
+    uint8_t _pad[2];
 };
 
 struct gmsp_vpu_probe_cfg {
@@ -1565,6 +1685,20 @@ static inline void gmsp_nfc_probe_default_cfg(struct gmsp_nfc_probe_cfg *cfg)
     cfg->irq_timeout_us = GMSP_LIVE_IRQ_WAIT_DEFAULT_US;
     cfg->use_400khz = 0u;
     cfg->allow_gpio_od_fallback = 1u;
+    cfg->restore_state = 1u;
+    cfg->allow_ven_reset = 1u;
+    cfg->max_standby_retries = (uint8_t)GMSP_NFC_STANDBY_RETRIES;
+}
+
+static inline void gmsp_cam_probe_default_cfg(struct gmsp_cam_probe_cfg *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    gmsp_zero(cfg, sizeof(*cfg));
+    cfg->try_titan_top_enable = 1u;
+    cfg->probe_icp = 1u;
+    cfg->probe_cci0 = 1u;
     cfg->restore_state = 1u;
 }
 
@@ -2204,7 +2338,12 @@ static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
     uint32_t orig_scl_io = 0xffffffffu;
     uint32_t ven_cfg = 0xffffffffu;
     uint32_t ven_io = 0xffffffffu;
+    uint32_t clkreq_cfg = 0xffffffffu;
+    uint32_t clkreq_io = 0xffffffffu;
+    uint32_t vbat_cfg = 0xffffffffu;
+    uint32_t vbat_io = 0xffffffffu;
     uint32_t irq_io = 0xffffffffu;
+    uint32_t orig_se_clk_sel = 0u;
     uint32_t orig_se_ser_clk = 0u;
     uint32_t orig_se_scl = 0u;
     uint32_t orig_se_dma = 0u;
@@ -2222,13 +2361,15 @@ static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
     uint32_t src_sel;
     uint32_t rcg_mode;
     uint32_t next_cfg;
+    uint32_t max_retries;
+    uint32_t attempt;
     unsigned m_on = 0u;
     unsigned s_on = 0u;
     unsigned s0_on = 0u;
     unsigned se_configured = 0u;
     unsigned i;
     int final_rc = GMSP_OK;
-    int tx_rc;
+    int tx_rc = GMSP_E_NACK;
     int rx_rc;
 
     if (!io || !io->read32 || !io->write32 || !res) {
@@ -2275,9 +2416,22 @@ static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
         res->rc = GMSP_E_IO;
         return GMSP_E_IO;
     }
+    res->ven_cfg_before = ven_cfg;
     res->ven_high = (uint8_t)(ven_cfg != 0xffffffffu && ven_io != 0xffffffffu &&
         (((ven_cfg & GMSP_TLMM_OE_BIT) != 0u) ? ((ven_io >> 1) & 1u) : (ven_io & 1u)));
     res->irq_before = (uint8_t)(irq_io != 0xffffffffu && (irq_io & 1u) != 0u);
+    if (gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_CLKREQ * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF, &clkreq_cfg) == GMSP_OK &&
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_CLKREQ * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &clkreq_io) == GMSP_OK) {
+        res->clkreq_cfg = clkreq_cfg;
+        res->clkreq_high = (uint8_t)(clkreq_io != 0xffffffffu && (clkreq_io & 1u) != 0u);
+    }
+    if (gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VBAT * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF, &vbat_cfg) == GMSP_OK &&
+        gmsp_live_rd32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VBAT * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF, &vbat_io) == GMSP_OK) {
+        res->vbat_cfg = vbat_cfg;
+        res->vbat_high = (uint8_t)(vbat_io != 0xffffffffu && (vbat_io & 1u) != 0u);
+    }
+    max_retries = (cfg.max_standby_retries >= 1u && cfg.max_standby_retries <= 5u)
+        ? (uint32_t)cfg.max_standby_retries : GMSP_NFC_STANDBY_RETRIES;
 
     /* 2. Enable only missing GCC QUP1 clocks (19.2 MHz BI_TCXO on S0 RCG2). */
     m_on = gmsp_cbcr_hwcg_or_on(gcc_m_ahb, gcc_vote1, GMSP_GCC_VOTE1_QUP1_M_AHB);
@@ -2427,6 +2581,7 @@ static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
             res->pinmux_changed = 1u;
             gmsp_live_delay_us(io, 50u);
         }
+        (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_CLK_SEL, &orig_se_clk_sel);
         (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SER_M_CLK_CFG, &orig_se_ser_clk);
         (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_SCL_COUNTERS, &orig_se_scl);
         (void)gmsp_live_rd32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_MODE_EN, &orig_se_dma);
@@ -2441,6 +2596,7 @@ static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
             gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_S_IRQ_CLEAR, 0xffffffffu, &res->writes_se0) != GMSP_OK ||
             gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_S_IRQ_EN, 0u, &res->writes_se0) != GMSP_OK ||
             gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_MODE_EN, 0u, &res->writes_se0) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_CLK_SEL, 0u, &res->writes_se0) != GMSP_OK ||
             gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_CGC_CTRL, GMSP_GENI_DEFAULT_CGC_EN, &res->writes_se0) != GMSP_OK ||
             gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_OUTPUT_CTRL, GMSP_GENI_DEFAULT_IO_CTRL, &res->writes_se0) != GMSP_OK) {
             res->step_failed = GMSP_NFC_STEP_SE_CHECK;
@@ -2509,12 +2665,61 @@ static inline int gmsp_nfc_live_probe(const struct gmsp_live_io *io,
         goto restore;
     }
 
-    /* 5. Send NCI 2.0 keep-config CORE_RESET_CMD (20 00 01 00) to SN220T @ 0x28. */
-    if (res->transport == GMSP_NFC_XPORT_GENI_FIFO) {
-        tx_rc = gmsp_nfc_geni_i2c_write(io, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u,
-            cfg.xfer_timeout_us, &res->last_m_irq, &res->writes_se0, &res->aborts_issued);
-    } else {
-        tx_rc = gmsp_od_i2c_write(io, &od_pins, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u);
+    /* 5. Send NCI 2.0 keep-config CORE_RESET_CMD (20 00 01 00) to SN220T @ 0x28.
+     *    Per OnePlusOSS vendor/nxp/opensource/driver/nfc/i2c_drv.c:271-284, an
+     *    SN220T in low-power standby NACKs the first I2C START as a wakeup pulse,
+     *    so retry up to max_standby_retries (3 ms apart). If all standby attempts
+     *    NACK and allow_ven_reset=1, perform the official NXP VEN (GPIO 34) hard
+     *    reset pulse (LOW 20 ms -> HIGH 20 ms -> 10 ms settle, common.h:64,96,
+     *    nfc_vbat_monitor.c:78-81) and retry up to max_standby_retries times. */
+    for (attempt = 0u; attempt < max_retries; attempt++) {
+        if (attempt > 0u) {
+            gmsp_live_delay_us(io, GMSP_NFC_RETRY_WAIT_US);
+        }
+        res->tx_attempts++;
+        if (res->transport == GMSP_NFC_XPORT_GENI_FIFO) {
+            tx_rc = gmsp_nfc_geni_i2c_write(io, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u,
+                cfg.xfer_timeout_us, &res->last_m_irq, &res->writes_se0, &res->aborts_issued);
+        } else {
+            tx_rc = gmsp_od_i2c_write(io, &od_pins, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u);
+        }
+        if (tx_rc == GMSP_OK || tx_rc != GMSP_E_NACK) {
+            break;
+        }
+    }
+    if (tx_rc == GMSP_E_NACK && cfg.allow_ven_reset &&
+        !gmsp_gpio_is_tz_reserved(GMSP_NFC_GPIO_VEN) && !gmsp_pin_is_egpio_remote(ven_cfg)) {
+        uint32_t ven_out_cfg = (ven_cfg & ~GMSP_TLMM_GPIO_OD_CFG_MASK) | GMSP_TLMM_GPIO_VEN_OUT_CFG;
+        if (gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                ven_io & ~GMSP_TLMM_IO_OUT_BIT, &res->writes_tlmm) == GMSP_OK &&
+            gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF,
+                ven_out_cfg, &res->writes_tlmm) == GMSP_OK) {
+            res->ven_toggled = 1u;
+            gmsp_live_delay_us(io, GMSP_NFC_VEN_WAIT_US);
+            if (gmsp_live_wr32(io, GMSP_SPACE_TLMM,
+                    GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                    ven_io | GMSP_TLMM_IO_OUT_BIT, &res->writes_tlmm) == GMSP_OK) {
+                gmsp_live_delay_us(io, GMSP_NFC_VEN_WAIT_US);
+                gmsp_live_delay_us(io, GMSP_NFC_RESET_SETTLE_US);
+                for (attempt = 0u; attempt < max_retries; attempt++) {
+                    if (attempt > 0u) {
+                        gmsp_live_delay_us(io, GMSP_NFC_RETRY_WAIT_US);
+                    }
+                    res->tx_attempts++;
+                    if (res->transport == GMSP_NFC_XPORT_GENI_FIFO) {
+                        tx_rc = gmsp_nfc_geni_i2c_write(io, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u,
+                            cfg.xfer_timeout_us, &res->last_m_irq, &res->writes_se0, &res->aborts_issued);
+                    } else {
+                        tx_rc = gmsp_od_i2c_write(io, &od_pins, GMSP_NFC_I2C_ADDR, nci_reset_keep_cfg, 4u);
+                    }
+                    if (tx_rc == GMSP_OK || tx_rc != GMSP_E_NACK) {
+                        break;
+                    }
+                }
+            }
+        }
     }
     if (tx_rc != GMSP_OK) {
         res->step_failed = GMSP_NFC_STEP_NCI_TX;
@@ -2558,6 +2763,7 @@ restore:
         if (cfg.restore_state) {
             if (gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_EN, 0u, &res->writes_se0) != GMSP_OK ||
                 gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_M_IRQ_CLEAR, 0xffffffffu, &res->writes_se0) != GMSP_OK ||
+                gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_CLK_SEL, orig_se_clk_sel, &res->writes_se0) != GMSP_OK ||
                 gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_SER_M_CLK_CFG, orig_se_ser_clk, &res->writes_se0) != GMSP_OK ||
                 gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_I2C_SCL_COUNTERS, orig_se_scl, &res->writes_se0) != GMSP_OK ||
                 gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_DMA_MODE_EN, orig_se_dma, &res->writes_se0) != GMSP_OK ||
@@ -2566,6 +2772,14 @@ restore:
                 gmsp_live_wr32(io, GMSP_SPACE_NFC_I2C, GMSP_GENI_OUTPUT_CTRL, orig_se_out_ctrl, &res->writes_se0) != GMSP_OK) {
                 res->restore_failed = 1u;
             }
+        }
+    }
+    if (res->ven_toggled && cfg.restore_state) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_IO_OFF,
+                ven_io, &res->writes_tlmm) != GMSP_OK ||
+            gmsp_live_wr32(io, GMSP_SPACE_TLMM, GMSP_NFC_GPIO_VEN * GMSP_TLMM_STRIDE + GMSP_TLMM_CFG_OFF,
+                ven_cfg, &res->writes_tlmm) != GMSP_OK) {
+            res->restore_failed = 1u;
         }
     }
     if (res->pinmux_changed && cfg.restore_state) {
@@ -2956,6 +3170,696 @@ restore:
     return final_rc;
 }
 
+/* Safe RCG2 19.2 MHz BI_TCXO switch helper for VideoCC / CamCC opt-in probes. */
+static inline int gmsp_rcg2_enable_xo_if_off(const struct gmsp_live_io *io,
+    unsigned space, uint32_t cmd_off, uint32_t cfg_off,
+    uint32_t *orig_cmd, uint32_t *orig_cfg, uint8_t *changed, uint32_t *wr_cnt)
+{
+    uint32_t cmd = 0xffffffffu;
+    uint32_t cfg = 0xffffffffu;
+    uint32_t cur = 0u;
+    uint32_t next_cfg;
+    unsigned i;
+
+    if (gmsp_live_rd32(io, space, cmd_off, &cmd) != GMSP_OK ||
+        gmsp_live_rd32(io, space, cfg_off, &cfg) != GMSP_OK ||
+        cmd == 0xffffffffu || cfg == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    *orig_cmd = cmd;
+    *orig_cfg = cfg;
+    *changed = 0u;
+    if ((cmd & GMSP_RCG_CMD_ROOT_OFF) == 0u) {
+        return GMSP_OK;
+    }
+    next_cfg = (cfg & ~GMSP_RCG_CFG_MASK) | GMSP_RCG_CFG_XO_19M2;
+    if (gmsp_live_wr32(io, space, cfg_off, next_cfg, wr_cnt) != GMSP_OK ||
+        gmsp_live_wr32(io, space, cmd_off,
+            (cmd & ~GMSP_RCG_CMD_ROOT_OFF) | GMSP_RCG_CMD_UPDATE, wr_cnt) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    *changed = 1u;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, space, cmd_off, &cur) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        if ((cur & GMSP_RCG_CMD_UPDATE) == 0u) {
+            return GMSP_OK;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    return GMSP_E_CLOCK_OFF;
+}
+
+static inline int gmsp_rcg2_restore(const struct gmsp_live_io *io,
+    unsigned space, uint32_t cmd_off, uint32_t cfg_off,
+    uint32_t orig_cmd, uint32_t orig_cfg, uint32_t *wr_cnt)
+{
+    uint32_t cur = 0u;
+    unsigned i;
+    if (gmsp_live_wr32(io, space, cfg_off, orig_cfg, wr_cnt) != GMSP_OK ||
+        gmsp_live_wr32(io, space, cmd_off,
+            (orig_cmd & ~GMSP_RCG_CMD_ROOT_OFF) | GMSP_RCG_CMD_UPDATE, wr_cnt) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, space, cmd_off, &cur) != GMSP_OK ||
+            (cur & GMSP_RCG_CMD_UPDATE) == 0u) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    return GMSP_OK;
+}
+
+/* Hold VideoCC MVS0C power & clocks open for live Iris VPU PAS 9 / HFIv2 bring-up
+ * (using the exact sequence proven live on Ace 5 by platform.vpu.probe). */
+static inline void gmsp_vpu_power_release(const struct gmsp_live_io *io,
+    struct gmsp_vpu_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+    if (!io || !lease) {
+        return;
+    }
+    if (lease->voted_mvs0c_clk) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
+                lease->orig_mvs0c_cbcr, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_mvs0c_clk = 0u;
+    }
+    if (lease->changed_mvs0_rcg) {
+        if (gmsp_rcg2_restore(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CMD_RCGR,
+                GMSP_VIDEOCC_MVS0_CFG_RCGR, lease->orig_mvs0_cmd,
+                lease->orig_mvs0_cfg, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->changed_mvs0_rcg = 0u;
+    }
+    if (lease->voted_vcc_xo) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR,
+                lease->orig_vcc_xo, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_vcc_xo = 0u;
+    }
+    if (lease->voted_vcc_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR,
+                lease->orig_vcc_ahb, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_vcc_ahb = 0u;
+    }
+    if (lease->voted_vid_axi0) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR,
+                lease->orig_vid_axi0, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_vid_axi0 = 0u;
+    }
+    if (lease->mvs0c_uncollapsed) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR,
+                lease->orig_mvs0c_gdscr, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        } else {
+            for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &cur_val) != GMSP_OK ||
+                    (cur_val & GMSP_GDSCR_PWR_ON) == 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+        }
+        lease->mvs0c_uncollapsed = 0u;
+    }
+    if (lease->voted_vid_xo) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR,
+                lease->orig_vid_xo, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_vid_xo = 0u;
+    }
+    if (lease->voted_vid_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR,
+                lease->orig_vid_ahb, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_vid_ahb = 0u;
+    }
+    lease->active = 0u;
+}
+
+static inline int gmsp_vpu_power_acquire(const struct gmsp_live_io *io,
+    struct gmsp_vpu_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+    int rc;
+
+    if (!io || !io->read32 || !io->write32 || !lease) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(lease, sizeof(*lease));
+
+    if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR, &lease->orig_vid_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR, &lease->orig_vid_xo) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR, &lease->orig_vid_axi0) != GMSP_OK ||
+        lease->orig_vid_ahb == 0xffffffffu || lease->orig_vid_xo == 0xffffffffu ||
+        lease->orig_vid_axi0 == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_vid_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR,
+                lease->orig_vid_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_vid_ahb = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_vid_xo)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_XO_CBCR,
+                lease->orig_vid_xo | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_vid_xo = 1u;
+    }
+    cur_val = lease->orig_vid_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR, &cur_val) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_axi_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    if (!gmsp_cbcr_axi_is_on(cur_val)) {
+        gmsp_vpu_power_release(io, lease);
+        return GMSP_E_CLOCK_OFF;
+    }
+    if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR, &lease->orig_vcc_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR, &lease->orig_vcc_xo) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &lease->orig_mvs0c_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &lease->orig_mvs0c_cbcr) != GMSP_OK ||
+        lease->orig_mvs0c_gdscr == 0xffffffffu) {
+        gmsp_vpu_power_release(io, lease);
+        return GMSP_E_IO;
+    }
+    if (!gmsp_gdscr_is_on(lease->orig_mvs0c_gdscr)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR,
+                lease->orig_mvs0c_gdscr & ~GMSP_GDSCR_SW_COLLAPSE, &lease->writes_videocc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->mvs0c_uncollapsed = 1u;
+        cur_val = lease->orig_mvs0c_gdscr;
+        for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &cur_val) != GMSP_OK) {
+                gmsp_vpu_power_release(io, lease);
+                return GMSP_E_IO;
+            }
+            if (gmsp_gdscr_is_on(cur_val)) {
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+        if (!gmsp_gdscr_is_on(cur_val)) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_GDSC_OFF;
+        }
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_vcc_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR,
+                lease->orig_vcc_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_videocc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_vcc_ahb = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_vcc_xo)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR,
+                lease->orig_vcc_xo | GMSP_CBCR_CLK_ENABLE, &lease->writes_videocc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_vcc_xo = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_vid_axi0)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AXI0_CBCR,
+                lease->orig_vid_axi0 | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_vid_axi0 = 1u;
+    }
+    rc = gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_VIDEOCC,
+        GMSP_VIDEOCC_MVS0_CMD_RCGR, GMSP_VIDEOCC_MVS0_CFG_RCGR,
+        &lease->orig_mvs0_cmd, &lease->orig_mvs0_cfg,
+        &lease->changed_mvs0_rcg, &lease->writes_videocc);
+    if (rc != GMSP_OK) {
+        gmsp_vpu_power_release(io, lease);
+        return rc;
+    }
+    if (!gmsp_cbcr_is_on(lease->orig_mvs0c_cbcr)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
+                lease->orig_mvs0c_cbcr | GMSP_CBCR_CLK_ENABLE, &lease->writes_videocc) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_mvs0c_clk = 1u;
+    }
+    cur_val = lease->orig_mvs0c_cbcr;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &cur_val) != GMSP_OK) {
+            gmsp_vpu_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    if (!gmsp_cbcr_is_on(cur_val)) {
+        gmsp_vpu_power_release(io, lease);
+        return GMSP_E_CLOCK_OFF;
+    }
+    lease->active = 1u;
+    return GMSP_OK;
+}
+
+/* Complete double-opt-in Titan 880 Camera hardware probe (platform.cam.probe).
+ *   1. Temporarily enables GCC_CAMERA_AHB_CLK (0x26004) + GCC_CAMERA_XO_CLK (0x26028).
+ *   2. Captures full read-only CamCC v2 (0x0ade0000) GDSC/CBCR/PLL0 snapshot.
+ *   3. If try_titan_top_enable==1 and CAM_CC_TITAN_TOP_GDSCR (0x132bc) is collapsed,
+ *      attempts bounded SW uncollapse (immediately failing closed if PWR_ON=0).
+ *   4. When TITAN_TOP_GDSCR PWR_ON=1, enables safe 19.2 MHz XO on SLOW/FAST AHB +
+ *      CPAS_AHB/CORE_AHB + HF/SF AXI clocks and reads Titan 880 CPAS (0x0ac13000)
+ *      CAM_VERSION/CPAS_VERSION/HW_CAPS (ZERO writes to CPAS/ICP/CCI/sensors/TLMM!).
+ *   5. Optionally enables ICP_AHB/ICP_CLK & CCI0_CLK (19.2 MHz XO) to read ICP v2.1
+ *      (0x0ac01000) & CCI0 (0x0ac15000) hardware version registers read-only.
+ *   6. Unconditionally restores all CamCC & GCC clocks/GDSCs in reverse order. */
+static inline int gmsp_cam_live_probe(const struct gmsp_live_io *io,
+    const struct gmsp_cam_probe_cfg *cfg_in, struct gmsp_cam_probe_result *res)
+{
+    struct gmsp_cam_probe_cfg cfg;
+    uint32_t orig_cam_ahb = 0xffffffffu;
+    uint32_t orig_cam_xo = 0xffffffffu;
+    uint32_t orig_cam_hf_axi = 0xffffffffu;
+    uint32_t orig_cam_sf_axi = 0xffffffffu;
+    uint32_t orig_titan_gdscr = 0xffffffffu;
+    uint32_t orig_cpas_ahb = 0xffffffffu;
+    uint32_t orig_core_ahb = 0xffffffffu;
+    uint32_t orig_icp_ahb = 0xffffffffu;
+    uint32_t orig_icp_clk = 0xffffffffu;
+    uint32_t orig_cci0_clk = 0xffffffffu;
+    uint32_t orig_slow_cmd = 0u;
+    uint32_t orig_slow_cfg = 0u;
+    uint32_t orig_fast_cmd = 0u;
+    uint32_t orig_fast_cfg = 0u;
+    uint32_t orig_icp_cmd = 0u;
+    uint32_t orig_icp_cfg = 0u;
+    uint32_t orig_cci0_cmd = 0u;
+    uint32_t orig_cci0_cfg = 0u;
+    uint32_t cur_val = 0u;
+    uint8_t voted_cam_ahb = 0u;
+    uint8_t voted_cam_xo = 0u;
+    uint8_t voted_cam_hf_axi = 0u;
+    uint8_t voted_cam_sf_axi = 0u;
+    uint8_t changed_slow_rcg = 0u;
+    uint8_t changed_fast_rcg = 0u;
+    uint8_t changed_icp_rcg = 0u;
+    uint8_t changed_cci0_rcg = 0u;
+    uint8_t voted_cpas_ahb = 0u;
+    uint8_t voted_core_ahb = 0u;
+    uint8_t voted_icp_ahb = 0u;
+    uint8_t voted_icp_clk = 0u;
+    uint8_t voted_cci0_clk = 0u;
+    unsigned i;
+    int final_rc = GMSP_OK;
+
+    if (!io || !io->read32 || !io->write32 || !res) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(res, sizeof(*res));
+    if (cfg_in) {
+        cfg = *cfg_in;
+    } else {
+        gmsp_cam_probe_default_cfg(&cfg);
+    }
+
+    /* 1. Snapshot & enable GCC_CAMERA_AHB_CLK (0x26004) + GCC_CAMERA_XO_CLK (0x26028). */
+    if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, &orig_cam_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR, &orig_cam_xo) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR, &orig_cam_hf_axi) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR, &orig_cam_sf_axi) != GMSP_OK ||
+        orig_cam_ahb == 0xffffffffu || orig_cam_xo == 0xffffffffu ||
+        orig_cam_hf_axi == 0xffffffffu || orig_cam_sf_axi == 0xffffffffu) {
+        res->step_failed = GMSP_CAM_STEP_GCC_CLK;
+        res->rc = GMSP_E_IO;
+        return GMSP_E_IO;
+    }
+    res->cam_ahb_before = orig_cam_ahb;
+    res->cam_xo_before = orig_cam_xo;
+    res->cam_hf_axi_before = orig_cam_hf_axi;
+    res->cam_sf_axi_before = orig_cam_sf_axi;
+
+    if (!gmsp_cbcr_axi_is_on(orig_cam_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR,
+                orig_cam_ahb | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_GCC_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_cam_ahb = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(orig_cam_xo)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR,
+                orig_cam_xo | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_GCC_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_cam_xo = 1u;
+    }
+    cur_val = orig_cam_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, &cur_val) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_GCC_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        if (gmsp_cbcr_axi_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    if (!gmsp_cbcr_axi_is_on(cur_val)) {
+        res->step_failed = GMSP_CAM_STEP_GCC_CLK;
+        final_rc = GMSP_E_CLOCK_OFF;
+        goto restore;
+    }
+
+    /* 2. Read full CamCC v2 (0x0ade0000) snapshot. */
+    if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_PLL0_MODE, &res->pll0_mode) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &orig_titan_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_BPS_GDSCR, &res->bps_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_IPE0_GDSCR, &res->ipe0_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_IFE0_GDSCR, &res->ife0_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, &orig_cpas_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR, &orig_core_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, &orig_icp_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, &orig_icp_clk) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CBCR, &orig_cci0_clk) != GMSP_OK ||
+        orig_titan_gdscr == 0xffffffffu) {
+        res->step_failed = GMSP_CAM_STEP_CAMCC;
+        final_rc = GMSP_E_IO;
+        goto restore;
+    }
+    res->camcc_probed = 1u;
+    res->titan_gdscr_before = orig_titan_gdscr;
+    res->cpas_ahb_cbcr = orig_cpas_ahb;
+    res->core_ahb_cbcr = orig_core_ahb;
+    res->icp_ahb_cbcr = orig_icp_ahb;
+    res->icp_clk_cbcr = orig_icp_clk;
+    res->cci0_cbcr = orig_cci0_clk;
+    res->titan_gdsc_on = gmsp_gdscr_is_on(orig_titan_gdscr);
+
+    /* 3. Bounded TITAN_TOP_GDSCR (0x132bc) uncollapse if collapsed. */
+    if (!res->titan_gdsc_on) {
+        if (!cfg.try_titan_top_enable) {
+            res->step_failed = GMSP_CAM_STEP_TITAN_GDSC;
+            final_rc = GMSP_E_GDSC_OFF;
+            goto restore;
+        }
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR,
+                orig_titan_gdscr & ~GMSP_GDSCR_SW_COLLAPSE, &res->writes_camcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_TITAN_GDSC;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        res->titan_uncollapsed = 1u;
+        cur_val = orig_titan_gdscr;
+        for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &cur_val) != GMSP_OK) {
+                res->step_failed = GMSP_CAM_STEP_TITAN_GDSC;
+                final_rc = GMSP_E_IO;
+                goto restore;
+            }
+            if (gmsp_gdscr_is_on(cur_val)) {
+                res->titan_gdsc_on = 1u;
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+        if (!res->titan_gdsc_on) {
+            res->titan_requires_rpmh = 1u;
+            res->step_failed = GMSP_CAM_STEP_TITAN_GDSC;
+            final_rc = GMSP_E_GDSC_OFF;
+            goto restore;
+        }
+    }
+
+    /* 4. Enable safe 19.2 MHz XO on SLOW/FAST AHB + GCC HF/SF AXI + CPAS/CORE AHB clocks. */
+    if (!gmsp_cbcr_axi_is_on(orig_cam_hf_axi)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR,
+                orig_cam_hf_axi | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_cam_hf_axi = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(orig_cam_sf_axi)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR,
+                orig_cam_sf_axi | GMSP_CBCR_CLK_ENABLE, &res->writes_gcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_cam_sf_axi = 1u;
+    }
+    if (gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+            GMSP_CAMCC_SLOW_AHB_CMD_RCGR, GMSP_CAMCC_SLOW_AHB_CFG_RCGR,
+            &orig_slow_cmd, &orig_slow_cfg, &changed_slow_rcg, &res->writes_camcc) != GMSP_OK ||
+        gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+            GMSP_CAMCC_FAST_AHB_CMD_RCGR, GMSP_CAMCC_FAST_AHB_CFG_RCGR,
+            &orig_fast_cmd, &orig_fast_cfg, &changed_fast_rcg, &res->writes_camcc) != GMSP_OK) {
+        res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+        final_rc = GMSP_E_CLOCK_OFF;
+        goto restore;
+    }
+    if (!gmsp_cbcr_is_on(orig_cpas_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR,
+                orig_cpas_ahb | GMSP_CBCR_CLK_ENABLE, &res->writes_camcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_cpas_ahb = 1u;
+    }
+    if (!gmsp_cbcr_is_on(orig_core_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR,
+                orig_core_ahb | GMSP_CBCR_CLK_ENABLE, &res->writes_camcc) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        voted_core_ahb = 1u;
+    }
+    cur_val = orig_cpas_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, &cur_val) != GMSP_OK) {
+            res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+            final_rc = GMSP_E_IO;
+            goto restore;
+        }
+        if (gmsp_cbcr_is_on(cur_val)) {
+            res->cpas_clk_on = 1u;
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    res->cpas_ahb_cbcr = cur_val;
+    if (!res->cpas_clk_on) {
+        res->step_failed = GMSP_CAM_STEP_CPAS_CLK;
+        final_rc = GMSP_E_CLOCK_OFF;
+        goto restore;
+    }
+
+    /* 5. TITAN_TOP + CPAS AHB confirmed ON: strictly read-only Titan 880 CPAS audit! */
+    if (gmsp_live_rd32(io, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_CAM_VERSION, &res->cpas_cam_ver) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_CPAS_VERSION, &res->cpas_hw_ver) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAM_CPAS, GMSP_CAM_CPAS_HW_CAPS, &res->cpas_hw_caps) != GMSP_OK ||
+        res->cpas_cam_ver == 0xffffffffu || res->cpas_hw_ver == 0xffffffffu) {
+        res->step_failed = GMSP_CAM_STEP_CPAS_MMIO;
+        final_rc = GMSP_E_IO;
+        goto restore;
+    }
+    res->cpas_probed = 1u;
+
+    /* 6. Optional read-only Titan 880 ICP v2.1 CSR audit (0x0ac01000). */
+    if (cfg.probe_icp) {
+        if (gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+                GMSP_CAMCC_ICP_CMD_RCGR, GMSP_CAMCC_ICP_CFG_RCGR,
+                &orig_icp_cmd, &orig_icp_cfg, &changed_icp_rcg, &res->writes_camcc) == GMSP_OK) {
+            if (!gmsp_cbcr_is_on(orig_icp_ahb)) {
+                if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR,
+                        orig_icp_ahb | GMSP_CBCR_CLK_ENABLE, &res->writes_camcc) == GMSP_OK) {
+                    voted_icp_ahb = 1u;
+                }
+            }
+            if (!gmsp_cbcr_is_on(orig_icp_clk)) {
+                if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR,
+                        orig_icp_clk | GMSP_CBCR_CLK_ENABLE, &res->writes_camcc) == GMSP_OK) {
+                    voted_icp_clk = 1u;
+                }
+            }
+            cur_val = orig_icp_ahb;
+            for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, &cur_val) != GMSP_OK) {
+                    break;
+                }
+                if (gmsp_cbcr_is_on(cur_val)) {
+                    res->icp_clk_on = 1u;
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+            res->icp_ahb_cbcr = cur_val;
+            if (res->icp_clk_on) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_FW_VERSION, &res->icp_fw_ver) == GMSP_OK &&
+                    gmsp_live_rd32(io, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_INIT_RESP, &res->icp_init_resp) == GMSP_OK &&
+                    gmsp_live_rd32(io, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_DBG_STATUS, &res->icp_dbg_status) == GMSP_OK &&
+                    gmsp_live_rd32(io, GMSP_SPACE_CAM_ICP, GMSP_CAM_ICP_OB_IRQ_STATUS, &res->icp_irq_status) == GMSP_OK &&
+                    res->icp_dbg_status != 0xffffffffu) {
+                    res->icp_probed = 1u;
+                }
+            }
+        }
+    }
+
+    /* 7. Optional read-only CCI0 hardware version read (0x0ac15000, ZERO sensor/EEPROM traffic). */
+    if (cfg.probe_cci0) {
+        if (gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+                GMSP_CAMCC_CCI0_CMD_RCGR, GMSP_CAMCC_CCI0_CFG_RCGR,
+                &orig_cci0_cmd, &orig_cci0_cfg, &changed_cci0_rcg, &res->writes_camcc) == GMSP_OK) {
+            if (!gmsp_cbcr_is_on(orig_cci0_clk)) {
+                if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CBCR,
+                        orig_cci0_clk | GMSP_CBCR_CLK_ENABLE, &res->writes_camcc) == GMSP_OK) {
+                    voted_cci0_clk = 1u;
+                }
+            }
+            cur_val = orig_cci0_clk;
+            for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CBCR, &cur_val) != GMSP_OK) {
+                    break;
+                }
+                if (gmsp_cbcr_is_on(cur_val)) {
+                    res->cci0_clk_on = 1u;
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+            res->cci0_cbcr = cur_val;
+            if (res->cci0_clk_on) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_CAM_CCI0, GMSP_CAM_CCI_HW_VERSION, &res->cci0_hw_ver) == GMSP_OK &&
+                    gmsp_live_rd32(io, GMSP_SPACE_CAM_CCI0, GMSP_CAM_CCI_IRQ_STATUS_0, &res->cci0_irq_status0) == GMSP_OK &&
+                    res->cci0_hw_ver != 0xffffffffu) {
+                    res->cci0_probed = 1u;
+                }
+            }
+        }
+    }
+    final_rc = GMSP_OK;
+
+restore:
+    if (cfg.restore_state) {
+        if (voted_cci0_clk &&
+            gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CBCR, orig_cci0_clk, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (changed_cci0_rcg &&
+            gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CCI0_CMD_RCGR, GMSP_CAMCC_CCI0_CFG_RCGR,
+                orig_cci0_cmd, orig_cci0_cfg, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_icp_clk &&
+            gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, orig_icp_clk, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_icp_ahb &&
+            gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, orig_icp_ahb, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (changed_icp_rcg &&
+            gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CMD_RCGR, GMSP_CAMCC_ICP_CFG_RCGR,
+                orig_icp_cmd, orig_icp_cfg, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_core_ahb &&
+            gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR, orig_core_ahb, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_cpas_ahb &&
+            gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, orig_cpas_ahb, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (changed_fast_rcg &&
+            gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_FAST_AHB_CMD_RCGR, GMSP_CAMCC_FAST_AHB_CFG_RCGR,
+                orig_fast_cmd, orig_fast_cfg, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (changed_slow_rcg &&
+            gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_SLOW_AHB_CMD_RCGR, GMSP_CAMCC_SLOW_AHB_CFG_RCGR,
+                orig_slow_cmd, orig_slow_cfg, &res->writes_camcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_cam_sf_axi &&
+            gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR, orig_cam_sf_axi, &res->writes_gcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_cam_hf_axi &&
+            gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR, orig_cam_hf_axi, &res->writes_gcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (res->titan_uncollapsed) {
+            if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR,
+                    orig_titan_gdscr, &res->writes_camcc) != GMSP_OK) {
+                res->restore_failed = 1u;
+            } else {
+                for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                    if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &cur_val) != GMSP_OK ||
+                        (cur_val & GMSP_GDSCR_PWR_ON) == 0u) {
+                        break;
+                    }
+                    gmsp_live_delay_us(io, 10u);
+                }
+            }
+        }
+        if (res->camcc_probed) {
+            (void)gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &res->titan_gdscr_after);
+        }
+        if (voted_cam_xo &&
+            gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR, orig_cam_xo, &res->writes_gcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+        if (voted_cam_ahb &&
+            gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, orig_cam_ahb, &res->writes_gcc) != GMSP_OK) {
+            res->restore_failed = 1u;
+        }
+    } else if (res->camcc_probed) {
+        (void)gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &res->titan_gdscr_after);
+    }
+    (void)gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, &res->cam_ahb_after);
+    res->writes_cam_hw = 0u;
+    res->writes_tlmm = 0u;
+    res->rc = final_rc;
+    return final_rc;
+}
+
 static inline void gmsp_fmt_i32(struct gmsp_fmt *f, int32_t v)
 {
     uint64_t mag;
@@ -3023,6 +3927,10 @@ static inline size_t giulia_media_nfc_format_probe(
     gmsp_fmt_hex64(&f, res->se_if_disable);
     gmsp_fmt_puts(&f, " ven=");
     gmsp_fmt_u64(&f, res->ven_high);
+    gmsp_fmt_puts(&f, "/");
+    gmsp_fmt_u64(&f, res->ven_toggled);
+    gmsp_fmt_puts(&f, " try=");
+    gmsp_fmt_u64(&f, res->tx_attempts);
     gmsp_fmt_puts(&f, " irq=");
     gmsp_fmt_u64(&f, res->irq_before);
     gmsp_fmt_putc(&f, '/');
@@ -3099,6 +4007,72 @@ static inline size_t giulia_media_vpu_format_probe(
     gmsp_fmt_u64(&f, res->writes_videocc);
     gmsp_fmt_puts(&f, ",iris=");
     gmsp_fmt_u64(&f, res->writes_iris);
+    gmsp_fmt_puts(&f, ") restored=");
+    gmsp_fmt_u64(&f, res->restore_failed ? 0u : 1u);
+    return gmsp_fmt_finish(&f);
+}
+
+/* Freestanding single-line formatter for opt-in platform.cam.probe. */
+static inline size_t giulia_media_cam_format_probe(
+    const struct gmsp_cam_probe_result *res, char *buf, size_t cap)
+{
+    struct gmsp_fmt f;
+    f.buf = buf;
+    f.cap = cap;
+    f.len = 0u;
+    if (!buf || cap == 0u) {
+        return 0u;
+    }
+    if (!res) {
+        gmsp_fmt_puts(&f, "GIULIA CAM: probe error=null");
+        return gmsp_fmt_finish(&f);
+    }
+    gmsp_fmt_puts(&f, "GIULIA CAM: probe rc=");
+    gmsp_fmt_i32(&f, res->rc);
+    gmsp_fmt_puts(&f, " step=");
+    gmsp_fmt_u64(&f, res->step_failed);
+    gmsp_fmt_puts(&f, " camcc=");
+    gmsp_fmt_u64(&f, res->camcc_probed);
+    gmsp_fmt_puts(&f, " titan(on=");
+    gmsp_fmt_u64(&f, res->titan_gdsc_on);
+    gmsp_fmt_puts(&f, ",rpmh=");
+    gmsp_fmt_u64(&f, res->titan_requires_rpmh);
+    gmsp_fmt_puts(&f, ",gdscr=");
+    gmsp_fmt_hex64(&f, res->titan_gdscr_before);
+    gmsp_fmt_puts(&f, ") cpas(ok=");
+    gmsp_fmt_u64(&f, res->cpas_probed);
+    gmsp_fmt_puts(&f, ",cam=");
+    if (res->cpas_probed) {
+        gmsp_fmt_hex64(&f, res->cpas_cam_ver);
+    } else {
+        gmsp_fmt_putc(&f, '-');
+    }
+    gmsp_fmt_puts(&f, ",hw=");
+    if (res->cpas_probed) {
+        gmsp_fmt_hex64(&f, res->cpas_hw_ver);
+    } else {
+        gmsp_fmt_putc(&f, '-');
+    }
+    gmsp_fmt_puts(&f, ") icp(ok=");
+    gmsp_fmt_u64(&f, res->icp_probed);
+    gmsp_fmt_puts(&f, ",dbg=");
+    gmsp_fmt_hex64(&f, res->icp_dbg_status);
+    gmsp_fmt_puts(&f, ") cci0(ok=");
+    gmsp_fmt_u64(&f, res->cci0_probed);
+    gmsp_fmt_puts(&f, ",ver=");
+    if (res->cci0_probed) {
+        gmsp_fmt_hex64(&f, res->cci0_hw_ver);
+    } else {
+        gmsp_fmt_putc(&f, '-');
+    }
+    gmsp_fmt_puts(&f, ") wr(gcc=");
+    gmsp_fmt_u64(&f, res->writes_gcc);
+    gmsp_fmt_puts(&f, ",camcc=");
+    gmsp_fmt_u64(&f, res->writes_camcc);
+    gmsp_fmt_puts(&f, ",hw=");
+    gmsp_fmt_u64(&f, res->writes_cam_hw);
+    gmsp_fmt_puts(&f, ",tlmm=");
+    gmsp_fmt_u64(&f, res->writes_tlmm);
     gmsp_fmt_puts(&f, ") restored=");
     gmsp_fmt_u64(&f, res->restore_failed ? 0u : 1u);
     return gmsp_fmt_finish(&f);

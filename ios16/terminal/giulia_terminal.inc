@@ -27,12 +27,13 @@ static int giulia_platform_terminal(const char *cmd)
 {
     if(!strcmp(cmd,"platform.pas.probe") || !strcmp(cmd,"platform.smem.status") ||
        !strcmp(cmd,"platform.media.status") || !strcmp(cmd,"platform.nfc.probe") ||
-       !strcmp(cmd,"platform.vpu.probe")) {
+       !strcmp(cmd,"platform.vpu.probe") || !strcmp(cmd,"platform.vpu.status") ||
+       !strcmp(cmd,"platform.vpu.start") || !strcmp(cmd,"platform.cam.probe")) {
         printf("GIULIA PLATFORM: command=%s compiled=0 service=unavailable stage=not-compiled writes=0\n",cmd);
         return 1;
     }
     if(!strncmp(cmd,"platform.",9)) {
-        printf("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe writes=0\n");
+        printf("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.start,platform.cam.probe writes=0\n");
         return 1;
     }
     return 0;
@@ -103,7 +104,7 @@ static int giulia_terminal_command(const char *cmd)
     } else if (!strcmp(cmd,"bootargs")) {
         const char *names[]={"cpus","serial","vermeer_usb","giulia_touch","giulia_touch_gpio",
             "giulia_keys","giulia_haptics","giulia_bt","giulia_gpu","giulia_wifip","giulia_ufs_probe","vermeer_ufs_highdma",
-            "giulia_cpufreq","giulia_cpufreq_max_mhz","giulia_core_idle","giulia_battery_spmi","giulia_battery_vbus","giulia_usb_ncm","giulia_display_sleep","giulia_backlight","giulia_display_hz","giulia_dpu_zerocopy","giulia_media_probe"};
+            "giulia_cpufreq","giulia_cpufreq_max_mhz","giulia_core_idle","giulia_battery_spmi","giulia_battery_vbus","giulia_usb_ncm","giulia_display_sleep","giulia_backlight","giulia_display_hz","giulia_dpu_zerocopy","giulia_media_probe","giulia_audio","giulia_audio_adsp","giulia_audio_probe"};
         for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
             int value=0;
             int present=PE_parse_boot_argn(names[i],&value,sizeof(value));
@@ -124,7 +125,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: protocol=2 shell=PTY-daemon giulia_debug=%d reg=map/read/write/rmw/dump/unmap (requires giulia_mmio=1)\n",gs_enabled());
         printf("GIULIA TERM: reboot=reboot.fastboot,reboot.status (requires giulia_debug=1; sync before reset)\n");
         printf("GIULIA TERM: haptics=haptics.status,haptics.buzz pmic=PM8550B spmi=0x0c42d000 sid=7 probe=read-only buzz_requires=giulia_debug=1+giulia_haptics=1\n");
-        printf("GIULIA TERM: bt=bt.status,bt.probe,bt.start,bt.scan,bt.stop chip=WCN7850 geni=0x00898000 spi=461 gpio=16,17,18,24..27 status=read-only probe_requires=giulia_debug=1+giulia_bt=1 start_scan_requires=giulia_debug=1+giulia_bt=2\n");
+        printf("GIULIA TERM: bt=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.stop chip=WCN7850 geni=0x00898000 spi=461 gpio=16,17,18,24..27 status=read-only probe_requires=giulia_debug=1+giulia_bt=1 start_scan_requires=giulia_debug=1+giulia_bt=2\n");
         printf("GIULIA TERM: screen=screen.start,screen.stop,screen.snapshot,screen.configure GSC1 RGB565_LE max_size=160..2780 max_fps=1..30 default=695,1\n");
         printf("GIULIA TERM: input=input.status,input.touch,input.key,input.button,input.release,input.keepalive coordinates=0..65535 lease_ms=3000\n");
         printf("GIULIA TERM: gpu=gpu.status,gpu.observe compiled=%u observation=explicit-read-only hardware_ready=0\n",GIULIA_GPU_INCLUDED);
@@ -132,7 +133,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: slider=slider.status,slider.calibrate,slider.hid,slider.stop compiled=%u requires=giulia_slider1+gh3 default_hid=0\n",GIULIA_KEYS_INCLUDED);
         printf("GIULIA TERM: audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0\n");
         printf("GIULIA TERM: power=power.status,battery.status,idle.status cpufreq=0..3(epss+governor) core_idle=0..2(psci-ro+prime-gate) battery=IOPMPowerSource(spmi-ro) thermal=tsens-v2\n");
-        printf("GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe compiled=%u probe=read-only smem=0x81d00000 ipcc=0x00406000 media_opt_in=giulia_debug=1+giulia_media_probe=1\n",GIULIA_PLATFORM_INCLUDED);
+        printf("GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.start,platform.cam.probe compiled=%u probe=read-only smem=0x81d00000 ipcc=0x00406000 media_opt_in=giulia_debug=1+giulia_media_probe=1\n",GIULIA_PLATFORM_INCLUDED);
         printf("GIULIA TERM: display=display.dpu.status,display.dpu.flip,display.brightness,display.hz compiled=%u dpu=read-only-clock-gated zerocopy=opt-in(giulia_dpu_zerocopy=1) backlight=AA577-0x51 hz_opt_in=60,120\n",GIULIA_DISPLAY_CTRL_INCLUDED);
     } else return 0;
     printf("GIULIA TERM: end %s\n",cmd);

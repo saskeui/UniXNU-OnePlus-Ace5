@@ -284,6 +284,7 @@
 #define GBT_UART_BYTE_GRAN_4X8       0u
 #define GBT_UART_TX_LEN_MAX          0x00ffffffu
 #define GBT_UART_MAX_BAUD_ERR_PM     30u /* 3.0% max UART framing skew */
+#define GBT_UART_RX_STASH_CAP        8u  /* 4B FIFO word remainder + IBS pushback headroom */
 
 enum gbt_uart_space {
     GBT_SPACE_GCC = 0,
@@ -391,7 +392,7 @@ struct gbt_uart_state {
     uint32_t orig_manual_rfr, orig_tx_cfg, orig_rx_cfg;
     uint32_t orig_m_clk, orig_s_clk;
     uint32_t orig_cgc_ctrl, orig_dma_gen_cfg, orig_output_ctrl, orig_clk_sel;
-    uint8_t  rx_stash[4];
+    uint8_t  rx_stash[GBT_UART_RX_STASH_CAP];
     unsigned rx_stash_pos, rx_stash_len;
     uint32_t last_m_irq, last_s_irq;
     uint32_t rx_overflows;
@@ -1414,7 +1415,7 @@ static inline int gbt_uart_rx_poll(const struct gbt_uart_io *io, struct gbt_uart
             uint8_t byte = (uint8_t)((word >> (b * 8u)) & 0xffu);
             if (got < cap) {
                 buf[got++] = byte;
-            } else if (s->rx_stash_len < 4u) {
+            } else if (s->rx_stash_len < GBT_UART_RX_STASH_CAP) {
                 s->rx_stash[s->rx_stash_len++] = byte;
             }
         }
@@ -1422,6 +1423,24 @@ static inline int gbt_uart_rx_poll(const struct gbt_uart_io *io, struct gbt_uart
 
     s->rx_bytes += (uint64_t)got;
     *out_read = got;
+    return GBT_UART_OK;
+}
+
+/* Push 1 byte back to the front of rx_stash so non-blocking IBS RX draining
+ * never drops a queued H4 packet indicator (e.g. 0x04) already pulled from FIFO. */
+static inline int gbt_uart_rx_unget(struct gbt_uart_state *s, uint8_t byte)
+{
+    if (!s || !s->initialized) return GBT_UART_ARGUMENT;
+    if (s->rx_stash_pos > 0u) {
+        s->rx_stash[--s->rx_stash_pos] = byte;
+    } else {
+        if (s->rx_stash_len >= GBT_UART_RX_STASH_CAP) return GBT_UART_BUSY;
+        for (unsigned i = s->rx_stash_len; i > 0u; i--)
+            s->rx_stash[i] = s->rx_stash[i - 1u];
+        s->rx_stash[0] = byte;
+        s->rx_stash_len++;
+    }
+    if (s->rx_bytes > 0u) s->rx_bytes--;
     return GBT_UART_OK;
 }
 

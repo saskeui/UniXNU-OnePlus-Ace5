@@ -343,6 +343,7 @@ struct gg_a750_ring_config {
     uint64_t    scratch_pa;
     size_t      scratch_bytes;
     struct ggu_context *uabi_ctx; /* optional: caller heap-allocated UABI ctx (keeps stack small) */
+    uint32_t    keep_online;      /* 0 = quiesce & restore CB0 on exit; 1 = keep live RB0/CB0 online (G5B) */
 };
 
 struct gg_a750_ring_result {
@@ -418,6 +419,7 @@ struct gg_a750_ring_result {
     uint32_t ib1_ok;
     uint32_t ib1_fence64_ok;
     uint64_t ib1_fence64_val;
+    uint32_t kept_online;
 };
 
 static inline const char *gg_a750_ring_phase_name(unsigned phase)
@@ -1440,6 +1442,22 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         res->table_pages = (uint32_t)sres.table_pages;
         res->leaf_pages = (uint32_t)sres.leaf_pages;
 
+        /* Persistent G5B live mode: pre-link L2[1..29] -> zeroed L3 pages 3..31
+         * (60 MiB aperture 0x40000000..0x43bfffff) so user BOs >= 0x40100000 can
+         * map/unmap 4 KiB L3 leaves dynamically without ever mutating L1/L2. */
+        if (cfg->keep_online != 0u) {
+            uint64_t *tbl = (uint64_t *)cfg->table_cpu;
+            uint32_t k;
+            if (cfg->table_bytes < 0x20000u || sres.table_pages != 3u) {
+                res->error = GG_A750_RING_ERR_MAP;
+                return GG_A750_RING_ERR_MAP;
+            }
+            for (k = 1u; k < 30u; ++k) {
+                tbl[512u + k] = (cfg->table_pa + (uint64_t)(2u + k) * UINT64_C(4096)) | UINT64_C(3);
+            }
+            res->table_pages = 32u;
+        }
+
         if (!ops->cache_publish(ops->cookie, cfg->table_cpu, cfg->table_bytes) ||
             ops->barrier(ops->cookie)) {
             res->error = GG_A750_RING_ERR_IO;
@@ -1991,6 +2009,14 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
         (res->rbbm_int_0_status & (uint32_t)GG_A750_RING_RBBM_ERR_MASK) != 0u ||
         res->cp_int_status != 0u) {
         return gg_a750_ring_rollback(ops, cfg, res, GG_A750_RING_ERR_FAULT, cp_unhalted, keepalive_set);
+    }
+
+    if (cfg->keep_online != 0u) {
+        res->kept_online = 1u;
+        res->phase = GG_A750_RING_PH_DONE;
+        res->error = GG_A750_RING_OK;
+        gg_a750_ring_ckpt(ops, "kept_online", res->wptr_submitted, res->table_pages);
+        return GG_A750_RING_OK;
     }
 
     (void)gg_a750_ring_quiesce_and_restore(ops, cfg, res, cp_unhalted, keepalive_set);

@@ -31,7 +31,7 @@ def gpu_patch(out, root):
     sources = {name: source_path(root, name).read_text() for name in names}
     required_g3 = ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h',
                    'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h',
-                   'giulia_gpu_uabi.h', 'giulia_gpu_submit.h',
+                   'giulia_gpu_a750_live.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h',
                    'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h')
     missing_g3 = [name for name in required_g3 if name not in sources]
     if missing_g3:

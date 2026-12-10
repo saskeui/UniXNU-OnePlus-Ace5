@@ -188,19 +188,22 @@ def share_wiring():
 def g3_probe_wiring():
     terminal = (ROOT / "ios16" / "gpu" / "giulia_gpu_terminal.h").read_text(encoding="utf-8")
     for token in ("GGT_CMDDB", "GGT_GMU_PROBE", "GGT_A750_START", "GGT_A750_RING", "GGT_A750_IB1",
+                  "GGT_A750_ONLINE", "GGT_A750_OFFLINE",
                   'gg_terminal_equal(command,"gpu.cmddb")',
                   'gg_terminal_equal(command,"gpu.gmu.probe")',
                   'gg_terminal_equal(command,"gpu.a750.start")',
                   'gg_terminal_equal(command,"gpu.a750.ring")',
-                  'gg_terminal_equal(command,"gpu.a750.ib1")'):
+                  'gg_terminal_equal(command,"gpu.a750.ib1")',
+                  'gg_terminal_equal(command,"gpu.a750.online")',
+                  'gg_terminal_equal(command,"gpu.a750.offline")'):
         require(terminal, token, "giulia_gpu_terminal.h")
     service = SERVICE.read_text(encoding="utf-8")
     lines = service.splitlines()
     for header in ("giulia_gpu_cmd_db.h", "giulia_gpu_a750_legacy_hfi.h",
                    "giulia_gpu_g3_probe.h", "giulia_gpu_a750_start.h",
-                   "giulia_gpu_a750_ring.h", "giulia_gpu_uabi.h",
-                   "giulia_gpu_submit.h", "giulia_gpu_userclient.h",
-                   "giulia_gpu_userclient_impl.h"):
+                   "giulia_gpu_a750_ring.h", "giulia_gpu_a750_live.h",
+                   "giulia_gpu_uabi.h", "giulia_gpu_submit.h",
+                   "giulia_gpu_userclient.h", "giulia_gpu_userclient_impl.h"):
         require(service, '#include "%s"' % header, "GiuliaGPU.cpp")
     require(service, "static_assert(sizeof(GiuliaGPU) <= 16384u", "GiuliaGPU.cpp")
     require(service, "newUserClient(", "GiuliaGPU.cpp")
@@ -209,27 +212,32 @@ def g3_probe_wiring():
     start_body = "\n".join(lines[start_begin:start_end + 1])
     if ("cmdDbCommand(" in start_body or "gmuProbeCommand(" in start_body or
             "a750StartCommand(" in start_body or "a750RingCommand(" in start_body or
-            "a750Ib1Command(" in start_body):
+            "a750Ib1Command(" in start_body or "a750OnlineCommand(" in start_body or
+            "a750OfflineCommand(" in start_body):
         fail("G3/G4/G5 commands must never run automatically in start()")
     worker_begin, worker_end = block(lines, "void GiuliaGPU::worker(", "GiuliaGPU.cpp")
     worker_body = "\n".join(lines[worker_begin:worker_end + 1])
     for token in ("GGT_CMDDB", "cmdDbCommand()", "GGT_GMU_PROBE", "gmuProbeCommand()",
                   "GGT_A750_START", "a750StartCommand()", "GGT_A750_RING", "a750RingCommand()",
-                  "GGT_A750_IB1", "a750Ib1Command()"):
+                  "GGT_A750_IB1", "a750Ib1Command()",
+                  "GGT_A750_ONLINE", "a750OnlineCommand()",
+                  "GGT_A750_OFFLINE", "a750OfflineCommand()"):
         require(worker_body, token, "worker()")
     gmu_impl = (ROOT / "ios16" / "gpu" / "giulia_gpu_gmu_impl.h").read_text(encoding="utf-8")
     for token in ("int GiuliaGPU::cmdDbCommand()", "int GiuliaGPU::gmuProbeCommand()",
                   "int GiuliaGPU::a750StartCommand()", "int GiuliaGPU::a750RingCommand()",
-                  "int GiuliaGPU::a750Ib1Command()",
+                  "int GiuliaGPU::a750Ib1Command()", "int GiuliaGPU::a750OnlineCommand()",
+                  "int GiuliaGPU::a750OfflineCommand()",
                   "giulia_debug", "firmwarePowerState!=GGPH_PREPARED",
                   'ldr %w0, [%1]', 'str %w0, [%1]', 'ldr %0, [%1]', 'str %0, [%1]'):
         require(gmu_impl, token, "giulia_gpu_gmu_impl.h")
     uc_impl = (ROOT / "ios16" / "gpu" / "giulia_gpu_userclient_impl.h").read_text(encoding="utf-8")
     for token in ("class GiuliaGPUUserClient : public IOUserClient",
                   "GiuliaGPU::newUserClient(", "GiuliaGPUUserClient::externalMethod(",
+                  "GiuliaGPUUserClient::clientMemoryForType(",
                   "ggu_uc_dispatch(", "ggu_ctx_teardown("):
         require(uc_impl, token, "giulia_gpu_userclient_impl.h")
-    print("G3/G4/G5 PROBE WIRING: gpu.cmddb, gpu.gmu.probe, gpu.a750.start, gpu.a750.ring, gpu.a750.ib1, GiuliaGPUUserClient, ESR.ISV=1 32/64-bit inline asm, power+debug gates and sizeof<=16384 verified")
+    print("G3/G4/G5 PROBE WIRING: gpu.cmddb, gpu.gmu.probe, gpu.a750.start, gpu.a750.ring, gpu.a750.ib1, gpu.a750.online, gpu.a750.offline, GiuliaGPUUserClient (+clientMemoryForType), ESR.ISV=1 32/64-bit inline asm, power+debug gates and sizeof<=16384 verified")
 
 
 if __name__ == "__main__":

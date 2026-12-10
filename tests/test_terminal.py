@@ -35,7 +35,7 @@ class Terminal(unittest.TestCase):
                 terminal.wire_command(command)
 
     def test_gpu_g3_probe_commands_require_exact_syntax_and_stay_explicit(self):
-        for command in ('gpu.cmddb', 'gpu.gmu.probe', 'gpu.a750.start', 'gpu.a750.ring', 'gpu.a750.ib1'):
+        for command in ('gpu.cmddb', 'gpu.gmu.probe', 'gpu.a750.start', 'gpu.a750.ring', 'gpu.a750.ib1', 'gpu.a750.online', 'gpu.a750.offline'):
             self.assertEqual(terminal.wire_command(command), (command + '\n').encode())
             for suffix in (' now', ';ping', '\nping'):
                 with self.assertRaises(ValueError):
@@ -47,7 +47,7 @@ class Terminal(unittest.TestCase):
             capture = terminal.Capture(Path(directory))
             try:
                 commands = terminal.Commands(capture, 'fake')
-                for command in ('gpu.cmddb', 'gpu.gmu.probe', 'gpu.a750.start', 'gpu.a750.ring', 'gpu.a750.ib1'):
+                for command in ('gpu.cmddb', 'gpu.gmu.probe', 'gpu.a750.start', 'gpu.a750.ring', 'gpu.a750.ib1', 'gpu.a750.online', 'gpu.a750.offline'):
                     with self.assertRaises(ValueError):
                         commands.accept(f'watch {command} 1')
                 commands.accept('all')
@@ -56,6 +56,8 @@ class Terminal(unittest.TestCase):
                 self.assertNotIn('gpu.a750.start', commands.queue)
                 self.assertNotIn('gpu.a750.ring', commands.queue)
                 self.assertNotIn('gpu.a750.ib1', commands.queue)
+                self.assertNotIn('gpu.a750.online', commands.queue)
+                self.assertNotIn('gpu.a750.offline', commands.queue)
             finally:
                 capture.close()
 
@@ -94,10 +96,15 @@ class Terminal(unittest.TestCase):
         self.assertEqual(terminal.wire_command('platform.media.status'), b'platform.media.status\n')
         self.assertEqual(terminal.wire_command('platform.nfc.probe'), b'platform.nfc.probe\n')
         self.assertEqual(terminal.wire_command('platform.vpu.probe'), b'platform.vpu.probe\n')
+        self.assertEqual(terminal.wire_command('platform.vpu.status'), b'platform.vpu.status\n')
+        self.assertEqual(terminal.wire_command('platform.vpu.start'), b'platform.vpu.start\n')
+        self.assertEqual(terminal.wire_command('platform.cam.probe'), b'platform.cam.probe\n')
         for command in ('platform.pas.probe now', 'platform.smem.status now', 'platform.media.status now',
                         'platform.nfc.probe now', 'platform.vpu.probe now',
+                        'platform.vpu.status now', 'platform.vpu.start now', 'platform.cam.probe now',
                         'platform.pas.probe;ping', 'platform.smem.status\nping', 'platform.media.status;ping',
                         'platform.nfc.probe;ping', 'platform.vpu.probe\nping',
+                        'platform.vpu.start;ping', 'platform.cam.probe\nping',
                         'platform.media.status\nping', 'platform.media.write',
                         'platform.pas.reset', 'platform.smem.write', 'platform.unknown'):
             with self.assertRaises(ValueError):
@@ -109,24 +116,24 @@ class Terminal(unittest.TestCase):
                              b'GIULIA PLATFORM: smem.status pa=0x81d00000 smem_rc=0 toc=1 writes=0\n'
                              b'GIULIA MEDIA: iris(st=gcc-off,ahb=0,mvs0c=0,mvs0=0,fw=0) cam(st=gcc-off,ahb=0,titan=0,ver=-,icp=0,i2c3=0) nfc(st=clk-off,i2c=0,ven=0,irq=0,gate=0x63) reads=48 writes=0\n'
                              b'GIULIA NFC: probe rc=0 step=0 xport=geni-fifo addr=0x28 ack=1 nci_ok=1 ver=0x20 mfg=0x4 restored=1\n'
-                             b'GIULIA VPU: probe rc=0 step=0 vcc=1 mvs0c(on=1,rpmh=0,clk=1) iris(ok=1,ver=0x30030001) restored=1\n')
-                self.assertEqual(len(capture.filtered('platform')), 5)
+                             b'GIULIA VPU: probe rc=0 step=0 vcc=1 mvs0c(on=1,rpmh=0,clk=1) iris(ok=1,ver=0x80100000) restored=1\n'
+                             b'GIULIA IRIS VPU: phase=sys-ready rc=ok pas9=1 auth=1 hw=0x80100000 imgver=vpu33\n'
+                             b'GIULIA CAM: probe rc=0 step=0 camcc=1 titan(on=1,rpmh=0) cpas(ok=1,cam=0x88000000) restored=1\n')
+                self.assertEqual(len(capture.filtered('platform')), 7)
                 commands = terminal.Commands(capture, 'fake')
-                with self.assertRaises(ValueError):
-                    commands.accept('watch platform.pas.probe 2')
-                with self.assertRaises(ValueError):
-                    commands.accept('watch platform.nfc.probe 2')
-                with self.assertRaises(ValueError):
-                    commands.accept('watch platform.vpu.probe 2')
+                for no_watch in ('platform.pas.probe', 'platform.nfc.probe', 'platform.vpu.probe',
+                                 'platform.vpu.start', 'platform.cam.probe'):
+                    with self.assertRaises(ValueError):
+                        commands.accept(f'watch {no_watch} 2')
                 self.assertEqual(commands.accept('watch platform.smem.status 2'), 'Polling enabled.')
                 self.assertEqual(commands.accept('watch platform.media.status 2'), 'Polling enabled.')
+                self.assertEqual(commands.accept('watch platform.vpu.status 2'), 'Polling enabled.')
                 commands.watch = None
                 commands.accept('all')
-                self.assertNotIn('platform.pas.probe', commands.queue)
-                self.assertNotIn('platform.smem.status', commands.queue)
-                self.assertNotIn('platform.media.status', commands.queue)
-                self.assertNotIn('platform.nfc.probe', commands.queue)
-                self.assertNotIn('platform.vpu.probe', commands.queue)
+                for explicit in ('platform.pas.probe', 'platform.smem.status', 'platform.media.status',
+                                 'platform.nfc.probe', 'platform.vpu.probe', 'platform.vpu.status',
+                                 'platform.vpu.start', 'platform.cam.probe'):
+                    self.assertNotIn(explicit, commands.queue)
             finally:
                 capture.close()
 
@@ -179,10 +186,10 @@ class Terminal(unittest.TestCase):
                 capture.close()
 
     def test_bt_commands_validate_read_only_status_and_opt_in_probe(self):
-        for ok_cmd in ('bt.status', 'bt.probe', 'bt.start', 'bt.scan', 'bt.stop'):
+        for ok_cmd in ('bt.status', 'bt.probe', 'bt.start', 'bt.info', 'bt.scan', 'bt.stop'):
             self.assertEqual(terminal.wire_command(ok_cmd), (ok_cmd + '\n').encode('ascii'))
         for command in ('bt.status now', 'bt.probe now', 'bt.probe;ping', 'bt.status\nping',
-                        'bt.start now', 'bt.scan 5', 'bt.stop now', 'bt.reset'):
+                        'bt.start now', 'bt.info now', 'bt.scan 5', 'bt.stop now', 'bt.reset'):
             with self.assertRaises(ValueError): terminal.wire_command(command)
         with tempfile.TemporaryDirectory() as directory:
             capture = terminal.Capture(Path(directory))
@@ -191,12 +198,12 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(len(capture.filtered('bt')), 1)
                 commands = terminal.Commands(capture, 'fake')
                 self.assertEqual(commands.accept('watch bt.status 2'), 'Polling enabled.')
-                for no_watch in ('bt.probe', 'bt.start', 'bt.scan', 'bt.stop'):
+                for no_watch in ('bt.probe', 'bt.start', 'bt.info', 'bt.scan', 'bt.stop'):
                     with self.assertRaises(ValueError):
                         commands.accept('watch ' + no_watch + ' 2')
                 commands.watch = None
                 commands.accept('all')
-                for explicit in ('bt.probe', 'bt.start', 'bt.scan', 'bt.stop'):
+                for explicit in ('bt.probe', 'bt.start', 'bt.info', 'bt.scan', 'bt.stop'):
                     self.assertNotIn(explicit, commands.queue)
             finally:
                 capture.close()
@@ -461,6 +468,28 @@ class Terminal(unittest.TestCase):
                 captured=b''.join(p.read_bytes() for p in Path(directory).rglob('device-*.log'))
                 self.assertIn(ack,captured)
                 if scenario=='psci-return':self.assertIn(failure,captured)
+
+    def test_audio_adsp_spf_and_tone_commands_explicit_and_non_watchable(self):
+        for cmd in ('audio.adsp.status', 'audio.adsp.start', 'audio.adsp.stop',
+                    'audio.adsp.spf', 'audio.adsp.tone'):
+            self.assertEqual(terminal.wire_command(cmd), (cmd + '\n').encode('ascii'))
+            for bad in (cmd + ' now', cmd + ';ping', cmd + '\nping'):
+                with self.assertRaises(ValueError):
+                    terminal.wire_command(bad)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                commands = terminal.Commands(capture, 'fake')
+                for no_watch in ('audio.adsp.start', 'audio.adsp.stop',
+                                 'audio.adsp.spf', 'audio.adsp.tone'):
+                    with self.assertRaises(ValueError):
+                        commands.accept(f'watch {no_watch} 2')
+                commands.accept('all')
+                for explicit in ('audio.adsp.start', 'audio.adsp.stop',
+                                 'audio.adsp.spf', 'audio.adsp.tone'):
+                    self.assertNotIn(explicit, commands.queue)
+            finally:
+                capture.close()
 
 
 if __name__ == '__main__':

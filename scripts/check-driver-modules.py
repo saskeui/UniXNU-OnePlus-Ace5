@@ -6,7 +6,7 @@ from ios16_sources import MODULES, module_for
 ROOT = Path(__file__).resolve().parents[1]
 DRIVERS = {'audio', 'bt', 'camera', 'display', 'gpu', 'keys', 'media', 'modem', 'slider', 'storage', 'touch', 'trust', 'wifi'}
 ALLOWED = {name: {'common', 'platform', 'vendor'} for name in DRIVERS}
-ALLOWED.update(common=set(), platform={'common'}, terminal={'common', 'platform'})
+ALLOWED.update(common=set(), platform={'common', 'media', 'camera'}, terminal={'common', 'platform'})
 
 
 def validate(root=ROOT):

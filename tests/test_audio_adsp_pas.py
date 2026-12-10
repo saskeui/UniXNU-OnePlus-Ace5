@@ -74,7 +74,8 @@ def _make_stub_adt():
 
 class AudioAdspPasTests(unittest.TestCase):
     def test_terminal_wire_commands_and_watch_gates(self):
-        for cmd in ('audio.adsp.status', 'audio.adsp.start', 'audio.adsp.stop'):
+        for cmd in ('audio.adsp.status', 'audio.adsp.start', 'audio.adsp.stop',
+                    'audio.adsp.spf', 'audio.adsp.tone'):
             self.assertEqual(terminal.wire_command(cmd), (cmd + '\n').encode('ascii'))
             for bad in (cmd + ' now', cmd + ';ping', cmd + '\nping'):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -83,17 +84,19 @@ class AudioAdspPasTests(unittest.TestCase):
             capture = terminal.Capture(Path(td))
             try:
                 cmds = terminal.Commands(capture, 'fake')
-                # Read-only status can be watched; mutating start/stop MUST NOT be watched.
+                # Read-only status can be watched; mutating ADSP/tone commands MUST NOT be watched.
                 self.assertEqual(cmds.accept('watch audio.adsp.status 2'), 'Polling enabled.')
-                with self.assertRaises(ValueError):
-                    cmds.accept('watch audio.adsp.start 2')
-                with self.assertRaises(ValueError):
-                    cmds.accept('watch audio.adsp.stop 2')
+                for no_watch in ('audio.adsp.start', 'audio.adsp.stop',
+                                 'audio.adsp.spf', 'audio.adsp.tone'):
+                    with self.subTest(no_watch=no_watch), self.assertRaises(ValueError):
+                        cmds.accept(f'watch {no_watch} 2')
                 cmds.watch = None
                 cmds.accept('all')
                 self.assertFalse(any(c.startswith('audio.') for c in cmds.queue))
-                capture.feed(b'GIULIA AUDIO ADSP: stage=idle rc=0 opt_in=0 writes=0\n')
-                self.assertEqual(len(capture.filtered('audio')), 1)
+                capture.feed(b'GIULIA AUDIO ADSP: stage=idle rc=0 opt_in=0 writes=0\n'
+                             b'GIULIA AUDIO ADSP SPF: rc=0 glink=1 spf=1 spf_st=1\n'
+                             b'GIULIA AUDIO ADSP TONE: rc=0 step=0 frames=72000 bufs=75/75\n')
+                self.assertEqual(len(capture.filtered('audio')), 3)
             finally:
                 capture.close()
 
@@ -107,14 +110,15 @@ class AudioAdspPasTests(unittest.TestCase):
                     edits = []
                     terminal_sources(usb, blk, lambda *e: edits.append(e), gui=True, audio=audio_en)
                     src = next(new for _, old, new in edits if old == 'static void command_line(void)')
-                    self.assertIn('audio.adsp.status', src)
-                    self.assertIn('audio.adsp.start', src)
-                    self.assertIn('audio.adsp.stop', src)
+                    for cmd in ('audio.adsp.status', 'audio.adsp.start', 'audio.adsp.stop',
+                                'audio.adsp.spf', 'audio.adsp.tone'):
+                        self.assertIn(cmd, src)
                     help_str = next(new for _, old, new in edits if old == 'commands help status ping replay')
                     if audio_en:
-                        self.assertIn('audio.adsp.status audio.adsp.start audio.adsp.stop', help_str)
+                        self.assertIn('audio.adsp.status audio.adsp.start audio.adsp.stop audio.adsp.spf audio.adsp.tone', help_str)
                     else:
                         self.assertNotIn('audio.adsp.start', help_str)
+                        self.assertNotIn('audio.adsp.tone', help_str)
 
     def test_payload_and_verify_with_and_without_audio_prepare_and_audio_adsp(self):
         if not (shutil.which('mformat') and shutil.which('mcopy')):

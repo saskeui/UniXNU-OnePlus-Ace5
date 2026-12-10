@@ -8,7 +8,17 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <mach-o/loader.h>
+#endif
 #include <pexpert/pexpert.h>
+#ifndef UINT16_C
+#define UINT16_C(x) ((uint16_t)(x##U))
+#endif
+#ifndef UINT32_C
+#define UINT32_C(x) x##U
+#endif
 #ifndef UINT64_C
 #define UINT64_C(x) x##ULL
 #endif
@@ -19,6 +29,11 @@
 #if defined(KERNEL) || defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
 #include "giulia_scm_pas_probe.h"
 #include "giulia_media_sensors_probe.h"
+#include "../media/giulia_iris_vpu_pas.h"
+#endif
+
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+extern "C" { extern unsigned long gPhysBase, gPhysSize, gVirtBase; }
 #endif
 
 static struct gpr_broker platformResources;
@@ -600,6 +615,7 @@ static int giulia_media_rw_space_writable(unsigned space)
 {
     return (space == GMSP_SPACE_GCC ||
             space == GMSP_SPACE_VIDEOCC ||
+            space == GMSP_SPACE_CAMCC ||
             space == GMSP_SPACE_NFC_I2C) ? 1 : 0;
 }
 
@@ -614,7 +630,11 @@ static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
                 offset == GMSP_GCC_QUP1_S0_CFG_RCGR ||
                 offset == GMSP_GCC_VIDEO_AHB_CBCR ||
                 offset == GMSP_GCC_VIDEO_AXI0_CBCR ||
-                offset == GMSP_GCC_VIDEO_XO_CBCR) ? 1 : 0;
+                offset == GMSP_GCC_VIDEO_XO_CBCR ||
+                offset == GMSP_GCC_CAM_AHB_CBCR ||
+                offset == GMSP_GCC_CAM_HF_AXI_CBCR ||
+                offset == GMSP_GCC_CAM_SF_AXI_CBCR ||
+                offset == GMSP_GCC_CAM_XO_CBCR) ? 1 : 0;
     }
     if (space == GMSP_SPACE_VIDEOCC) {
         return (offset == GMSP_VIDEOCC_MVS0_CMD_RCGR ||
@@ -623,6 +643,22 @@ static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
                 offset == GMSP_VIDEOCC_MVS0C_CBCR ||
                 offset == GMSP_VIDEOCC_AHB_CBCR ||
                 offset == GMSP_VIDEOCC_XO_CBCR) ? 1 : 0;
+    }
+    if (space == GMSP_SPACE_CAMCC) {
+        return (offset == GMSP_CAMCC_TITAN_TOP_GDSCR ||
+                offset == GMSP_CAMCC_SLOW_AHB_CMD_RCGR ||
+                offset == GMSP_CAMCC_SLOW_AHB_CFG_RCGR ||
+                offset == GMSP_CAMCC_FAST_AHB_CMD_RCGR ||
+                offset == GMSP_CAMCC_FAST_AHB_CFG_RCGR ||
+                offset == GMSP_CAMCC_ICP_CMD_RCGR ||
+                offset == GMSP_CAMCC_ICP_CFG_RCGR ||
+                offset == GMSP_CAMCC_CCI0_CMD_RCGR ||
+                offset == GMSP_CAMCC_CCI0_CFG_RCGR ||
+                offset == GMSP_CAMCC_CPAS_AHB_CBCR ||
+                offset == GMSP_CAMCC_CORE_AHB_CBCR ||
+                offset == GMSP_CAMCC_ICP_AHB_CBCR ||
+                offset == GMSP_CAMCC_ICP_CLK_CBCR ||
+                offset == GMSP_CAMCC_CCI0_CBCR) ? 1 : 0;
     }
     if (space == GMSP_SPACE_NFC_I2C) {
         return (offset <= GMSP_NFC_I2C_BYTES - 4u) ? 1 : 0;
@@ -633,12 +669,13 @@ static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
         if (gmsp_gpio_is_tz_reserved(gpio)) {
             return 0;
         }
-        if (gpio != GMSP_NFC_GPIO_SDA && gpio != GMSP_NFC_GPIO_SCL) {
+        if (gpio != GMSP_NFC_GPIO_SDA && gpio != GMSP_NFC_GPIO_SCL &&
+            gpio != GMSP_NFC_GPIO_VEN) {
             return 0;
         }
         return (pin_off == GMSP_TLMM_CFG_OFF || pin_off == GMSP_TLMM_IO_OFF) ? 1 : 0;
     }
-    /* IRIS_VPU (0x0aa00000), QUP1_WRAP, CAMCC, CAM_*, QUP2_* are NEVER writable! */
+    /* IRIS_VPU, QUP1_WRAP, CAM_CPAS, CAM_ICP, CAM_CCI0..2, QUP2_* are NEVER writable here! */
     return 0;
 }
 
@@ -664,7 +701,8 @@ static int giulia_media_rw_resolve(struct GiuliaMediaRwCtx *ctx, unsigned space,
         *phys_out = GMSP_TLMM_GPIO_PHYS + (uint64_t)gpio * (uint64_t)GMSP_TLMM_STRIDE;
         *map_bytes_out = GMSP_TLMM_STRIDE;
         *reg_off_out = pin_off;
-        *map_wr_out = (uint8_t)((gpio == GMSP_NFC_GPIO_SDA || gpio == GMSP_NFC_GPIO_SCL) ? 1u : 0u);
+        *map_wr_out = (uint8_t)((gpio == GMSP_NFC_GPIO_SDA || gpio == GMSP_NFC_GPIO_SCL ||
+                                 gpio == GMSP_NFC_GPIO_VEN) ? 1u : 0u);
         return 0;
     }
     const struct gmsp_aperture_info *info = gmsp_aperture_desc(space);
@@ -737,7 +775,14 @@ static int giulia_media_rw_delay_us(void *cookie, uint32_t us)
         us = GMSP_LIVE_XFER_MAX_US;
     }
 #if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
-    IODelay(us);
+    if (us >= 1000u) {
+        IOSleep(us / 1000u);
+        if ((us % 1000u) != 0u) {
+            IODelay(us % 1000u);
+        }
+    } else {
+        IODelay(us);
+    }
 #endif
     return 0;
 }
@@ -781,13 +826,16 @@ static void giulia_platform_nfc_probe_run(void)
     if (giulia_media_nfc_format_probe(&res, line, sizeof(line)) > 0u) {
         IOLog("%s\n", line);
     }
-    IOLog("GIULIA NFC: probe_detail qup_ver=0x%x fw_rev=0x%x s0_cbcr=0x%x->0x%x vote1=0x%x->0x%x ios=0x%x/0x%x m_irq=0x%x fifo_d=%u aborts=%u\n",
+    IOLog("GIULIA NFC: probe_detail qup_ver=0x%x fw_rev=0x%x s0_cbcr=0x%x->0x%x vote1=0x%x->0x%x ios=0x%x/0x%x m_irq=0x%x fifo_d=%u aborts=%u ven_cfg=0x%x clkreq=%u vbat=%u try=%u ven_tog=%u\n",
         (unsigned)res.qup_hw_ver, (unsigned)res.se_fw_rev,
         (unsigned)res.s0_cbcr_before, (unsigned)res.s0_cbcr_after,
         (unsigned)res.vote1_before, (unsigned)res.vote1_after,
         (unsigned)res.se_ios_before, (unsigned)res.se_ios_after,
         (unsigned)res.last_m_irq, (unsigned)res.se_fifo_depth,
-        (unsigned)res.aborts_issued);
+        (unsigned)res.aborts_issued,
+        (unsigned)res.ven_cfg_before, (unsigned)res.clkreq_high,
+        (unsigned)res.vbat_high, (unsigned)res.tx_attempts,
+        (unsigned)res.ven_toggled);
 }
 
 static void giulia_platform_vpu_probe_run(void)
@@ -827,6 +875,516 @@ static void giulia_platform_vpu_probe_run(void)
         (unsigned)res.iris_aon_lpi);
 }
 
+/* ---- Wave 10D: Titan 880 Camera Probe (platform.cam.probe) ---- */
+static void giulia_platform_cam_probe_run(void)
+{
+    if (!giulia_platform_media_probe_opted_in()) {
+        IOLog("GIULIA CAM: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+    struct GiuliaMediaRwCtx ctx;
+    gmsp_zero(&ctx, sizeof(ctx));
+    struct gmsp_cam_probe_cfg cfg;
+    gmsp_cam_probe_default_cfg(&cfg);
+    struct gmsp_cam_probe_result res;
+    gmsp_zero(&res, sizeof(res));
+
+    const struct gmsp_live_io liveIo = {
+        &ctx,
+        giulia_media_rw_read32,
+        giulia_media_rw_write32,
+        giulia_media_rw_delay_us
+    };
+    (void)gmsp_cam_live_probe(&liveIo, &cfg, &res);
+    giulia_media_rw_ctx_release(&ctx);
+
+    char line[512];
+    if (giulia_media_cam_format_probe(&res, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA CAM: probe_detail cam_ahb=0x%x->0x%x pll0=0x%x titan=0x%x->0x%x bps=0x%x ipe0=0x%x ife0=0x%x cpas_cbcr=0x%x icp_cbcr=0x%x cci0_cbcr=0x%x caps=0x%x icp_fw=0x%x icp_irq=0x%x cci0_irq=0x%x\n",
+        (unsigned)res.cam_ahb_before, (unsigned)res.cam_ahb_after,
+        (unsigned)res.pll0_mode,
+        (unsigned)res.titan_gdscr_before, (unsigned)res.titan_gdscr_after,
+        (unsigned)res.bps_gdscr, (unsigned)res.ipe0_gdscr, (unsigned)res.ife0_gdscr,
+        (unsigned)res.cpas_ahb_cbcr, (unsigned)res.icp_ahb_cbcr, (unsigned)res.cci0_cbcr,
+        (unsigned)res.cpas_hw_caps, (unsigned)res.icp_fw_ver,
+        (unsigned)res.icp_irq_status, (unsigned)res.cci0_irq_status0);
+}
+
+/* ---- Wave 10D: Iris VPU v3.3 Live PAS 9 + HFIv2 Bring-Up (platform.vpu.status / platform.vpu.start) ---- */
+static struct givp_state platformVpuLastState;
+static uint8_t platformVpuEverRan;
+
+struct GiuliaVpuFwView {
+    IOMemoryDescriptor *desc;
+    IOMemoryMap *map;
+    const uint8_t *pack;
+    uint64_t phys;
+    size_t bytes;
+    uint8_t found;
+    uint8_t valid_pack;
+    uint8_t pin_matched;
+};
+
+static void giulia_vpu_fw_release(struct GiuliaVpuFwView *fw)
+{
+    if (!fw) {
+        return;
+    }
+    OSSafeReleaseNULL(fw->map);
+    OSSafeReleaseNULL(fw->desc);
+    fw->pack = NULL;
+    fw->phys = 0u;
+    fw->bytes = 0u;
+    fw->found = 0u;
+    fw->valid_pack = 0u;
+    fw->pin_matched = 0u;
+}
+
+static int giulia_vpu_fw_find_and_verify(struct GiuliaVpuFwView *fw,
+    struct givp_mem_policy *policy_out)
+{
+    if (!fw) {
+        return -1;
+    }
+    givp_memzero(fw, sizeof(*fw));
+    if (policy_out) {
+        givp_memzero(policy_out, sizeof(*policy_out));
+    }
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+    if (policy_out) {
+        policy_out->xnu_ram_base = (uint64_t)gPhysBase;
+        policy_out->xnu_ram_bytes = (uint64_t)gPhysSize;
+    }
+    const struct mach_header_64 *h = &_mh_execute_header;
+    if (h->magic != MH_MAGIC_64 || !h->ncmds || h->ncmds > 128u || h->sizeofcmds > 0x10000u) {
+        return -1;
+    }
+    const uint8_t *p = (const uint8_t *)(h + 1);
+    size_t left = (size_t)h->sizeofcmds;
+    struct segment_command_64 found;
+    givp_memzero(&found, sizeof(found));
+    int have = 0;
+    for (uint32_t i = 0u; i < h->ncmds; i++) {
+        struct load_command c;
+        if (left < sizeof(c)) {
+            return -1;
+        }
+        memcpy(&c, p, sizeof(c));
+        if (c.cmdsize < 8u || (c.cmdsize & 7u) != 0u || (size_t)c.cmdsize > left) {
+            return -1;
+        }
+        if (c.cmd == LC_SEGMENT_64) {
+            if (c.cmdsize < sizeof(found)) {
+                return -1;
+            }
+            struct segment_command_64 s;
+            memcpy(&s, p, sizeof(s));
+            if (!strncmp(s.segname, "__VPU_FW", 16)) {
+                if (have || c.cmdsize != sizeof(s) || s.nsects != 0u || s.flags != 0u ||
+                    s.maxprot != 1 || s.initprot != 1) {
+                    return -1;
+                }
+                found = s;
+                have = 1;
+            }
+        }
+        p += c.cmdsize;
+        left -= (size_t)c.cmdsize;
+    }
+    if (left != 0u || !have || found.filesize < (uint64_t)GIVP_PACK_HEADER_BYTES ||
+        found.filesize > (uint64_t)GIVP_MAX_PACK_BYTES ||
+        (found.filesize & (uint64_t)(GIVP_PAGE_BYTES - 1u)) != 0u ||
+        found.vmsize < found.filesize ||
+        found.vmaddr < (uint64_t)gVirtBase ||
+        found.vmaddr - (uint64_t)gVirtBase > (uint64_t)gPhysSize ||
+        found.vmsize > (uint64_t)gPhysSize - (found.vmaddr - (uint64_t)gVirtBase) ||
+        (uint64_t)gPhysBase > UINT64_MAX - (found.vmaddr - (uint64_t)gVirtBase)) {
+        return -1;
+    }
+    fw->found = 1u;
+    fw->phys = (uint64_t)gPhysBase + (found.vmaddr - (uint64_t)gVirtBase);
+    fw->bytes = (size_t)found.filesize;
+    fw->desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)fw->phys, (IOByteCount)fw->bytes, kIODirectionIn);
+    fw->map = fw->desc ? fw->desc->map(kIOMapReadOnly | kIOMapCopybackCache) : NULL;
+    if (!fw->map || fw->map->getVirtualAddress() == 0 ||
+        fw->map->getLength() < (IOByteCount)fw->bytes) {
+        giulia_vpu_fw_release(fw);
+        return -1;
+    }
+    fw->pack = (const uint8_t *)(uintptr_t)fw->map->getVirtualAddress();
+
+    struct givp_pack_plan *plan = (struct givp_pack_plan *)IOMalloc(sizeof(*plan));
+    if (!plan) {
+        giulia_vpu_fw_release(fw);
+        return -1;
+    }
+    uint32_t ov_idx = 0u;
+    int vrc = givp_validate_pack(fw->pack, fw->bytes, NULL, policy_out, plan, &ov_idx);
+    IOFree(plan, sizeof(*plan));
+    if (vrc != GIVP_OK) {
+        giulia_vpu_fw_release(fw);
+        return -1;
+    }
+    fw->valid_pack = 1u;
+    unsigned char digest[32];
+    gwh_sha256(fw->pack, fw->bytes, digest);
+    if (fw->bytes == (size_t)GIVP_STOCK_PACK_BYTES &&
+        gwh_equal(digest, givp_stock_pack_sha256)) {
+        fw->pin_matched = 1u;
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+static void giulia_platform_vpu_status_run(void)
+{
+    struct GiuliaVpuFwView fw;
+    struct givp_mem_policy pol;
+    (void)giulia_vpu_fw_find_and_verify(&fw, &pol);
+
+    char line[512];
+    if (giulia_iris_vpu_format_status(&platformVpuLastState, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA VPU: status ran=%u fw_seg=%u pack_ok=%u pin_ok=%u fw_bytes=%u pin_bytes=%u writes=0\n",
+        (unsigned)platformVpuEverRan,
+        (unsigned)fw.found, (unsigned)fw.valid_pack, (unsigned)fw.pin_matched,
+        (unsigned)fw.bytes, (unsigned)GIVP_STOCK_PACK_BYTES);
+    giulia_vpu_fw_release(&fw);
+}
+
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+struct GiuliaVpuLiveCtx {
+    struct GiuliaMediaRwCtx rw;
+    struct gmsp_vpu_power_lease pwr;
+    struct GiuliaRwAperture iris_rw;
+    IOBufferMemoryDescriptor *mdt_mem;
+    IOBufferMemoryDescriptor *hfi_mem;
+    IOBufferMemoryDescriptor *sfr_mem;
+};
+
+static int giulia_vpu_live_authorize(void *cookie, uint32_t op_tag)
+{
+    struct GiuliaVpuLiveCtx *c = (struct GiuliaVpuLiveCtx *)cookie;
+    (void)op_tag;
+    return (c && c->pwr.active) ? 1 : 0;
+}
+
+static int giulia_vpu_live_scm_call(void *cookie, struct ggs_regs *regs)
+{
+    (void)cookie;
+#if defined(__aarch64__) && !defined(GSPP_HOST_TEST)
+    return gspp_aarch64_smc_call(NULL, regs);
+#else
+    (void)regs;
+    return -1;
+#endif
+}
+
+static int giulia_vpu_live_delay_us(void *cookie, uint32_t us)
+{
+    return giulia_media_rw_delay_us(cookie, us);
+}
+
+static int giulia_vpu_live_mdt_alloc(void *cookie, const uint8_t *mdt, size_t mdt_bytes,
+    uint64_t *out_pa)
+{
+    struct GiuliaVpuLiveCtx *c = (struct GiuliaVpuLiveCtx *)cookie;
+    if (!c || !mdt || !mdt_bytes || !out_pa || c->mdt_mem) {
+        return -1;
+    }
+    size_t allocBytes = (mdt_bytes + 0x3fffu) & ~(size_t)0x3fffu;
+    if (!allocBytes || allocBytes > 0x100000u) {
+        return -1;
+    }
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+        kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        allocBytes, 0x4000u);
+    if (!mem) {
+        return -1;
+    }
+    IOByteCount span = 0u;
+    uint64_t pa = (uint64_t)mem->getPhysicalSegment(0u, &span, kIOMemoryMapperNone);
+    uint8_t *cpu = (uint8_t *)mem->getBytesNoCopy();
+    if (!cpu || span < (IOByteCount)allocBytes || (pa & 0x3fffULL) != 0ULL ||
+        pa >= GIVP_MAX_DMA_PA_LIMIT || allocBytes > GIVP_MAX_DMA_PA_LIMIT - pa) {
+        OSSafeReleaseNULL(mem);
+        return -1;
+    }
+    volatile uint8_t *dst = (volatile uint8_t *)cpu;
+    for (size_t i = 0u; i < mdt_bytes; i++) {
+        dst[i] = mdt[i];
+    }
+    for (size_t i = mdt_bytes; i < allocBytes; i++) {
+        dst[i] = 0u;
+    }
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    givp_aarch64_cache_clean_va(cpu, allocBytes);
+#endif
+    c->mdt_mem = mem;
+    *out_pa = pa;
+    return 0;
+}
+
+static void giulia_vpu_live_mdt_free(void *cookie)
+{
+    struct GiuliaVpuLiveCtx *c = (struct GiuliaVpuLiveCtx *)cookie;
+    if (c) {
+        OSSafeReleaseNULL(c->mdt_mem);
+    }
+}
+
+static int giulia_vpu_live_wc_write_chunk(void *cookie, uint64_t phys_addr,
+    const uint8_t *src, size_t bytes)
+{
+    (void)cookie;
+    if (!bytes || bytes > (size_t)GIVP_MAX_COPY_CHUNK_BYTES ||
+        phys_addr < GIVP_CARVEOUT_PHYS ||
+        phys_addr - GIVP_CARVEOUT_PHYS > (uint64_t)GIVP_CARVEOUT_BYTES ||
+        bytes > (size_t)((uint64_t)GIVP_CARVEOUT_BYTES - (phys_addr - GIVP_CARVEOUT_PHYS))) {
+        return -1;
+    }
+    uint64_t mapPa = phys_addr & ~UINT64_C(0xfff);
+    size_t lead = (size_t)(phys_addr - mapPa);
+    size_t mapBytes = (lead + bytes + 0xfffu) & ~(size_t)0xfffu;
+    if (mapPa < GIVP_CARVEOUT_PHYS ||
+        mapBytes > (size_t)((uint64_t)GIVP_CARVEOUT_BYTES - (mapPa - GIVP_CARVEOUT_PHYS))) {
+        return -1;
+    }
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)mapPa, (IOByteCount)mapBytes, kIODirectionInOut);
+    IOMemoryMap *map = desc ? desc->map(kIOMapWriteCombineCache) : NULL;
+    if (!map || map->getVirtualAddress() == 0 || map->getLength() < (IOByteCount)mapBytes) {
+        OSSafeReleaseNULL(map);
+        OSSafeReleaseNULL(desc);
+        return -1;
+    }
+    uint8_t *base = (uint8_t *)(uintptr_t)map->getVirtualAddress();
+    volatile uint8_t *dst = (volatile uint8_t *)(base + lead);
+    if (src) {
+        for (size_t i = 0u; i < bytes; i++) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (size_t i = 0u; i < bytes; i++) {
+            dst[i] = 0u;
+        }
+    }
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    givp_aarch64_cache_clean_va(base, mapBytes);
+#endif
+    OSSafeReleaseNULL(map);
+    OSSafeReleaseNULL(desc);
+    return 0;
+}
+
+static int giulia_vpu_live_cache_clean(void *cookie, uint64_t phys_addr,
+    const void *va, size_t bytes)
+{
+    (void)cookie;
+    (void)phys_addr;
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    if (va && bytes > 0u) {
+        givp_aarch64_cache_clean_va(va, bytes);
+    } else {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+#else
+    (void)va;
+    (void)bytes;
+#endif
+    return 0;
+}
+
+static uint32_t giulia_vpu_live_mmio_read32(void *cookie, uint32_t offset)
+{
+    struct GiuliaVpuLiveCtx *c = (struct GiuliaVpuLiveCtx *)cookie;
+    if (!c || !c->iris_rw.base || (offset & 3u) != 0u ||
+        c->iris_rw.bytes < 4u || offset > c->iris_rw.bytes - 4u) {
+        return 0xffffffffu;
+    }
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    return givp_aarch64_mmio_read32(c->iris_rw.base, offset);
+#else
+    return *(const volatile uint32_t *)(c->iris_rw.base + (uintptr_t)offset);
+#endif
+}
+
+static void giulia_vpu_live_mmio_write32(void *cookie, uint32_t offset, uint32_t value)
+{
+    struct GiuliaVpuLiveCtx *c = (struct GiuliaVpuLiveCtx *)cookie;
+    if (!c || !c->iris_rw.base || !c->iris_rw.writable || (offset & 3u) != 0u ||
+        c->iris_rw.bytes < 4u || offset > c->iris_rw.bytes - 4u) {
+        return;
+    }
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    givp_aarch64_mmio_write32(c->iris_rw.base, offset, value);
+#else
+    *(volatile uint32_t *)(c->iris_rw.base + (uintptr_t)offset) = value;
+#endif
+}
+#endif
+
+static void giulia_platform_vpu_start_run(void)
+{
+    if (!giulia_platform_media_probe_opted_in()) {
+        IOLog("GIULIA VPU: start disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+    struct GiuliaVpuFwView fw;
+    struct givp_mem_policy pol;
+    if (giulia_vpu_fw_find_and_verify(&fw, &pol) != 0 || !fw.valid_pack || !fw.pin_matched) {
+        IOLog("GIULIA VPU: start rejected fw_seg=%u pack_ok=%u pin_ok=%u bytes=%u writes=0\n",
+            (unsigned)fw.found, (unsigned)fw.valid_pack, (unsigned)fw.pin_matched,
+            (unsigned)fw.bytes);
+        giulia_vpu_fw_release(&fw);
+        return;
+    }
+
+    struct GiuliaVpuLiveCtx *ctx = (struct GiuliaVpuLiveCtx *)IOMalloc(sizeof(*ctx));
+    if (!ctx) {
+        IOLog("GIULIA VPU: start failed=nomem writes=0\n");
+        giulia_vpu_fw_release(&fw);
+        return;
+    }
+    givp_memzero(ctx, sizeof(*ctx));
+    givp_memzero(&platformVpuLastState, sizeof(platformVpuLastState));
+    platformVpuEverRan = 1u;
+
+    const struct gmsp_live_io pwrIo = {
+        &ctx->rw,
+        giulia_media_rw_read32,
+        giulia_media_rw_write32,
+        giulia_media_rw_delay_us
+    };
+    int pwrRc = gmsp_vpu_power_acquire(&pwrIo, &ctx->pwr);
+    if (pwrRc != GMSP_OK) {
+        platformVpuLastState.phase = GIVP_PHASE_FAILED;
+        platformVpuLastState.result = GIVP_ERR_PREREQ;
+        platformVpuLastState.backend_rc = pwrRc;
+        IOLog("GIULIA VPU: start mvs0c_power_rc=%d restored=%u\n",
+            pwrRc, (unsigned)(ctx->pwr.restore_failed ? 0u : 1u));
+        giulia_media_rw_ctx_release(&ctx->rw);
+        IOFree(ctx, sizeof(*ctx));
+        giulia_vpu_fw_release(&fw);
+        return;
+    }
+
+    if (giulia_rw_aperture_open(&ctx->iris_rw, GIVP_IRIS_MMIO_PHYS, GIVP_IRIS_MMIO_BYTES, 1u) != 0) {
+        platformVpuLastState.phase = GIVP_PHASE_FAILED;
+        platformVpuLastState.result = GIVP_ERR_PREREQ;
+        gmsp_vpu_power_release(&pwrIo, &ctx->pwr);
+        giulia_media_rw_ctx_release(&ctx->rw);
+        IOFree(ctx, sizeof(*ctx));
+        giulia_vpu_fw_release(&fw);
+        IOLog("GIULIA VPU: start failed=iris-mmio-map restored=1\n");
+        return;
+    }
+
+    /* Allocate 4 KiB-aligned WriteCombine DMA slab for HFI QTBL + 3x16 KiB queues + 4 KiB SFR. */
+    const uint32_t qBytes = 16384u;
+    const size_t slabBytes = (size_t)givp_hfi_total_slab_bytes(qBytes);
+    const size_t slabAlloc = (slabBytes + 0x3fffu) & ~(size_t)0x3fffu;
+    ctx->hfi_mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+        kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        slabAlloc, 0x4000u);
+    ctx->sfr_mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+        kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        0x4000u, 0x4000u);
+
+    struct givp_hfi_ring ring;
+    givp_memzero(&ring, sizeof(ring));
+    int dmaOk = 0;
+    if (ctx->hfi_mem && ctx->sfr_mem) {
+        IOByteCount hfiSpan = 0u, sfrSpan = 0u;
+        uint64_t hfiPa = (uint64_t)ctx->hfi_mem->getPhysicalSegment(0u, &hfiSpan, kIOMemoryMapperNone);
+        uint64_t sfrPa = (uint64_t)ctx->sfr_mem->getPhysicalSegment(0u, &sfrSpan, kIOMemoryMapperNone);
+        uint8_t *hfiVa = (uint8_t *)ctx->hfi_mem->getBytesNoCopy();
+        uint8_t *sfrVa = (uint8_t *)ctx->sfr_mem->getBytesNoCopy();
+        if (hfiVa && sfrVa && hfiSpan >= (IOByteCount)slabBytes && sfrSpan >= 0x1000u &&
+            hfiPa != 0u && sfrPa != 0u &&
+            hfiPa + (uint64_t)slabBytes < (uint64_t)GIVP_SMMU_NONSEC_IOVA_END &&
+            sfrPa + 0x1000u < (uint64_t)GIVP_SMMU_NONSEC_IOVA_END) {
+            ring.qtbl_va = hfiVa;
+            ring.sfr_va = sfrVa;
+            ring.qtbl_phys = hfiPa;
+            ring.sfr_phys = sfrPa;
+            ring.qtbl_iova = (uint32_t)hfiPa;
+            ring.sfr_iova = (uint32_t)sfrPa;
+            ring.queue_bytes = qBytes;
+            dmaOk = 1;
+        }
+    }
+
+    const struct givp_ops vpuOps = {
+        ctx,
+        giulia_vpu_live_authorize,
+        NULL,
+        NULL,
+        giulia_vpu_live_scm_call,
+        giulia_vpu_live_delay_us,
+        giulia_vpu_live_mdt_alloc,
+        giulia_vpu_live_mdt_free,
+        giulia_vpu_live_wc_write_chunk,
+        giulia_vpu_live_cache_clean,
+        giulia_vpu_live_mmio_read32,
+        giulia_vpu_live_mmio_write32
+    };
+
+    int bootRc = GIVP_ERR_METADATA;
+    int imgRc = -1;
+    int pcRc = -1;
+    if (dmaOk) {
+        bootRc = givp_cold_boot_and_init(&vpuOps, &platformVpuLastState, &ring,
+            fw.pack, fw.bytes, givp_stock_pack_sha256, &pol, NULL);
+        if (bootRc == GIVP_OK) {
+            imgRc = givp_hfi_get_image_version(&vpuOps, &ring, &platformVpuLastState,
+                GIVP_DEFAULT_HFI_POLLS);
+            pcRc = givp_hfi_sys_pc_prep(&vpuOps, &ring, &platformVpuLastState,
+                GIVP_DEFAULT_PC_POLLS);
+            (void)givp_pas_shutdown(&vpuOps, &platformVpuLastState);
+        }
+    } else {
+        platformVpuLastState.phase = GIVP_PHASE_FAILED;
+        platformVpuLastState.result = GIVP_ERR_METADATA;
+    }
+
+    OSSafeReleaseNULL(ctx->sfr_mem);
+    OSSafeReleaseNULL(ctx->hfi_mem);
+    OSSafeReleaseNULL(ctx->mdt_mem);
+    giulia_rw_aperture_close(&ctx->iris_rw);
+    gmsp_vpu_power_release(&pwrIo, &ctx->pwr);
+    giulia_media_rw_ctx_release(&ctx->rw);
+
+    char line[512];
+    if (giulia_iris_vpu_format_status(&platformVpuLastState, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA VPU: start_detail boot_rc=%d img_rc=%d pc_rc=%d dma_ok=%d qtbl_iova=0x%x sfr_iova=0x%x sec_rc=0x%llx wr(gcc=%u,vcc=%u) restored=%u\n",
+        bootRc, imgRc, pcRc, dmaOk,
+        (unsigned)ring.qtbl_iova, (unsigned)ring.sfr_iova,
+        (unsigned long long)platformVpuLastState.last_secure_result,
+        (unsigned)ctx->pwr.writes_gcc, (unsigned)ctx->pwr.writes_videocc,
+        (unsigned)(ctx->pwr.restore_failed ? 0u : 1u));
+    IOFree(ctx, sizeof(*ctx));
+    giulia_vpu_fw_release(&fw);
+#else
+    IOLog("GIULIA VPU: start unavailable in host test mode writes=0\n");
+#endif
+}
+
 extern "C" int giulia_platform_terminal(const char *cmd)
 {
     if (!cmd) {
@@ -837,9 +1395,13 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     int is_media = !strcmp(cmd, "platform.media.status");
     int is_nfc = !strcmp(cmd, "platform.nfc.probe");
     int is_vpu = !strcmp(cmd, "platform.vpu.probe");
-    if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu) {
+    int is_vpu_status = !strcmp(cmd, "platform.vpu.status");
+    int is_vpu_start = !strcmp(cmd, "platform.vpu.start");
+    int is_cam = !strcmp(cmd, "platform.cam.probe");
+    if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu &&
+        !is_vpu_status && !is_vpu_start && !is_cam) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.start,platform.cam.probe writes=0\n");
             return 1;
         }
         return 0;
@@ -856,8 +1418,14 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         giulia_platform_media_status_run();
     } else if (is_nfc) {
         giulia_platform_nfc_probe_run();
-    } else {
+    } else if (is_vpu) {
         giulia_platform_vpu_probe_run();
+    } else if (is_vpu_status) {
+        giulia_platform_vpu_status_run();
+    } else if (is_vpu_start) {
+        giulia_platform_vpu_start_run();
+    } else {
+        giulia_platform_cam_probe_run();
     }
     __atomic_store_n(&platformTerminalBusy, 0u, __ATOMIC_RELEASE);
     return 1;

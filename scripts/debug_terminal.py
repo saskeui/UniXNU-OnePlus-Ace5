@@ -19,16 +19,16 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
                    'wifi.start','wifi.status','reboot.fastboot','reboot.status',
                    'haptics.status',
-                   'bt.status','bt.probe','bt.start','bt.scan','bt.stop',
+                   'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.stop',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status','idle.ret.probe',
-                   'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe',
+                   'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe','platform.vpu.status','platform.vpu.start','platform.cam.probe',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
-                   'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.preflight','audio.start','audio.stop','audio.test',
+                   'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.status','modem.mpss.start','modem.mpss.stop',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.cmddb','gpu.stack','gpu.share',
                    'usb.ncm.status','usb.ncm.txtest','usb.ncm.ping','usb.ncm.ipv4','usb.ncm.renotify',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
@@ -46,7 +46,7 @@ TOPICS = {
     'power': r'GIULIA POWER:|GIULIA CPUFREQ:|GIULIA BATTERY:|GIULIA IDLE:|TSENS|power|clock|GDSC|regulator|PMIC|battery',
     'haptics': r'GIULIA HAPTICS:|HV-Haptics|HAP525|PM8550B',
     'bt': r'GIULIA BT:|WCN7850|BT_KIWI|GENI.*898000|\bHCI\b|\bEDL\b',
-    'platform': r'GIULIA PLATFORM:|GIULIA MEDIA:|GIULIA NFC:|GIULIA VPU:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
+    'platform': r'GIULIA PLATFORM:|GIULIA MEDIA:|GIULIA NFC:|GIULIA VPU:|GIULIA IRIS VPU:|GIULIA CAM:|SMEM|SMP2P|IPCC|PAS_IS_SUPPORTED',
     'all': r'.',
 }
 HELP = '''Device commands (new kernel needed except help/ping/status/replay/sample):
@@ -65,6 +65,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.a750.start          opt-in Adreno 750v2 G3 GMU+SMMU+3-queue HFI+GX start (giulia_debug=1, mode 3)
   gpu.a750.ring           opt-in Adreno 750v2 G4 CP/SQE/ZAP + RB0 CP_MEM_WRITE fence proof (after gpu.a750.start)
   gpu.a750.ib1            opt-in Adreno 750v2 G5A CP_INDIRECT_BUFFER IB1 + scratch BO proof (after gpu.a750.start)
+  gpu.a750.online         opt-in Adreno 750v2 G5B persistent live RB0+CB0 bring-up for GiuliaGPUUserClient (giulia_debug=1)
+  gpu.a750.offline        opt-in Adreno 750v2 G5B clean CP halt + CB0 restore teardown (giulia_debug=1)
   usb.ncm.status          USB CDC-NCM en1 480 Mbps Ethernet link/ring/counter status (giulia_usb_ncm=1)
   audio.status           audio stage + read-only SIA9177 I2C4 GCC/TLMM pinmux probe (writes=0)
   audio.map              firmware/source board metadata; does not map MMIO
@@ -72,6 +74,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   audio.adsp.status      read-only SM8650 ADSP PAS 36+1 carveout/SMEM/pack status (writes=0)
   audio.adsp.start       opt-in SM8650 ADSP PAS 36+1 bring-up (giulia_audio=1 giulia_debug=1 giulia_audio_adsp=1)
   audio.adsp.stop        opt-in SM8650 ADSP PAS 1+36 clean shutdown (giulia_audio=1 giulia_debug=1 giulia_audio_adsp=1)
+  audio.adsp.spf         opt-in live GLINK adsp_apps + GPR APM_CMD_GET_SPF_STATE handshake (after audio.adsp.start)
+  audio.adsp.tone        opt-in bounded 1.5s -24 dBFS 440 Hz speaker tone + unconditional SIA9177 mute (after audio.adsp.start)
   audio.preflight        opted-in runtime firmware/provider status
   audio.start / audio.stop   require native platform lease (not yet supplied)
   audio.test             bounded speaker test; also requires calibrated PCM provider
@@ -85,6 +89,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   bt.status               read-only WCN7850 GPIO 16..18/24..27 + GCC + GENI 0x00898000 + __BT_FW probe (no writes)
   bt.probe                opt-in WCN7850 H4 HCI/EDL probe (115200/3.2 Mbps; requires giulia_debug=1 giulia_bt>=1)
   bt.start                opt-in WCN7850 3.2 Mbps __BT_FW rampatch+NVM boot & HCI resync (requires giulia_debug=1 giulia_bt>=2)
+  bt.info                 opt-in live HCI version/BD_ADDR/LE 5.4 feature & IBS wake query after bt.start (giulia_debug=1 giulia_bt>=2)
   bt.scan                 opt-in 2s passive BLE scan after bt.start (zero RF TX; requires giulia_debug=1 giulia_bt>=2)
   bt.stop                 opt-in clean WCN7850 quiesce & BT_EN/pinmux/GCC restore (requires giulia_debug=1 giulia_bt>=2)
   screen.start            live screen with mouse/keyboard controls in browser
@@ -101,6 +106,9 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   platform.media.status   read-only SM8650 Iris VPU/Titan 880 Cam/SN220T NFC clock-gated probe (writes=0)
   platform.nfc.probe      opt-in NXP SN220T NFC 0x28 NCI CORE_RESET probe on QUP1 SE0 (giulia_debug=1 giulia_media_probe=1)
   platform.vpu.probe      opt-in SM8650 VideoCC 0x0aaf0000 & Iris VPU v3.3 0x0aa00000 probe (giulia_debug=1 giulia_media_probe=1)
+  platform.vpu.status     read-only Iris VPU v3.3 __VPU_FW pack digest & last PAS 9/HFIv2 status (writes=0)
+  platform.vpu.start      opt-in SM8650 Iris VPU v3.3 PAS 9 + HFIv2 SYS_INIT/IMAGE_VERSION bring-up (giulia_debug=1 giulia_media_probe=1)
+  platform.cam.probe      opt-in SM8650 Titan 880 CamCC/CPAS/ICP/CCI0 read-only HW version probe (giulia_debug=1 giulia_media_probe=1)
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)
@@ -404,7 +412,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.start','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

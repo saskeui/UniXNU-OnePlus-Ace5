@@ -556,6 +556,8 @@ struct mock_live_hw {
     unsigned rst_gpio_writes[2];
     unsigned delay_calls;
     uint32_t last_delay_us;
+    unsigned allow_3byte_write;
+    unsigned amp_write_count;
 };
 
 static void mock_live_hw_init(struct mock_live_hw *hw)
@@ -730,8 +732,8 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
         case GSIA9177_GENI_SER_M_CLK_CFG:    hw->se_ser_m_clk = val; return 0;
         case GSIA9177_GENI_I2C_SCL_COUNTERS: hw->se_scl_counters = val; return 0;
         case GSIA9177_GENI_I2C_TX_TRANS_LEN:
-            /* Read-only prober must NEVER transmit > 1 byte (reg addr only). */
-            assert(val == 1u);
+            /* Read-only prober must NEVER transmit > 1 byte; 3-byte write only when opted in. */
+            assert(val == 1u || (hw->allow_3byte_write && val == 3u));
             hw->se_tx_trans_len = val;
             return 0;
         case GSIA9177_GENI_I2C_RX_TRANS_LEN:
@@ -769,7 +771,12 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
             }
             hw->cur_addr = addr;
             if (op == GSIA9177_I2C_OP_WRITE) {
-                assert((val & GSIA9177_I2C_STOP_STRETCH) != 0u);
+                if (hw->se_tx_trans_len == 1u) {
+                    assert((val & GSIA9177_I2C_STOP_STRETCH) != 0u);
+                } else {
+                    assert(hw->allow_3byte_write && hw->se_tx_trans_len == 3u &&
+                           (val & GSIA9177_I2C_STOP_STRETCH) == 0u);
+                }
                 hw->phase1_pending_tx = 1u;
                 hw->se_status |= 1u;
                 return 0;
@@ -825,6 +832,13 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
                 hw->se_m_irq_status = GSIA9177_M_IRQ_NACK | GSIA9177_M_IRQ_CMD_DONE;
                 hw->se_status &= ~1u;
                 return 0;
+            }
+            if (hw->se_tx_trans_len == 3u) {
+                /* 3-byte MSB-first wire format: [reg, hi, lo] in TX_FIFO bits [7:0],[15:8],[23:16]. */
+                uint16_t hi = (uint16_t)((val >> 8) & 0xffu);
+                uint16_t lo = (uint16_t)((val >> 16) & 0xffu);
+                hw->amp_regs[ch][hw->cur_reg] = (uint16_t)((hi << 8) | lo);
+                hw->amp_write_count++;
             }
             hw->se_m_irq_status = GSIA9177_M_IRQ_CMD_DONE;
             hw->se_status &= ~1u;
@@ -999,6 +1013,56 @@ static void test_live_i2c4_amp_probe(void)
     assert(gsia9177_format_live_probe(&res, tiny, sizeof(tiny)) == 23u && tiny[23] == '\0');
 }
 
+static void test_i2c4_session_and_write_reg16(void)
+{
+    struct mock_live_hw hw;
+    struct gsia9177_live_io io = { &hw, mock_live_read32, mock_live_write32, mock_live_delay };
+    struct gsia9177_i2c4_session sess;
+    uint16_t val = 0u;
+    uint32_t m_irq = 0u;
+
+    mock_live_hw_init(&hw);
+    hw.allow_3byte_write = 1u;
+    assert(gsia9177_i2c4_session_open(&io, 0u, &sess) == GSIA9177_OK);
+    assert(sess.opened == 1u && sess.se_configured == 1u && sess.pinmux_changed == 1u);
+    assert(hw.se_clk_sel_writes == 0u);
+
+    /* Write 16-bit big-endian boost register 0x03 = 0x0040 on Left & Right and read back. */
+    assert(gsia9177_geni_i2c_write_reg16(&io, GSIA9177_ADDR_LEFT, GSIA9177_REG_BOOST_VOLT,
+                                         0x0040u, 1000u, &m_irq, &sess.writes_se7, &sess.aborts_issued) == GSIA9177_OK);
+    assert(gsia9177_geni_i2c_write_reg16(&io, GSIA9177_ADDR_RIGHT, GSIA9177_REG_BOOST_VOLT,
+                                         0x0038u, 1000u, &m_irq, &sess.writes_se7, &sess.aborts_issued) == GSIA9177_OK);
+    assert(hw.amp_write_count == 2u);
+    assert(hw.amp_regs[0][GSIA9177_REG_BOOST_VOLT] == 0x0040u);
+    assert(hw.amp_regs[1][GSIA9177_REG_BOOST_VOLT] == 0x0038u);
+    assert(gsia9177_geni_i2c_read_reg16(&io, GSIA9177_ADDR_LEFT, GSIA9177_REG_BOOST_VOLT,
+                                        &val, 1000u, &m_irq, &sess.writes_se7, &sess.aborts_issued) == GSIA9177_OK);
+    assert(val == 0x0040u);
+    assert(gsia9177_geni_i2c_read_reg16(&io, GSIA9177_ADDR_RIGHT, GSIA9177_REG_BOOST_VOLT,
+                                        &val, 1000u, &m_irq, &sess.writes_se7, &sess.aborts_issued) == GSIA9177_OK);
+    assert(val == 0x0038u);
+
+    /* NACK on write returns GSIA9177_ENACK cleanly. */
+    hw.force_nack_mask = 0x2u;
+    assert(gsia9177_geni_i2c_write_reg16(&io, GSIA9177_ADDR_RIGHT, GSIA9177_REG_SYS_CTRL,
+                                         0x0000u, 1000u, &m_irq, &sess.writes_se7, &sess.aborts_issued) == GSIA9177_ENACK);
+    hw.force_nack_mask = 0u;
+
+    /* Reset assertion drives active-HIGH GPIO 173=1 and refuses remote eGPIO pins. */
+    assert(gsia9177_i2c4_session_set_reset(&io, &sess, 0u, 1u) == GSIA9177_OK);
+    assert((hw.tlmm_io[GSIA9177_GPIO_RST_LEFT] & 1u) == 1u);
+    assert(gsia9177_i2c4_session_set_reset(&io, &sess, 0u, 0u) == GSIA9177_OK);
+    assert((hw.tlmm_io[GSIA9177_GPIO_RST_LEFT] & 1u) == 0u);
+    hw.tlmm_cfg[GSIA9177_GPIO_RST_RIGHT] = GSIA9177_TLMM_EGPIO_PRESENT;
+    assert(gsia9177_i2c4_session_set_reset(&io, &sess, 1u, 1u) == GSIA9177_EIO);
+
+    /* Clean close restores GCC, TLMM 78/79, and SE7 registers completely. */
+    assert(gsia9177_i2c4_session_close(&io, &sess) == GSIA9177_OK);
+    assert(sess.opened == 0u && sess.restore_failed == 0u);
+    assert(hw.gcc_vote1 == sess.orig_vote1 && hw.gcc_s7_cfg == sess.orig_s7_cfg);
+    assert(hw.tlmm_cfg[GSIA9177_GPIO_SDA] == 0x00000000u && hw.tlmm_cfg[GSIA9177_GPIO_SCL] == 0x00000000u);
+}
+
 int main(void)
 {
     test_topology_and_dump_table();
@@ -1008,6 +1072,7 @@ int main(void)
     test_geni_i2c4_clock_gated_probe();
     test_pinmux_clk_formatter();
     test_live_i2c4_amp_probe();
-    puts("Ace 5 SIA9177 register map, soft-mute/volume tables, clock-gated GENI I2C4 probe, and live amp prober passed");
+    test_i2c4_session_and_write_reg16();
+    puts("Ace 5 SIA9177 register map, soft-mute/volume tables, clock-gated GENI I2C4 probe, live amp prober, and session write passed");
     return 0;
 }

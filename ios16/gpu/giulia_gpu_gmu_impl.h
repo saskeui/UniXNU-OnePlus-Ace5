@@ -1034,6 +1034,10 @@ int GiuliaGPU::a750RingCommand()
             (unsigned)gmuActive,(unsigned)smmuActive,(unsigned)gmuFaulted,(unsigned)platformPoisoned);
         return 1;
     }
+    if(isLiveOnline()) {
+        IOLog("GIULIA GPU A750 RING: rejected reason=already-online-use-offline-first\n");
+        return 1;
+    }
 
     a750RingCheckpoint(NULL,"enter",mode,(uint32_t)(gpuRoot&0xffffffffu));
 
@@ -1222,6 +1226,10 @@ int GiuliaGPU::a750Ib1Command()
             (unsigned)gmuActive,(unsigned)smmuActive,(unsigned)gmuFaulted,(unsigned)platformPoisoned);
         return 1;
     }
+    if(isLiveOnline()) {
+        IOLog("GIULIA GPU A750 IB1: rejected reason=already-online-use-offline-first\n");
+        return 1;
+    }
 
     a750RingCheckpoint(NULL,"ib1_enter",mode,(uint32_t)(gpuRoot&0xffffffffu));
 
@@ -1397,5 +1405,549 @@ int GiuliaGPU::a750Ib1Command()
     IOFree(uabiCtx,sizeof(*uabiCtx));
     IOFree(res,sizeof(*res));
     return rc==GG_A750_RING_OK?0:1;
+}
+
+/* ============================================================================
+ * Milestone G5B: Persistent Online Hardware RB0/CB0 Engine (`gpu.a750.online`
+ * / `gpu.a750.offline`) + Live CB0 User-BO Mapping + Live RB0 UserClient Submit
+ * ============================================================================ */
+
+struct gg_a750_live_state {
+    IOBufferMemoryDescriptor *tblMem;
+    IOBufferMemoryDescriptor *sqeMem;
+    IOBufferMemoryDescriptor *aqeMem;
+    IOBufferMemoryDescriptor *rb0Mem;
+    IOBufferMemoryDescriptor *fncMem;
+    void *tblCpu;
+    void *rb0Cpu;
+    void *fncCpu;
+    uint64_t tblPA;
+    uint64_t rb0PA;
+    uint64_t fncPA;
+    uint64_t prevGpuRoot;
+    struct gg_a750_ring_io_ctx ioCtx;
+    struct gg_a750_ring_ops ringOps;
+    struct gg_a750_live_cb0 cb0;
+    struct ggu_ring_state ring;
+    struct gg_a750_live_ring_bridge bridge;
+    struct gg_a750_ring_result lastDiag;
+    uint32_t online;
+    uint32_t epoch;
+    uint32_t lpacRouted;
+    uint32_t zapMode;
+    uint32_t zapAuth;
+};
+
+static uint32_t gA750LiveEpochSeq = 0u;
+
+static int a750LiveReadTimestamp(void *cookie, uint64_t *ts_out)
+{
+    GiuliaGPU *self = static_cast<GiuliaGPU *>(cookie);
+    return self ? self->uabiReadTimestamp(ts_out) : 1;
+}
+
+bool GiuliaGPU::isLiveOnline() const
+{
+    return hardwareReady && gmuActive && smmuActive && !gmuFaulted && !platformPoisoned &&
+           liveState != NULL && liveState->online != 0u &&
+           liveState->ring.ring_ready != 0u && liveState->ring.hung == 0u;
+}
+
+uint32_t GiuliaGPU::liveEpoch() const
+{
+    return liveState ? liveState->epoch : 0u;
+}
+
+/* Caller MUST hold liveLock. Quiesces CP, restores CB0 TTBR0, detaches LPAC,
+ * drops GMU keepalive, and releases MMIO windows + DMA buffers iff cb0_restored. */
+int GiuliaGPU::a750OfflineLocked(bool fromWatchdog)
+{
+    struct gg_a750_live_state *live = liveState;
+    if(!live)
+        return 0;
+
+    uint32_t epoch = live->epoch;
+    uint32_t submits = live->ring.total_submits;
+    uint32_t mappedBos = live->cb0.mapped_bos;
+    bool wasOnline = live->online != 0u;
+    live->online = 0u;
+    live->ring.ring_ready = 0u;
+    hardwareReady = false;
+    liveState = NULL;
+
+    struct gg_a750_ring_result *tres = (struct gg_a750_ring_result *)IOMalloc(sizeof(*tres));
+    uint32_t cpHalted = 0u, cb0Restored = 0u;
+    if(wasOnline) {
+        struct gg_a750_ring_config tcfg;
+        memset(&tcfg, 0, sizeof(tcfg));
+        tcfg.prev_gpu_root_pa = live->prevGpuRoot;
+        if(tres) {
+            memset(tres, 0, sizeof(*tres));
+            tres->cb0_switched = 1u;
+            tres->lpac_sid_routed = live->lpacRouted;
+            gg_a750_ring_snapshot(&live->ringOps, tres);
+            (void)gg_a750_ring_quiesce_and_restore(&live->ringOps, &tcfg, tres, 1, 1);
+            cpHalted = tres->cp_halted;
+            cb0Restored = tres->cb0_restored;
+        }
+    }
+    if(tres)
+        IOFree(tres, sizeof(*tres));
+
+    for(unsigned w = 0u; w < (unsigned)GG_A750_RING_WINDOWS; ++w) {
+        OSSafeReleaseNULL(live->ioCtx.map[w]);
+        OSSafeReleaseNULL(live->ioCtx.mem[w]);
+    }
+    if(!wasOnline || cb0Restored != 0u) {
+        OSSafeReleaseNULL(live->fncMem);
+        OSSafeReleaseNULL(live->rb0Mem);
+        OSSafeReleaseNULL(live->aqeMem);
+        OSSafeReleaseNULL(live->sqeMem);
+        OSSafeReleaseNULL(live->tblMem);
+    }
+    IOFree(live, sizeof(*live));
+
+    IOLog("GIULIA GPU A750 OFFLINE: result=ok reason=%s epoch=%u submits=%u bos=%u halt=%u restored=%u hardware_ready=0 acceleration=0\n",
+          fromWatchdog ? "watchdog" : "manual", (unsigned)epoch, (unsigned)submits,
+          (unsigned)mappedBos, (unsigned)cpHalted, (unsigned)cb0Restored);
+    return 0;
+}
+
+/* Explicit opt-in COM7 command `gpu.a750.online`: brings Adreno 750v2 up through
+ * G3-LIVE + G4 (CP_ME_INIT + ZAP PAS 13 + 128 KiB pre-linked CB0 LPAE table +
+ * live RB0) and keeps hardwareReady=true online for GiuliaGPUUserClient submits. */
+int GiuliaGPU::a750OnlineCommand()
+{
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 ONLINE: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!hostPrepared || !firmwareVerified || !firmwareMap || !gpuTableMemory || !gpuRoot ||
+       mode < 3 || firmwarePowerState != GGPH_PREPARED) {
+        IOLog("GIULIA GPU A750 ONLINE: rejected reason=power-or-host-not-prepared mode=%u prep=%u host=%u fw=%u\n",
+              mode, (unsigned)(firmwarePowerState == GGPH_PREPARED),
+              (unsigned)hostPrepared, (unsigned)firmwareVerified);
+        return 1;
+    }
+    if(gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750 ONLINE: rejected reason=faulted-or-poisoned flt=%u psn=%u\n",
+              (unsigned)gmuFaulted, (unsigned)platformPoisoned);
+        return 1;
+    }
+    if(!liveLock) {
+        IOLog("GIULIA GPU A750 ONLINE: rejected reason=no-live-lock\n");
+        return 1;
+    }
+
+    IOLockLock(liveLock);
+    if(isLiveOnline()) {
+        uint32_t ep = liveState->epoch;
+        uint32_t wp = liveState->ring.wptr;
+        uint32_t sub = liveState->ring.total_submits;
+        IOLockUnlock(liveLock);
+        IOLog("GIULIA GPU A750 ONLINE: already_online=1 epoch=%u wptr=%u submits=%u hardware_ready=1\n",
+              (unsigned)ep, (unsigned)wp, (unsigned)sub);
+        return 0;
+    }
+    IOLockUnlock(liveLock);
+
+    /* Automatically run G3-LIVE bring-up if GMU/SMMU are not yet active */
+    if(!gmuActive || !smmuActive) {
+        if(a750StartCommand() != 0 || !gmuActive || !smmuActive) {
+            IOLog("GIULIA GPU A750 ONLINE: result=fail phase=g3-start err=1 hardware_ready=0 acceleration=0\n");
+            return 1;
+        }
+    }
+
+    a750RingCheckpoint(NULL, "online_enter", mode, (uint32_t)(gpuRoot & 0xffffffffu));
+
+    struct gg_pack pack;
+    if(!gg_pack_open((const void *)(uintptr_t)firmwareMap->getVirtualAddress(), GG_FIRMWARE_PACK_BYTES, &pack) ||
+       pack.asset[GG_ASSET_SQE].size <= 4u || pack.asset[GG_ASSET_AQE].size <= 4u) {
+        IOLog("GIULIA GPU A750 ONLINE: result=fail phase=preflight err=3 hardware_ready=0 acceleration=0\n");
+        return 1;
+    }
+
+    size_t sqeAlloc = ((pack.asset[GG_ASSET_SQE].size - 4u) + 0x3fffu) & ~(size_t)0x3fffu;
+    size_t aqeAlloc = ((pack.asset[GG_ASSET_AQE].size - 4u) + 0x3fffu) & ~(size_t)0x3fffu;
+    if(!sqeAlloc || sqeAlloc > (size_t)GG_A750_RING_MAX_UCODE_BYTES ||
+       !aqeAlloc || aqeAlloc > (size_t)GG_A750_RING_MAX_UCODE_BYTES) {
+        IOLog("GIULIA GPU A750 ONLINE: result=fail phase=preflight err=3 hardware_ready=0 acceleration=0\n");
+        return 1;
+    }
+
+    struct gg_a750_live_state *live = (struct gg_a750_live_state *)IOMalloc(sizeof(*live));
+    struct gg_a750_ring_result *res = (struct gg_a750_ring_result *)IOMalloc(sizeof(*res));
+    IOBufferMemoryDescriptor *tblMem = gpuAllocateHostMemory(GG_A750_LIVE_TABLE_BYTES, true);
+    IOBufferMemoryDescriptor *sqeMem = gpuAllocateHostMemory(sqeAlloc, true);
+    IOBufferMemoryDescriptor *aqeMem = gpuAllocateHostMemory(aqeAlloc, true);
+    IOBufferMemoryDescriptor *rb0Mem = gpuAllocateHostMemory(GG_A750_RING_RB0_BYTES, true);
+    IOBufferMemoryDescriptor *fncMem = gpuAllocateHostMemory(0x4000u, true);
+
+    IOByteCount tblSpan = 0, sqeSpan = 0, aqeSpan = 0, rb0Span = 0, fncSpan = 0;
+    uint64_t tblPA = tblMem ? tblMem->getPhysicalSegment(0, &tblSpan, kIOMemoryMapperNone) : 0;
+    uint64_t sqePA = sqeMem ? sqeMem->getPhysicalSegment(0, &sqeSpan, kIOMemoryMapperNone) : 0;
+    uint64_t aqePA = aqeMem ? aqeMem->getPhysicalSegment(0, &aqeSpan, kIOMemoryMapperNone) : 0;
+    uint64_t rb0PA = rb0Mem ? rb0Mem->getPhysicalSegment(0, &rb0Span, kIOMemoryMapperNone) : 0;
+    uint64_t fncPA = fncMem ? fncMem->getPhysicalSegment(0, &fncSpan, kIOMemoryMapperNone) : 0;
+    void *tblCpu = tblMem ? tblMem->getBytesNoCopy() : NULL;
+    void *sqeCpu = sqeMem ? sqeMem->getBytesNoCopy() : NULL;
+    void *aqeCpu = aqeMem ? aqeMem->getBytesNoCopy() : NULL;
+    void *rb0Cpu = rb0Mem ? rb0Mem->getBytesNoCopy() : NULL;
+    void *fncCpu = fncMem ? fncMem->getBytesNoCopy() : NULL;
+
+    if(!live || !res || !tblMem || !sqeMem || !aqeMem || !rb0Mem || !fncMem ||
+       !gpuHostRangeValid(tblCpu, tblPA, tblSpan, GG_A750_LIVE_TABLE_BYTES) ||
+       !gpuHostRangeValid(sqeCpu, sqePA, sqeSpan, sqeAlloc) ||
+       !gpuHostRangeValid(aqeCpu, aqePA, aqeSpan, aqeAlloc) ||
+       !gpuHostRangeValid(rb0Cpu, rb0PA, rb0Span, GG_A750_RING_RB0_BYTES) ||
+       !gpuHostRangeValid(fncCpu, fncPA, fncSpan, 0x4000u)) {
+        IOLog("GIULIA GPU A750 ONLINE: result=fail phase=preflight err=5 hardware_ready=0 acceleration=0\n");
+        if(res) IOFree(res, sizeof(*res));
+        if(live) IOFree(live, sizeof(*live));
+        OSSafeReleaseNULL(fncMem);
+        OSSafeReleaseNULL(rb0Mem);
+        OSSafeReleaseNULL(aqeMem);
+        OSSafeReleaseNULL(sqeMem);
+        OSSafeReleaseNULL(tblMem);
+        return 1;
+    }
+
+    if(!manualMemoryPinned) {
+        manualMemoryPinned = true;
+        retain();
+    }
+
+    memset(live, 0, sizeof(*live));
+    live->tblMem = tblMem; live->sqeMem = sqeMem; live->aqeMem = aqeMem;
+    live->rb0Mem = rb0Mem; live->fncMem = fncMem;
+    live->tblCpu = tblCpu; live->rb0Cpu = rb0Cpu; live->fncCpu = fncCpu;
+    live->tblPA = tblPA;   live->rb0PA = rb0PA;   live->fncPA = fncPA;
+    live->prevGpuRoot = gpuRoot;
+
+    live->ioCtx.self = this;
+    live->ioCtx.zapFw = pack.asset[GG_ASSET_ZAP].data;
+    live->ioCtx.zapFwBytes = pack.asset[GG_ASSET_ZAP].size;
+
+    live->ringOps.cookie = &live->ioCtx;
+    live->ringOps.read32 = a750RingRead32;
+    live->ringOps.write32 = a750RingWrite32;
+    live->ringOps.read64 = a750RingRead64;
+    live->ringOps.write64 = a750RingWrite64;
+    live->ringOps.barrier = a750Barrier;
+    live->ringOps.delay_us = a750DelayUs;
+    live->ringOps.cache_publish = a750CachePublish;
+    live->ringOps.zap_load = a750RingZapLoad;
+    live->ringOps.smmu_aperture = a750RingSmmuAperture;
+    live->ringOps.checkpoint = a750RingCheckpoint;
+
+    struct gg_a750_ring_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.prev_gpu_root_pa = gpuRoot;
+    cfg.table_cpu = tblCpu;
+    cfg.table_pa = tblPA;
+    cfg.table_bytes = GG_A750_LIVE_TABLE_BYTES;
+    cfg.sqe_cpu = sqeCpu;
+    cfg.sqe_pa = sqePA;
+    cfg.sqe_buf_bytes = sqeAlloc;
+    cfg.aqe_cpu = aqeCpu;
+    cfg.aqe_pa = aqePA;
+    cfg.aqe_buf_bytes = aqeAlloc;
+    cfg.rb0_cpu = rb0Cpu;
+    cfg.rb0_pa = rb0PA;
+    cfg.rb0_bytes = GG_A750_RING_RB0_BYTES;
+    cfg.fence_cpu = fncCpu;
+    cfg.fence_pa = fncPA;
+    cfg.fence_bytes = 0x4000u;
+    cfg.sqe_fw = pack.asset[GG_ASSET_SQE].data;
+    cfg.sqe_fw_bytes = pack.asset[GG_ASSET_SQE].size;
+    cfg.aqe_fw = pack.asset[GG_ASSET_AQE].data;
+    cfg.aqe_fw_bytes = pack.asset[GG_ASSET_AQE].size;
+    cfg.zap_fw = pack.asset[GG_ASSET_ZAP].data;
+    cfg.zap_fw_bytes = pack.asset[GG_ASSET_ZAP].size;
+    cfg.allow_direct_secvid_write = 0u;
+    cfg.keep_online = 1u;
+
+    gmuProbeBarrier();
+    int rc = gg_a750_ring_run(&live->ringOps, &cfg, res);
+    if(rc != GG_A750_RING_OK || !res->kept_online) {
+        for(unsigned w = 0u; w < (unsigned)GG_A750_RING_WINDOWS; ++w) {
+            OSSafeReleaseNULL(live->ioCtx.map[w]);
+            OSSafeReleaseNULL(live->ioCtx.mem[w]);
+        }
+        if(!res->cb0_switched || res->cb0_restored) {
+            OSSafeReleaseNULL(live->fncMem);
+            OSSafeReleaseNULL(live->rb0Mem);
+            OSSafeReleaseNULL(live->aqeMem);
+            OSSafeReleaseNULL(live->sqeMem);
+            OSSafeReleaseNULL(live->tblMem);
+        }
+        if(res->rolled_back || res->phase >= (uint32_t)GG_A750_RING_PH_CP_SETUP) {
+            gmuFaulted = true;
+            hardwareReady = false;
+        }
+        IOLog("GIULIA GPU A750 ONLINE: result=fail phase=%s err=%d sub=%d halt=%u rb=%u hardware_ready=0 acceleration=0\n",
+              gg_a750_ring_phase_name(res->phase), res->error, res->sub_error,
+              (unsigned)res->cp_halted, (unsigned)res->rolled_back);
+        IOFree(res, sizeof(*res));
+        IOFree(live, sizeof(*live));
+        return 1;
+    }
+
+    int cb0Rc = gg_a750_live_cb0_init(&live->cb0, (uint64_t *)tblCpu, tblPA,
+                                      GG_A750_LIVE_TABLE_BYTES, GG_A750_RING_CB0_ASID);
+    volatile uint32_t *fence32Cpu = (volatile uint32_t *)fncCpu + (GG_A750_RING_OFF_FENCE / 4u);
+    volatile uint64_t *fence64Cpu = (volatile uint64_t *)fncCpu + (GG_A750_RING_OFF_FENCE64 / 8u);
+    int rngRc = (cb0Rc == GGU_OK) ?
+                ggu_ring_init(&live->ring, (uint32_t *)rb0Cpu, GG_A750_RING_RB0_DWORDS,
+                              fence32Cpu, (uint64_t)GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_FENCE,
+                              fence64Cpu, (uint64_t)GG_A750_RING_IOVA_FENCE + GG_A750_RING_OFF_FENCE64) :
+                cb0Rc;
+    if(rngRc != GGU_OK || !giulia_gpu_cache_publish(fncCpu, 0x4000u)) {
+        struct gg_a750_ring_result tres;
+        memset(&tres, 0, sizeof(tres));
+        tres.cb0_switched = 1u;
+        tres.lpac_sid_routed = res->lpac_sid_routed;
+        (void)gg_a750_ring_quiesce_and_restore(&live->ringOps, &cfg, &tres, 1, 1);
+        for(unsigned w = 0u; w < (unsigned)GG_A750_RING_WINDOWS; ++w) {
+            OSSafeReleaseNULL(live->ioCtx.map[w]);
+            OSSafeReleaseNULL(live->ioCtx.mem[w]);
+        }
+        if(tres.cb0_restored) {
+            OSSafeReleaseNULL(live->fncMem);
+            OSSafeReleaseNULL(live->rb0Mem);
+            OSSafeReleaseNULL(live->aqeMem);
+            OSSafeReleaseNULL(live->sqeMem);
+            OSSafeReleaseNULL(live->tblMem);
+        }
+        hardwareReady = false;
+        IOLog("GIULIA GPU A750 ONLINE: result=fail phase=live-init err=%d hardware_ready=0 acceleration=0\n", rngRc);
+        IOFree(res, sizeof(*res));
+        IOFree(live, sizeof(*live));
+        return 1;
+    }
+    gmuProbeBarrier();
+
+    live->ring.wptr = res->wptr_submitted;
+    live->ring.rptr_cached = res->wptr_submitted;
+    live->ring.next_seq64 = 1u;
+
+    live->bridge.ring_ops = &live->ringOps;
+    live->bridge.last_ao = &live->lastDiag;
+    live->bridge.ts_cookie = this;
+    live->bridge.read_timestamp = a750LiveReadTimestamp;
+
+    live->lpacRouted = res->lpac_sid_routed;
+    live->zapMode = res->zap_mode;
+    live->zapAuth = res->zap_authenticated;
+
+    uint32_t epoch = __atomic_add_fetch(&gA750LiveEpochSeq, 1u, __ATOMIC_RELAXED);
+    if(epoch == 0u)
+        epoch = __atomic_add_fetch(&gA750LiveEpochSeq, 1u, __ATOMIC_RELAXED);
+    live->epoch = epoch;
+
+    IOLockLock(liveLock);
+    live->online = 1u;
+    liveState = live;
+    hardwareReady = true;
+    IOLockUnlock(liveLock);
+
+    IOLog("GIULIA GPU A750 ONLINE: result=ok epoch=%u wptr=%u tbl=%u va=0x40100000..0x43c00000 lpac=%u zap=%u/%u hardware_ready=1 acceleration=0\n",
+          (unsigned)epoch, (unsigned)live->ring.wptr, (unsigned)res->table_pages,
+          (unsigned)live->lpacRouted, (unsigned)live->zapMode, (unsigned)live->zapAuth);
+    IOFree(res, sizeof(*res));
+    return 0;
+}
+
+int GiuliaGPU::a750OfflineCommand()
+{
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 OFFLINE: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!liveLock)
+        return 1;
+    IOLockLock(liveLock);
+    if(!liveState || !liveState->online) {
+        IOLockUnlock(liveLock);
+        IOLog("GIULIA GPU A750 OFFLINE: already_offline=1 hardware_ready=0\n");
+        return 0;
+    }
+    int rc = a750OfflineLocked(false);
+    IOLockUnlock(liveLock);
+    return rc;
+}
+
+/* Bounded periodic AO-only watchdog tick (ZERO GX reads; ZERO MMIO when offline). */
+void GiuliaGPU::a750WatchdogTick()
+{
+    if(!liveLock || !liveState || !liveState->online)
+        return;
+    IOLockLock(liveLock);
+    if(liveState && liveState->online) {
+        if(gg_a750_ring_capture_ao(&liveState->ringOps, &liveState->lastDiag) != 0) {
+            liveState->ring.hung = 1u;
+            liveState->ring.hang_count++;
+            gmuFaulted = true;
+            hardwareReady = false;
+            IOLog("GIULIA GPU A750 WATCHDOG: fault gfsr=%#x cb0=%#x far=%#llx pwr=%#x fnc=%#x irq=%#x fw=%#x\n",
+                  (unsigned)liveState->lastDiag.smmu_gfsr, (unsigned)liveState->lastDiag.cb0_fsr,
+                  (unsigned long long)liveState->lastDiag.cb0_far,
+                  (unsigned)liveState->lastDiag.gmu_gx_pwr_clk, (unsigned)liveState->lastDiag.gmu_ahb_fence,
+                  (unsigned)liveState->lastDiag.rbbm_int_0_status, (unsigned)liveState->lastDiag.gmu_fw_init);
+            (void)a750OfflineLocked(true);
+        }
+    }
+    IOLockUnlock(liveLock);
+}
+
+int GiuliaGPU::liveMapBo(IOBufferMemoryDescriptor *mem, uint64_t aligned_size, uint64_t iova,
+                         uint32_t flags, uint32_t *epoch_out)
+{
+    if(epoch_out)
+        *epoch_out = 0u;
+    if(!mem || !liveLock || aligned_size == 0u || (aligned_size & 4095u) != 0u)
+        return GGU_ERR_INVAL;
+
+    IOLockLock(liveLock);
+    if(!isLiveOnline()) {
+        IOLockUnlock(liveLock);
+        return GGU_ERR_NOT_READY;
+    }
+
+    IOByteCount firstSpan = 0;
+    uint64_t firstPA = mem->getPhysicalSegment(0, &firstSpan, kIOMemoryMapperNone);
+    int rc;
+    if(firstSpan >= aligned_size) {
+        rc = gg_a750_live_cb0_map_contig(&liveState->ringOps, &liveState->cb0,
+                                         iova, firstPA, aligned_size, flags);
+    } else {
+        uint32_t pages = (uint32_t)(aligned_size >> 12);
+        uint64_t *pas = (uint64_t *)IOMalloc((size_t)pages * sizeof(uint64_t));
+        if(!pas) {
+            IOLockUnlock(liveLock);
+            return GGU_ERR_NOMEM;
+        }
+        bool ok = true;
+        for(uint32_t p = 0u; p < pages; ++p) {
+            IOByteCount segSpan = 0;
+            uint64_t pa = mem->getPhysicalSegment((IOByteCount)p * 4096u, &segSpan, kIOMemoryMapperNone);
+            if(segSpan < 4096u || !gg_a750_pa_valid(pa)) {
+                ok = false;
+                break;
+            }
+            pas[p] = pa;
+        }
+        rc = ok ? gg_a750_live_cb0_map_pages(&liveState->ringOps, &liveState->cb0,
+                                             iova, pas, pages, flags) : GGU_ERR_NOMEM;
+        IOFree(pas, (size_t)pages * sizeof(uint64_t));
+    }
+
+    if(rc == GGU_OK && epoch_out)
+        *epoch_out = liveState->epoch;
+    IOLockUnlock(liveLock);
+    return rc;
+}
+
+void GiuliaGPU::liveUnmapBo(uint64_t iova, uint64_t aligned_size, uint32_t mapped_epoch)
+{
+    if(!liveLock || mapped_epoch == 0u || aligned_size == 0u)
+        return;
+    IOLockLock(liveLock);
+    if(liveState && liveState->online && liveState->epoch == mapped_epoch)
+        (void)gg_a750_live_cb0_unmap(&liveState->ringOps, &liveState->cb0, iova, aligned_size);
+    IOLockUnlock(liveLock);
+}
+
+int GiuliaGPU::liveDispatchRing(struct ggu_context *ctx, uint32_t selector,
+                                const void *in_buf, size_t in_len,
+                                void *out_buf, size_t out_cap, size_t *out_used)
+{
+    if(!out_used)
+        return GGU_ERR_INVAL;
+    *out_used = 0u;
+    if(!liveLock)
+        return GGU_ERR_NOT_READY;
+
+    struct ggu_device_info dev;
+    ggu_device_info_init_a750v2(&dev);
+    dev.va_start = GG_A750_LIVE_VA_START;
+    dev.va_size = GG_A750_LIVE_VA_SIZE;
+
+    if(selector == GGU_SEL_WAIT_FENCE && in_buf && in_len == sizeof(struct ggu_wait_fence_req) &&
+       out_buf && out_cap == sizeof(struct ggu_wait_fence_rsp)) {
+        struct ggu_wait_fence_req req;
+        struct ggu_wait_fence_rsp rsp;
+        memcpy(&req, in_buf, sizeof(req));
+        memset(&rsp, 0, sizeof(rsp));
+
+        uint64_t remainingNs = req.timeout_ns;
+        uint32_t totalElapsedUs = 0u;
+        const uint64_t sliceNs = UINT64_C(50000000); /* 50ms lock slice so offline is never starved */
+        int rc = GGU_ERR_TIMEOUT;
+
+        for(;;) {
+            struct ggu_wait_fence_req sreq = req;
+            struct ggu_wait_fence_rsp srsp;
+            memset(&srsp, 0, sizeof(srsp));
+            if((req.flags & GGU_WAIT_FLAG_NONBLOCK) == 0u && remainingNs > sliceNs)
+                sreq.timeout_ns = sliceNs;
+            else
+                sreq.timeout_ns = remainingNs;
+
+            IOLockLock(liveLock);
+            if(!isLiveOnline()) {
+                IOLockUnlock(liveLock);
+                return GGU_ERR_NOT_READY;
+            }
+            struct ggu_ring_ops rops;
+            gg_a750_live_fill_ring_ops(&rops, &liveState->bridge);
+            size_t sliceUsed = 0u;
+            rc = ggu_uc_dispatch(&dev, &liveState->ring, &rops, ctx, NULL, NULL,
+                                 selector, &sreq, sizeof(sreq), &srsp, sizeof(srsp), &sliceUsed);
+            if(rc == GGU_ERR_FAULT) {
+                gmuFaulted = true;
+                hardwareReady = false;
+            }
+            IOLockUnlock(liveLock);
+
+            totalElapsedUs += srsp.elapsed_us;
+            rsp = srsp;
+            rsp.elapsed_us = totalElapsedUs;
+
+            if(rc != GGU_ERR_TIMEOUT || (req.flags & GGU_WAIT_FLAG_NONBLOCK) != 0u ||
+               remainingNs <= sliceNs)
+                break;
+            remainingNs -= sliceNs;
+        }
+
+        if(rc == GGU_OK)
+            gmuProbeBarrier();
+        if(rc == GGU_OK || rc == GGU_ERR_TIMEOUT || rc == GGU_ERR_FAULT) {
+            memcpy(out_buf, &rsp, sizeof(rsp));
+            *out_used = sizeof(rsp);
+        }
+        return rc;
+    }
+
+    IOLockLock(liveLock);
+    if(!isLiveOnline()) {
+        IOLockUnlock(liveLock);
+        return GGU_ERR_NOT_READY;
+    }
+    struct ggu_ring_ops rops;
+    gg_a750_live_fill_ring_ops(&rops, &liveState->bridge);
+    int rc = ggu_uc_dispatch(&dev, &liveState->ring, &rops, ctx, NULL, NULL,
+                             selector, in_buf, in_len, out_buf, out_cap, out_used);
+    if(rc == GGU_ERR_FAULT) {
+        gmuFaulted = true;
+        hardwareReady = false;
+    }
+    IOLockUnlock(liveLock);
+    return rc;
 }
 #endif

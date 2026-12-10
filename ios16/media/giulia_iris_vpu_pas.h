@@ -25,6 +25,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef UINT16_C
+#define UINT16_C(x) ((uint16_t)(x##U))
+#endif
+#ifndef UINT32_C
+#define UINT32_C(x) x##U
+#endif
+#ifndef UINT64_C
+#define UINT64_C(x) x##ULL
+#endif
+#ifndef UINT64_MAX
+#define UINT64_MAX (~(uint64_t)0)
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpadded"
@@ -172,14 +185,26 @@ extern "C" {
 #define GIVP_HFI_PORT_NONE              UINT32_C(0x00000000)
 #define GIVP_HFI_PAYLOAD_NONE           UINT32_C(0x00000000)
 #define GIVP_HFI_PAYLOAD_U32            UINT32_C(0x00000001)
+#define GIVP_HFI_PAYLOAD_STRING         UINT32_C(0x00000007)
 #define GIVP_HFI_HOST_FLAGS_NONE        UINT32_C(0x00000000)
 #define GIVP_HFI_HOST_FLAGS_INTR        UINT32_C(0x00000001)
 #define GIVP_HFI_HOST_FLAGS_RESPONSE    UINT32_C(0x00000002)
 #define GIVP_HFI_HOST_FLAGS_NON_DISCARD UINT32_C(0x00000004)
+#define GIVP_HFI_HOST_FLAGS_GET_PROP    UINT32_C(0x00000008)
 #define GIVP_HFI_FW_FLAGS_SUCCESS       UINT32_C(0x00000001)
 #define GIVP_HFI_FW_FLAGS_INFO          UINT32_C(0x00000002)
 #define GIVP_HFI_FW_FLAGS_SESS_ERROR    UINT32_C(0x00000004)
 #define GIVP_HFI_FW_FLAGS_SYS_ERROR     UINT32_C(0x00000008)
+#define GIVP_FW_VERSION_STR_MAX         UINT32_C(128)
+
+/* Verified stock Ace 5 (PKG110) GVFWPK1 digest pin (zero vendor bytes). */
+#define GIVP_STOCK_PACK_BYTES           UINT32_C(1331200)
+static const uint8_t givp_stock_pack_sha256[32] = {
+    0xfau, 0x56u, 0x23u, 0x06u, 0x1eu, 0x4au, 0x73u, 0x94u,
+    0xf9u, 0xdbu, 0xf7u, 0xabu, 0xd9u, 0x33u, 0x47u, 0x55u,
+    0x4fu, 0x18u, 0x2au, 0x8bu, 0x64u, 0x4du, 0x22u, 0x68u,
+    0x9bu, 0x0cu, 0x14u, 0xbbu, 0x9au, 0xb7u, 0x82u, 0xfau
+};
 
 /* SM8650 UBWC 4.0 HBB16 defaults (drivers/soc/qcom/ubwc_config.c). */
 #define GIVP_SM8650_UBWC_MAX_CHANNELS   UINT32_C(8)
@@ -402,6 +427,7 @@ struct givp_state {
     uint32_t mdt_allocated;
     uint32_t mem_setup_done;
     uint32_t auth_attempted;
+    uint32_t pas_auth_ok;
     uint32_t vpu_running;
     uint32_t quarantined;
     uint32_t rollback_attempted;
@@ -414,12 +440,14 @@ struct givp_state {
     uint32_t ctrl_status;
     uint32_t hfi_ready;
     uint32_t hfi_sys_init_ack;
+    uint32_t hfi_image_ver_ok;
     uint32_t hfi_pc_ready;
     uint32_t last_hfi_fw_flags;
     uint32_t last_hfi_pkt_type;
     uint32_t overlap_region_idx;
     int32_t backend_rc;
     uint32_t reserved_pad;
+    char fw_image_version[GIVP_FW_VERSION_STR_MAX];
 };
 
 /* ==========================================================================
@@ -1450,6 +1478,7 @@ static inline int givp_pas_boot(const struct givp_ops *ops,
         return rc;
     }
 
+    st->pas_auth_ok = 1u;
     st->vpu_running = 1u;
     st->phase = GIVP_PHASE_AUTH_RESET;
     st->result = GIVP_OK;
@@ -2112,6 +2141,136 @@ static inline int givp_hfi_sys_pc_prep(const struct givp_ops *ops,
     return GIVP_ERR_HFI_PC_PREP;
 }
 
+/* Query Iris v3.3 firmware build string via HFI_PROP_IMAGE_VERSION (0x03000001).
+ * Matches mainline `iris_hfi_gen2_packet_image_version()` wire framing. */
+static inline int givp_hfi_get_image_version(const struct givp_ops *ops,
+                                             struct givp_hfi_ring *ring,
+                                             struct givp_state *st,
+                                             uint32_t max_polls)
+{
+    uint8_t tx_buf[64];
+    uint8_t rx_buf[512];
+    uint32_t req_id;
+    uint32_t step;
+    uint32_t total;
+    uint32_t i;
+    int rc;
+
+    if (!givp_ops_valid(ops) || !ring || !ring->initialized || !st) {
+        return GIVP_ERR_ARG;
+    }
+    if (!st->hfi_sys_init_ack) {
+        return GIVP_ERR_STATE;
+    }
+    if (max_polls == 0u) {
+        max_polls = GIVP_DEFAULT_HFI_POLLS;
+    }
+
+    givp_memzero(tx_buf, sizeof(tx_buf));
+    req_id = ring->next_packet_id++;
+    step = givp_hfi_append_u32_pkt(
+        tx_buf, (uint32_t)sizeof(tx_buf), (uint32_t)sizeof(struct givp_hfi_header),
+        GIVP_HFI_PROP_IMAGE_VERSION,
+        GIVP_HFI_HOST_FLAGS_RESPONSE | GIVP_HFI_HOST_FLAGS_INTR | GIVP_HFI_HOST_FLAGS_GET_PROP,
+        GIVP_HFI_PAYLOAD_NONE, GIVP_HFI_PORT_NONE, req_id,
+        0u, 0u);
+    if (step == 0u) {
+        return GIVP_ERR_HFI_SYS_INIT;
+    }
+    total = (uint32_t)sizeof(struct givp_hfi_header) + step;
+    givp_wr32(tx_buf + 0, total);
+    givp_wr32(tx_buf + 4, 0u);
+    givp_wr32(tx_buf + 8, ring->next_header_id++);
+    givp_wr32(tx_buf + 28, 1u);
+
+    rc = givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, total, st);
+    if (rc != GIVP_OK) {
+        return rc;
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+
+    for (i = 0u; i < max_polls; ++i) {
+        uint32_t rx_bytes;
+        uint32_t intr_st;
+
+        intr_st = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_INTR_STATUS);
+        if ((intr_st & GIVP_WRAPPER_INTR_A2HWD_BIT) != 0u) {
+            return GIVP_ERR_HFI_SYS_INIT;
+        }
+        if ((intr_st & GIVP_WRAPPER_INTR_A2HCPU_BIT) != 0u) {
+            ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_A2HSOFTINTCLR,
+                              GIVP_A2HSOFTINTCLR_BIT);
+        }
+
+        rx_bytes = 0u;
+        rc = givp_hfi_queue_read(ops, ring, GIVP_HFI_QID_MSG,
+                                 rx_buf, (uint32_t)sizeof(rx_buf), &rx_bytes, st);
+        if (rc == GIVP_OK && rx_bytes >= (uint32_t)sizeof(struct givp_hfi_header)) {
+            uint32_t hdr_sz;
+            uint32_t hdr_pkts;
+            uint32_t p_off;
+            uint32_t p_idx;
+
+            hdr_sz   = givp_rd32(rx_buf + 0);
+            hdr_pkts = givp_rd32(rx_buf + 28);
+            p_off    = (uint32_t)sizeof(struct givp_hfi_header);
+            if (hdr_sz > rx_bytes) {
+                return GIVP_ERR_HFI_SYS_INIT;
+            }
+            for (p_idx = 0u; p_idx < hdr_pkts && p_off + 32u <= hdr_sz; ++p_idx) {
+                uint32_t p_sz;
+                uint32_t p_type;
+                uint32_t p_flags;
+
+                p_sz    = givp_rd32(rx_buf + p_off + 0);
+                p_type  = givp_rd32(rx_buf + p_off + 4);
+                p_flags = givp_rd32(rx_buf + p_off + 8);
+                st->last_hfi_pkt_type = p_type;
+                st->last_hfi_fw_flags = p_flags;
+                if (p_sz < 32u || p_sz > hdr_sz - p_off) {
+                    return GIVP_ERR_HFI_SYS_INIT;
+                }
+                if ((p_flags & GIVP_HFI_FW_FLAGS_SYS_ERROR) != 0u) {
+                    return GIVP_ERR_HFI_SYS_INIT;
+                }
+                if (p_type == GIVP_HFI_PROP_IMAGE_VERSION) {
+                    uint32_t pay_len;
+                    uint32_t out_n;
+                    uint32_t j;
+
+                    pay_len = p_sz - 32u;
+                    if (pay_len >= GIVP_FW_VERSION_STR_MAX) {
+                        pay_len = GIVP_FW_VERSION_STR_MAX - 1u;
+                    }
+                    givp_memzero(st->fw_image_version, sizeof(st->fw_image_version));
+                    out_n = 0u;
+                    for (j = 0u; j < pay_len; ++j) {
+                        uint8_t ch;
+                        ch = rx_buf[p_off + 32u + j];
+                        if (ch == 0u) {
+                            break;
+                        }
+                        if (ch >= 0x20u && ch <= 0x7eu) {
+                            st->fw_image_version[out_n++] = (char)ch;
+                        } else {
+                            st->fw_image_version[out_n++] = '_';
+                        }
+                    }
+                    st->fw_image_version[out_n] = '\0';
+                    st->hfi_image_ver_ok = 1u;
+                    return GIVP_OK;
+                }
+                p_off += p_sz;
+            }
+        }
+        if (ops->delay_us(ops->cookie, GIVP_POLL_DELAY_US) != 0) {
+            return GIVP_ERR_HFI_SYS_INIT;
+        }
+    }
+
+    return GIVP_ERR_HFI_SYS_INIT;
+}
+
 /* Complete end-to-end Iris v3.3 bring-up with automatic PAS_SHUTDOWN(9) rollback
  * if queue setup, firmware boot, or HFI_CMD_INIT fails. */
 static inline int givp_cold_boot_and_init(const struct givp_ops *ops,
@@ -2291,6 +2450,8 @@ static inline size_t giulia_iris_vpu_format_status(const struct givp_state *st,
     givp_fmt_str(buf, cap, &pos, givp_result_name(st->result));
     givp_fmt_str(buf, cap, &pos, " pas9=");
     givp_fmt_u64(buf, cap, &pos, (uint64_t)st->pas_supported);
+    givp_fmt_str(buf, cap, &pos, " auth=");
+    givp_fmt_u64(buf, cap, &pos, (uint64_t)st->pas_auth_ok);
     givp_fmt_str(buf, cap, &pos, " hw=");
     givp_fmt_hex32(buf, cap, &pos, st->wrapper_hw_version);
     givp_fmt_str(buf, cap, &pos, " tz=");
@@ -2315,6 +2476,8 @@ static inline size_t giulia_iris_vpu_format_status(const struct givp_state *st,
     givp_fmt_u64(buf, cap, &pos, (uint64_t)st->rollback_ok);
     givp_fmt_str(buf, cap, &pos, " q=");
     givp_fmt_u64(buf, cap, &pos, (uint64_t)st->quarantined);
+    givp_fmt_str(buf, cap, &pos, " imgver=");
+    givp_fmt_str(buf, cap, &pos, (st->fw_image_version[0] != '\0') ? st->fw_image_version : "-");
     buf[pos] = '\0';
     return pos;
 }

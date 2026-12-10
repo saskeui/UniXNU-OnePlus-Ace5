@@ -10,8 +10,9 @@ enum { GGT_HFI_PIN=16, GGT_HFI_STATUS=32, GGT_HFI_QUERY=64,
     GGT_GMU_LOAD=512, GGT_GMU_START=1024, GGT_GMU_STATUS=2048,
     GGT_STACK=4096, GGT_SHARE=8192,
     GGT_CMDDB=16384, GGT_GMU_PROBE=32768, GGT_A750_START=65536, GGT_A750_RING=131072, GGT_A750_IB1=262144,
+    GGT_A750_ONLINE=524288, GGT_A750_OFFLINE=1048576,
     GGT_HFI_COMMANDS=GGT_HFI_PIN|GGT_HFI_STATUS|GGT_HFI_QUERY|GGT_HFI_POLL|GGT_HFI_LOG,
-    GGT_GMU_COMMANDS=GGT_GMU_LOAD|GGT_GMU_START|GGT_GMU_STATUS|GGT_GMU_PROBE|GGT_A750_START|GGT_A750_RING|GGT_A750_IB1,
+    GGT_GMU_COMMANDS=GGT_GMU_LOAD|GGT_GMU_START|GGT_GMU_STATUS|GGT_GMU_PROBE|GGT_A750_START|GGT_A750_RING|GGT_A750_IB1|GGT_A750_ONLINE|GGT_A750_OFFLINE,
     GGT_COMMANDS=GGT_STATUS|GGT_OBSERVE|GGT_HFI_COMMANDS|GGT_GMU_COMMANDS|GGT_STACK|GGT_SHARE|GGT_CMDDB };
 enum { GGT_UNAVAILABLE, GGT_PREPARING, GGT_READY, GGT_STOPPING, GGT_STOPPED, GGT_FAILED };
 struct gg_terminal_mailbox { unsigned requests, stage, mode; };
@@ -37,6 +38,8 @@ static inline unsigned gg_terminal_command(const char *command)
         gg_terminal_equal(command,"gpu.a750.start")?GGT_A750_START:
         gg_terminal_equal(command,"gpu.a750.ring")?GGT_A750_RING:
         gg_terminal_equal(command,"gpu.a750.ib1")?GGT_A750_IB1:
+        gg_terminal_equal(command,"gpu.a750.online")?GGT_A750_ONLINE:
+        gg_terminal_equal(command,"gpu.a750.offline")?GGT_A750_OFFLINE:
         gg_terminal_equal(command,"gpu.cmddb")?GGT_CMDDB:
         gg_terminal_equal(command,"gpu.stack")?GGT_STACK:
         gg_terminal_equal(command,"gpu.share")?GGT_SHARE:0;

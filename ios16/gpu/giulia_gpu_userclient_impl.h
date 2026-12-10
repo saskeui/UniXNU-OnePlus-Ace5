@@ -55,12 +55,20 @@ int GiuliaGPU::uabiValidateHwFenceEpoch(uint64_t epoch, uint32_t queue_index)
     return (p && p->epoch != 0u && p->epoch == epoch && queue_index < 2u) ? 1 : 0;
 }
 
+struct gg_uc_bo_slot {
+    IOBufferMemoryDescriptor *mem;
+    uint64_t iova;
+    uint64_t size;
+    uint32_t mappedEpoch;
+    uint32_t flags;
+};
+
 class GiuliaGPUUserClient : public IOUserClient {
     OSDeclareDefaultStructors(GiuliaGPUUserClient)
     GiuliaGPU *gpuProvider;
     IOLock *clientLock;
     struct ggu_context *uabiCtx;
-    IOBufferMemoryDescriptor **boBackings;
+    struct gg_uc_bo_slot *boSlots;
     uint32_t contextId;
     bool clientReady;
 
@@ -79,6 +87,9 @@ public:
     void stop(IOService *provider) override;
     IOReturn clientClose() override;
     void free() override;
+    using IOUserClient::clientMemoryForType;
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                 IOMemoryDescriptor **memory) override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *dispatch, OSObject *target,
                             void *reference) override;
@@ -90,15 +101,14 @@ int GiuliaGPUUserClient::boAllocBacking(void *cookie, uint64_t aligned_size, uin
                                         uint32_t flags, uint64_t *backing_id_out)
 {
     GiuliaGPUUserClient *self = static_cast<GiuliaGPUUserClient *>(cookie);
-    (void)iova;
-    if (!self || !self->boBackings || !backing_id_out)
+    if (!self || !self->boSlots || !self->gpuProvider || !backing_id_out)
         return GGU_ERR_INVAL;
     if (aligned_size == 0u || aligned_size > (uint64_t)GGU_UC_MAX_HOST_BO_BYTES)
         return GGU_ERR_OVERFLOW;
 
     uint32_t slot = GGU_MAX_BOS;
     for (uint32_t i = 0u; i < GGU_MAX_BOS; ++i) {
-        if (!self->boBackings[i]) {
+        if (!self->boSlots[i].mem) {
             slot = i;
             break;
         }
@@ -114,7 +124,7 @@ int GiuliaGPUUserClient::boAllocBacking(void *cookie, uint64_t aligned_size, uin
     IOByteCount span = 0;
     uint64_t pa = mem->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
     void *cpu = mem->getBytesNoCopy();
-    if (!gpuHostRangeValid(cpu, pa, span, (size_t)aligned_size)) {
+    if (!cpu || (pa & 4095u) != 0u || span < 4096u || pa >= (UINT64_C(1) << 36)) {
         OSSafeReleaseNULL(mem);
         return GGU_ERR_NOMEM;
     }
@@ -124,7 +134,20 @@ int GiuliaGPUUserClient::boAllocBacking(void *cookie, uint64_t aligned_size, uin
         return GGU_ERR_IO;
     }
 
-    self->boBackings[slot] = mem;
+    uint32_t mappedEpoch = 0u;
+    if (self->gpuProvider->isLiveOnline()) {
+        int mrc = self->gpuProvider->liveMapBo(mem, aligned_size, iova, flags, &mappedEpoch);
+        if (mrc != GGU_OK) {
+            OSSafeReleaseNULL(mem);
+            return mrc;
+        }
+    }
+
+    self->boSlots[slot].mem = mem;
+    self->boSlots[slot].iova = iova;
+    self->boSlots[slot].size = aligned_size;
+    self->boSlots[slot].mappedEpoch = mappedEpoch;
+    self->boSlots[slot].flags = flags;
     *backing_id_out = (uint64_t)(slot + 1u);
     return GGU_OK;
 }
@@ -135,11 +158,16 @@ void GiuliaGPUUserClient::boFreeBacking(void *cookie, uint64_t backing_id, uint6
     GiuliaGPUUserClient *self = static_cast<GiuliaGPUUserClient *>(cookie);
     (void)iova;
     (void)aligned_size;
-    if (!self || !self->boBackings)
+    if (!self || !self->boSlots)
         return;
     if (backing_id >= 1u && backing_id <= (uint64_t)GGU_MAX_BOS) {
         uint32_t slot = (uint32_t)(backing_id - 1u);
-        OSSafeReleaseNULL(self->boBackings[slot]);
+        if (self->gpuProvider && self->boSlots[slot].mappedEpoch != 0u)
+            self->gpuProvider->liveUnmapBo(self->boSlots[slot].iova,
+                                           self->boSlots[slot].size,
+                                           self->boSlots[slot].mappedEpoch);
+        OSSafeReleaseNULL(self->boSlots[slot].mem);
+        memset(&self->boSlots[slot], 0, sizeof(self->boSlots[slot]));
     }
 }
 
@@ -160,7 +188,7 @@ bool GiuliaGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt
     gpuProvider = NULL;
     clientLock = NULL;
     uabiCtx = NULL;
-    boBackings = NULL;
+    boSlots = NULL;
     contextId = 0u;
     clientReady = false;
     return type == 0 && IOUserClient::initWithTask(owningTask, securityID, type);
@@ -176,19 +204,20 @@ bool GiuliaGPUUserClient::start(IOService *provider)
 
     clientLock = IOLockAlloc();
     uabiCtx = (struct ggu_context *)IOMalloc(sizeof(*uabiCtx));
-    boBackings = (IOBufferMemoryDescriptor **)IOMalloc(sizeof(*boBackings) * GGU_MAX_BOS);
-    if (!clientLock || !uabiCtx || !boBackings) {
-        if (boBackings) { IOFree(boBackings, sizeof(*boBackings) * GGU_MAX_BOS); boBackings = NULL; }
+    boSlots = (struct gg_uc_bo_slot *)IOMalloc(sizeof(*boSlots) * GGU_MAX_BOS);
+    if (!clientLock || !uabiCtx || !boSlots) {
+        if (boSlots) { IOFree(boSlots, sizeof(*boSlots) * GGU_MAX_BOS); boSlots = NULL; }
         if (uabiCtx) { IOFree(uabiCtx, sizeof(*uabiCtx)); uabiCtx = NULL; }
         if (clientLock) { IOLockFree(clientLock); clientLock = NULL; }
         gpuProvider = NULL;
         return false;
     }
-    memset(boBackings, 0, sizeof(*boBackings) * GGU_MAX_BOS);
+    memset(boSlots, 0, sizeof(*boSlots) * GGU_MAX_BOS);
 
     contextId = gpuProvider->allocUserContextId();
-    if (ggu_ctx_init(uabiCtx, contextId, GGU_VA_START, GGU_VA_SIZE, GGU_PAGE_SIZE) != GGU_OK) {
-        IOFree(boBackings, sizeof(*boBackings) * GGU_MAX_BOS); boBackings = NULL;
+    if (ggu_ctx_init(uabiCtx, contextId, GG_A750_LIVE_VA_START,
+                     GG_A750_LIVE_VA_SIZE, GGU_PAGE_SIZE) != GGU_OK) {
+        IOFree(boSlots, sizeof(*boSlots) * GGU_MAX_BOS); boSlots = NULL;
         IOFree(uabiCtx, sizeof(*uabiCtx)); uabiCtx = NULL;
         IOLockFree(clientLock); clientLock = NULL;
         gpuProvider = NULL;
@@ -196,8 +225,9 @@ bool GiuliaGPUUserClient::start(IOService *provider)
     }
 
     clientReady = true;
-    IOLog("GIULIA GPU UC: open ctx=%u hardware_ready=%u abi=%u\n",
-          (unsigned)contextId, (unsigned)gpuProvider->isHardwareReady(), (unsigned)GGU_ABI_VERSION);
+    IOLog("GIULIA GPU UC: open ctx=%u hardware_ready=%u live=%u abi=%u\n",
+          (unsigned)contextId, (unsigned)gpuProvider->isHardwareReady(),
+          (unsigned)gpuProvider->isLiveOnline(), (unsigned)GGU_ABI_VERSION);
     return true;
 }
 
@@ -214,9 +244,13 @@ void GiuliaGPUUserClient::teardownClient()
             IOLog("GIULIA GPU UC: close ctx=%u reclaimed_bos=%u\n",
                   (unsigned)contextId, (unsigned)reclaimed);
     }
-    if (boBackings) {
-        for (uint32_t i = 0u; i < GGU_MAX_BOS; ++i)
-            OSSafeReleaseNULL(boBackings[i]);
+    if (boSlots) {
+        for (uint32_t i = 0u; i < GGU_MAX_BOS; ++i) {
+            if (gpuProvider && boSlots[i].mappedEpoch != 0u)
+                gpuProvider->liveUnmapBo(boSlots[i].iova, boSlots[i].size, boSlots[i].mappedEpoch);
+            OSSafeReleaseNULL(boSlots[i].mem);
+            memset(&boSlots[i], 0, sizeof(boSlots[i]));
+        }
     }
     clientReady = false;
     IOLockUnlock(clientLock);
@@ -239,9 +273,9 @@ void GiuliaGPUUserClient::stop(IOService *provider)
 void GiuliaGPUUserClient::free()
 {
     teardownClient();
-    if (boBackings) {
-        IOFree(boBackings, sizeof(*boBackings) * GGU_MAX_BOS);
-        boBackings = NULL;
+    if (boSlots) {
+        IOFree(boSlots, sizeof(*boSlots) * GGU_MAX_BOS);
+        boSlots = NULL;
     }
     if (uabiCtx) {
         IOFree(uabiCtx, sizeof(*uabiCtx));
@@ -253,6 +287,42 @@ void GiuliaGPUUserClient::free()
     }
     gpuProvider = NULL;
     IOUserClient::free();
+}
+
+/* Keyed by BO handle (type == bo_handle) so iOS 16 userspace can call
+ * IOConnectMapMemory64(connect, bo_handle, mach_task_self(), &addr, &size, kIOMapAnywhere)
+ * to write real PM4 IB1 commands and read back GPU-written scratch BO results. */
+IOReturn GiuliaGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                                  IOMemoryDescriptor **memory)
+{
+    if (!memory)
+        return kIOReturnBadArgument;
+    *memory = NULL;
+    if (!clientLock)
+        return kIOReturnNotReady;
+
+    IOLockLock(clientLock);
+    if (!clientReady || !uabiCtx || !boSlots) {
+        IOLockUnlock(clientLock);
+        return kIOReturnNotReady;
+    }
+    const struct ggu_bo *bo = ggu_ctx_find_bo_const(uabiCtx, (uint32_t)type);
+    if (!bo || bo->backing_id < 1u || bo->backing_id > (uint64_t)GGU_MAX_BOS) {
+        IOLockUnlock(clientLock);
+        return kIOReturnNotFound;
+    }
+    uint32_t slot = (uint32_t)(bo->backing_id - 1u);
+    IOBufferMemoryDescriptor *mem = boSlots[slot].mem;
+    if (!mem) {
+        IOLockUnlock(clientLock);
+        return kIOReturnNotFound;
+    }
+    if (options)
+        *options = (bo->flags & GGU_BO_CACHED) ? 0u : (IOOptionBits)kIOMapWriteCombineCache;
+    mem->retain();
+    *memory = mem;
+    IOLockUnlock(clientLock);
+    return kIOReturnSuccess;
 }
 
 IOReturn GiuliaGPUUserClient::dispatchLocked(uint32_t selector, IOExternalMethodArguments *args)
@@ -308,6 +378,11 @@ IOReturn GiuliaGPUUserClient::dispatchLocked(uint32_t selector, IOExternalMethod
 
     struct ggu_device_info dev;
     ggu_device_info_init_a750v2(&dev);
+    bool liveOnline = gpuProvider->isLiveOnline();
+    if (liveOnline) {
+        dev.va_start = GG_A750_LIVE_VA_START;
+        dev.va_size = GG_A750_LIVE_VA_SIZE;
+    }
 
     struct ggu_ring_state paramRing;
     ggu_zero_mem(&paramRing, sizeof(paramRing));
@@ -321,14 +396,41 @@ IOReturn GiuliaGPUUserClient::dispatchLocked(uint32_t selector, IOExternalMethod
     struct ggu_bo_ops boOps = { this, boAllocBacking, boFreeBacking };
     struct ggu_syncobj_ops sops = { gpuProvider, validateHwFenceCb };
 
-    /* GET_PARAM reads live hardwareReady status safely anytime; SUBMIT_IB and
-     * WAIT_FENCE stay gated until a persistent RB0 ring is bound (NULL ring ->
-     * clean GGU_ERR_NOT_READY / kIOReturnNotReady, zero unmapped MMIO). */
-    struct ggu_ring_state *dispatchRing = (selector == GGU_SEL_GET_PARAM) ? &paramRing : NULL;
     size_t outUsed = 0u;
-    int rc = ggu_uc_dispatch(&dev, dispatchRing, &rops, uabiCtx, &boOps, &sops,
+    int rc;
+    if ((selector == GGU_SEL_SUBMIT_IB || selector == GGU_SEL_WAIT_FENCE) && liveOnline) {
+        /* Publish userspace-written IB1 BO pages to RAM before ringing CP_RB_WPTR
+         * so Adreno 750v2 SQE observes every dword written via IOConnectMapMemory64. */
+        if (selector == GGU_SEL_SUBMIT_IB && inLen == sizeof(struct ggu_submit_ib_req) && boSlots) {
+            uint32_t curEpoch = gpuProvider->liveEpoch();
+            for (uint32_t s = 0u; s < GGU_MAX_BOS; ++s) {
+                if (!boSlots[s].mem)
+                    continue;
+                /* Late-map any client BO allocated prior to gpu.a750.online */
+                if (boSlots[s].mappedEpoch != curEpoch) {
+                    uint32_t ep = 0u;
+                    int mrc = gpuProvider->liveMapBo(boSlots[s].mem, boSlots[s].size,
+                                                     boSlots[s].iova, boSlots[s].flags, &ep);
+                    if (mrc != GGU_OK)
+                        return gguStatusToIOReturn(mrc);
+                    boSlots[s].mappedEpoch = ep;
+                }
+                void *cpu = boSlots[s].mem->getBytesNoCopy();
+                if (cpu && !giulia_gpu_cache_publish(cpu, (size_t)boSlots[s].size))
+                    return kIOReturnIOError;
+            }
+        }
+        rc = gpuProvider->liveDispatchRing(uabiCtx, selector,
+                                           inLen ? inBuf : NULL, inLen,
+                                           outCap ? outBuf : NULL, outCap, &outUsed);
+    } else {
+        /* GET_PARAM reads live hardwareReady status safely anytime; SUBMIT_IB and
+         * WAIT_FENCE return GGU_ERR_NOT_READY / kIOReturnNotReady while offline. */
+        struct ggu_ring_state *dispatchRing = (selector == GGU_SEL_GET_PARAM) ? &paramRing : NULL;
+        rc = ggu_uc_dispatch(&dev, dispatchRing, &rops, uabiCtx, &boOps, &sops,
                              selector, inLen ? inBuf : NULL, inLen,
                              outCap ? outBuf : NULL, outCap, &outUsed);
+    }
 
     if (outUsed > 0u) {
         if (outUsed > outCap)
