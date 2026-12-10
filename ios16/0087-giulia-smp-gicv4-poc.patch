@@ -117,8 +117,8 @@ index 64db235..503f259 100644
  			break;
  		}
 +
-+		/* GICv4 redistributors set VLPIS (bit 1) and use 256 KiB stride (2 * GICR_PE_SIZE). */
-+		offset += (gicr_typer & (1ULL << 1)) ? (2 * GICR_PE_SIZE) : GICR_PE_SIZE;
++		/* SM8650 redistributor-stride is 0x40000 (256 KiB); Gunyah EL2 masks GICR_TYPER.VLPIS=0. */
++		offset += 2 * GICR_PE_SIZE;
  	}
  
  	panic("%s: cannot find GICR base for core %u", __func__, ml_get_cpu_number(phys_id));
