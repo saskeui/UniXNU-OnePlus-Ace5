@@ -641,6 +641,8 @@ static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
                 offset == GMSP_VIDEOCC_MVS0_CFG_RCGR ||
                 offset == GMSP_VIDEOCC_MVS0C_GDSCR ||
                 offset == GMSP_VIDEOCC_MVS0C_CBCR ||
+                offset == GMSP_VIDEOCC_MVS0_GDSCR ||
+                offset == GMSP_VIDEOCC_MVS0_CBCR ||
                 offset == GMSP_VIDEOCC_AHB_CBCR ||
                 offset == GMSP_VIDEOCC_XO_CBCR) ? 1 : 0;
     }
@@ -1366,7 +1368,7 @@ static void giulia_platform_vpu_start_run(void)
     if (ctx->sfr_mem) {
         IOByteCount sfrSpan = 0u;
         sfrPa = (uint64_t)ctx->sfr_mem->getPhysicalSegment(0u, &sfrSpan, kIOMemoryMapperNone);
-        sfrVa = (sfrSpan >= 0x1000u) ? (uint8_t *)ctx->sfr_mem->getBytesNoCopy() : NULL;
+        sfrVa = (sfrSpan >= 0x2000u) ? (uint8_t *)ctx->sfr_mem->getBytesNoCopy() : NULL;
     }
     if (ctx->smmu_tbl_mem) {
         IOByteCount tblSpan = 0u;
@@ -1398,17 +1400,21 @@ static void giulia_platform_vpu_start_run(void)
         smmuSpec.qtbl_iova  = GIVP_SMMU_HFI_QTBL_IOVA;
         smmuSpec.qtbl_bytes = (uint32_t)slabAlloc;
         smmuSpec.sfr_iova   = GIVP_SMMU_HFI_SFR_IOVA;
-        smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES;
+        /* Page 0 = 4 KiB SFR (0x25820000), Page 1 = 4 KiB HFI_MMAP_ADDR v1 (0x25821000). */
+        smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES;
         smmuSpec.sid        = GIVP_SMMU_NONSEC_SID;
         smmuSpec.use_wb_pte = 0u; /* Normal-NC matches kIOMapWriteCombineCache */
         smmuRc = givp_smmu_attach(&smmuIo, &smmuSpec, tblVa, &ctx->smmu);
         if (smmuRc == GIVP_SMMU_OK) {
             ring.qtbl_va     = hfiVa;
             ring.sfr_va      = sfrVa;
+            ring.mmap_va     = sfrVa + GIVP_HFI_SFR_BYTES;
             ring.qtbl_phys   = hfiPa;
             ring.sfr_phys    = sfrPa;
+            ring.mmap_phys   = sfrPa + (uint64_t)GIVP_HFI_SFR_BYTES;
             ring.qtbl_iova   = GIVP_SMMU_HFI_QTBL_IOVA;
             ring.sfr_iova    = GIVP_SMMU_HFI_SFR_IOVA;
+            ring.mmap_iova   = GIVP_SMMU_HFI_MMAP_IOVA;
             ring.queue_bytes = qBytes;
             smmuOk = 1;
         }
@@ -1429,9 +1435,13 @@ static void giulia_platform_vpu_start_run(void)
         giulia_vpu_live_mmio_write32
     };
 
+    /* Apply SM8650 Iris v3.3 controller preset registers before PAS auth & reset. */
+    givp_iris33_apply_presets(&vpuOps);
+
     /* Phase 1: Always execute PAS 9 cold-boot & TrustZone authentication, even if
      * apps_smmu attach is unavailable, so live silicon independently verifies PAS 9. */
     int bootRc = GIVP_ERR_STATE;
+    int cpRc = -1;
     int hfiRc = -1;
     int imgRc = -1;
     int pcRc = -1;
@@ -1445,6 +1455,12 @@ static void giulia_platform_vpu_start_run(void)
     bootRc = givp_pas_boot(&vpuOps, &platformVpuLastState,
         fw.pack, fw.bytes, givp_stock_pack_sha256, &pol);
     if (bootRc == GIVP_OK) {
+        /* Program SM8650 TZ Content Protection boundaries (QCOM_SCM_MP_VIDEO_VAR)
+         * immediately after PAS_AUTH_AND_RESET(9) and before boot_firmware. */
+        cpRc = givp_scm_mem_protect_video_var(&vpuOps, &platformVpuLastState,
+            GIVP_CP_START_SM8650, GIVP_CP_SIZE_SM8650,
+            GIVP_CP_NONPIXEL_START_SM8650, GIVP_CP_NONPIXEL_SIZE_SM8650);
+
         platformVpuLastState.wrapper_hw_version =
             giulia_vpu_live_mmio_read32(ctx, GIVP_REG_WRAPPER_HW_VERSION);
         platformVpuLastState.ctrl_status =
@@ -1518,21 +1534,27 @@ static void giulia_platform_vpu_start_run(void)
     if (giulia_iris_vpu_format_status(&platformVpuLastState, line, sizeof(line)) > 0u) {
         IOLog("%s\n", line);
     }
-    IOLog("GIULIA VPU: start_detail boot_rc=%d hfi_rc=%d img_rc=%d pc_rc=%d sd_rc=%d smmu_ok=%d smmu_rc=%d cb=%u slot=%u pas_step=%u mdt_pa=0x%llx hfi_pa=0x%llx sfr_pa=0x%llx qtbl_iova=0x%x sfr_iova=0x%x hfi_peak=%u/%u/%u sec_rc=0x%llx x=0x%llx,0x%llx,0x%llx,0x%llx wr(gcc=%u,vcc=%u,smmu=%u) restored=%u/%u\n",
-        bootRc, hfiRc, imgRc, pcRc, sdRc, smmuOk, smmuRc,
+    IOLog("GIULIA VPU: start_detail boot_rc=%d cp_rc=%d hfi_rc=%d img_rc=%d pc_rc=%d sd_rc=%d smmu=%d/%d cb=%u slot=%u step=%u mvs0=%u/%u peak=%u/%u/%u restored=%u/%u\n",
+        bootRc, cpRc, hfiRc, imgRc, pcRc, sdRc, smmuOk, smmuRc,
         (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot,
         (unsigned)platformVpuLastState.pas_step,
+        (unsigned)ctx->pwr.mvs0_gdsc_on, (unsigned)ctx->pwr.mvs0_clk_on,
+        (unsigned)hfiPeakReady, (unsigned)hfiPeakInit, (unsigned)hfiPeakPc,
+        (unsigned)(ctx->pwr.restore_failed ? 0u : 1u), smmuRestored);
+    IOLog("GIULIA VPU: boot_detail pa(mdt=0x%llx,hfi=0x%llx,sfr=0x%llx) iova=0x%x/0x%x/0x%x ctrl_pre=0x%x ci=0x%x uc_rb=0x%x/0x%x cp_x=0x%llx,0x%llx x=0x%llx,0x%llx wr=%u/%u/%u\n",
         (unsigned long long)ctx->last_mdt_pa,
         (unsigned long long)hfiPa, (unsigned long long)sfrPa,
-        (unsigned)ring.qtbl_iova, (unsigned)ring.sfr_iova,
-        (unsigned)hfiPeakReady, (unsigned)hfiPeakInit, (unsigned)hfiPeakPc,
-        (unsigned long long)platformVpuLastState.last_secure_result,
+        (unsigned)ring.qtbl_iova, (unsigned)ring.sfr_iova, (unsigned)ring.mmap_iova,
+        (unsigned)platformVpuLastState.ctrl_before_init,
+        (unsigned)platformVpuLastState.ctrl_init_rb,
+        (unsigned)platformVpuLastState.uc_addr_rb,
+        (unsigned)platformVpuLastState.uc_size_rb,
+        (unsigned long long)platformVpuLastState.cp_scm_x[0],
+        (unsigned long long)platformVpuLastState.cp_scm_x[1],
         (unsigned long long)scmX[0], (unsigned long long)scmX[1],
-        (unsigned long long)scmX[2], (unsigned long long)scmX[3],
         (unsigned)ctx->pwr.writes_gcc, (unsigned)ctx->pwr.writes_videocc,
-        (unsigned)ctx->smmu.smmu_writes,
-        (unsigned)(ctx->pwr.restore_failed ? 0u : 1u), smmuRestored);
-    IOLog("GIULIA VPU: smmu_detail idr=0x%x/0x%x/0x%x old_smr=0x%x old_s2cr=0x%x fsr=0x%x->0x%x far=0x%llx fsynr=0x%x/0x%x chk=0x%x:0x%x!=0x%x sfr=%s quar=%u/%u\n",
+        (unsigned)ctx->smmu.smmu_writes);
+    IOLog("GIULIA VPU: smmu_detail idr=0x%x/0x%x/0x%x old=0x%x/0x%x fsr=0x%x->0x%x far=0x%llx fsynr=0x%x/0x%x chk=0x%x:0x%x/0x%x sfr=%s quar=%u/%u\n",
         (unsigned)ctx->smmu.idr0, (unsigned)ctx->smmu.idr1, (unsigned)ctx->smmu.idr2,
         (unsigned)ctx->smmu.old_smr, (unsigned)ctx->smmu.old_s2cr,
         (unsigned)ctx->smmu.fault_fsr_init, (unsigned)ctx->smmu.fault_fsr,

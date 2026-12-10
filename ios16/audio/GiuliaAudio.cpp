@@ -536,6 +536,10 @@ class GiuliaAudio : public IOService {
     IOMemoryMap *adspHwlMap;
     struct gaap_kernel_qmp_ctx adspQmpCtx;
     struct gaap_kernel_amp_ctx adspAmpCtx;
+    IOMemoryDescriptor *adspI2sPinDesc[4];
+    IOMemoryMap *adspI2sPinMap[4];
+    uint32_t adspI2sOrigCfg[4];
+    bool adspI2sPinsActive;
     uint64_t qmpEpoch;
     bool adspIpccBrokerClaimed;
 #endif
@@ -574,6 +578,7 @@ class GiuliaAudio : public IOService {
     static int adspToneDmaClean(void *,const void *,size_t);
     static int adspToneAmpOpen(void *);
     static int adspToneAmpClose(void *);
+    static int adspToneI2sPinsSet(void *,unsigned);
     static int adspToneAmpRead16(void *,uint8_t,uint8_t,uint16_t *);
     static int adspToneAmpWrite16(void *,uint8_t,uint8_t,uint16_t);
     static int adspToneAmpSetReset(void *,unsigned,unsigned);
@@ -600,6 +605,8 @@ bool GiuliaAudio::init(OSDictionary *d)
     adspHwlDesc=NULL;adspHwlMap=NULL;
     bzero(&adspQmpCtx,sizeof(adspQmpCtx));
     bzero(&adspAmpCtx,sizeof(adspAmpCtx));
+    for(unsigned i=0u;i<4u;i++){adspI2sPinDesc[i]=NULL;adspI2sPinMap[i]=NULL;adspI2sOrigCfg[i]=0u;}
+    adspI2sPinsActive=false;
     qmpEpoch=1ULL;adspIpccBrokerClaimed=false;
 #endif
     stopping=workerRunning=pinned=terminalOwner=firmwareVerified=false;
@@ -1114,6 +1121,83 @@ int GiuliaAudio::adspToneAmpClose(void *cookie)
     return rc;
 }
 
+int GiuliaAudio::adspToneI2sPinsSet(void *cookie, unsigned active)
+{
+    /* Ace 5 (giulia / SM8650) Secondary MI2S TLMM GPIOs (pinctrl-sm8650.c &
+     * giulia-23851-audio-pineapple-overlay.dtsi):
+     *   121=i2s1_sck, 122=i2s1_data0, 123=i2s1_ws (func=1, 4mA, no-pull)
+     *   124=i2s1_data1 (func=1, 4mA, pull-down)
+     */
+    static const unsigned i2s_gpios[4] = { 121u, 122u, 123u, 124u };
+    GiuliaAudio *s = (GiuliaAudio *)cookie;
+    if (!s) {
+        return -1;
+    }
+    if (!active) {
+        for (unsigned i = 0u; i < 4u; i++) {
+            if (s->adspI2sPinsActive && s->adspI2sPinMap[i] &&
+                s->adspI2sPinMap[i]->getVirtualAddress() != 0) {
+                uintptr_t base = (uintptr_t)s->adspI2sPinMap[i]->getVirtualAddress();
+#if defined(__aarch64__)
+                gaap_aarch64_mmio_write32(base, GSIA9177_TLMM_CFG_OFF, s->adspI2sOrigCfg[i]);
+#else
+                *(volatile uint32_t *)(base + GSIA9177_TLMM_CFG_OFF) = s->adspI2sOrigCfg[i];
+#endif
+            }
+            OSSafeReleaseNULL(s->adspI2sPinMap[i]);
+            OSSafeReleaseNULL(s->adspI2sPinDesc[i]);
+            s->adspI2sOrigCfg[i] = 0u;
+        }
+        s->adspI2sPinsActive = false;
+        return 0;
+    }
+    if (s->adspI2sPinsActive) {
+        return 0;
+    }
+    for (unsigned i = 0u; i < 4u; i++) {
+        if (!gaap_gpio_allowed(i2s_gpios[i])) {
+            (void)adspToneI2sPinsSet(s, 0u);
+            return -1;
+        }
+        uint64_t pa = GSIA9177_TLMM_PHYS + (uint64_t)i2s_gpios[i] * (uint64_t)GSIA9177_TLMM_STRIDE;
+        s->adspI2sPinDesc[i] = IOMemoryDescriptor::withPhysicalAddress(
+            (IOPhysicalAddress)pa, (IOByteCount)GSIA9177_TLMM_STRIDE, kIODirectionInOut);
+        s->adspI2sPinMap[i] = s->adspI2sPinDesc[i] ?
+            s->adspI2sPinDesc[i]->map(kIOMapInhibitCache) : NULL;
+        if (!s->adspI2sPinMap[i] || s->adspI2sPinMap[i]->getVirtualAddress() == 0) {
+            (void)adspToneI2sPinsSet(s, 0u);
+            return -1;
+        }
+        uintptr_t base = (uintptr_t)s->adspI2sPinMap[i]->getVirtualAddress();
+        uint32_t orig = 0xffffffffu;
+#if defined(__aarch64__)
+        orig = gaap_aarch64_mmio_read32(base, GSIA9177_TLMM_CFG_OFF);
+#else
+        orig = *(const volatile uint32_t *)(base + GSIA9177_TLMM_CFG_OFF);
+#endif
+        if (orig == 0xffffffffu || gsia9177_pin_is_egpio_remote(orig)) {
+            (void)adspToneI2sPinsSet(s, 0u);
+            return -1;
+        }
+        s->adspI2sOrigCfg[i] = orig;
+    }
+    s->adspI2sPinsActive = true;
+    for (unsigned i = 0u; i < 4u; i++) {
+        uintptr_t base = (uintptr_t)s->adspI2sPinMap[i]->getVirtualAddress();
+        uint32_t pull = (i == 3u) ? 0x1u : 0x0u; /* pull-down on i2s1_data1 only */
+        uint32_t next = (s->adspI2sOrigCfg[i] & ~GSIA9177_TLMM_RST_CFG_MASK) |
+                        pull |
+                        (1u << GSIA9177_TLMM_FUNC_SHIFT) |
+                        (1u << GSIA9177_TLMM_DRV_SHIFT); /* func=1, 4mA */
+#if defined(__aarch64__)
+        gaap_aarch64_mmio_write32(base, GSIA9177_TLMM_CFG_OFF, next);
+#else
+        *(volatile uint32_t *)(base + GSIA9177_TLMM_CFG_OFF) = next;
+#endif
+    }
+    return 0;
+}
+
 int GiuliaAudio::adspToneAmpRead16(void *cookie, uint8_t addr7, uint8_t reg, uint16_t *val_out)
 {
     GiuliaAudio *s = (GiuliaAudio *)cookie;
@@ -1172,6 +1256,7 @@ struct gaap_tone_ops GiuliaAudio::adspToneOps()
     t.dma_clean = GiuliaAudio::adspToneDmaClean;
     t.amp_open = GiuliaAudio::adspToneAmpOpen;
     t.amp_close = GiuliaAudio::adspToneAmpClose;
+    t.i2s_pins_set = GiuliaAudio::adspToneI2sPinsSet;
     t.amp_io.cookie = this;
     t.amp_io.read_reg16 = GiuliaAudio::adspToneAmpRead16;
     t.amp_io.write_reg16 = GiuliaAudio::adspToneAmpWrite16;
@@ -1351,6 +1436,8 @@ void GiuliaAudio::runAdspTone()
     (void)gaap_play_tone(&ops,&tops,adspPas,&rep);
     if(giulia_audio_adsp_format_tone(&rep,line,sizeof(line))>0u)
         IOLog("%s\n",line);
+    if(giulia_audio_adsp_format_tone_diag(&rep,line,sizeof(line))>0u)
+        IOLog("%s\n",line);
     reportAdspStatus();
 #else
     IOLog("GIULIA AUDIO ADSP: tone unavailable in host shim writes=0\n");
@@ -1451,6 +1538,7 @@ void GiuliaAudio::free()
 {
 #if defined(KERNEL)
     if(!pinned) {
+        (void)adspToneI2sPinsSet(this,0u);
         OSSafeReleaseNULL(adspToneDmaMem);
         gaap_kernel_amp_unmap(&adspAmpCtx);
         OSSafeReleaseNULL(adspMetaMem[1]);

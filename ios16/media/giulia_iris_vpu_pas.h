@@ -99,6 +99,8 @@ extern "C" {
 #define GIVP_SMMU_TABLES_BYTES          UINT32_C(0x4000)
 #define GIVP_SMMU_HFI_QTBL_IOVA         UINT32_C(0x25800000)
 #define GIVP_SMMU_HFI_SFR_IOVA          UINT32_C(0x25820000)
+#define GIVP_SMMU_HFI_MMAP_IOVA         UINT32_C(0x25821000)
+#define GIVP_HFI_MMAP_BYTES             UINT32_C(4096)
 #define GIVP_SMMU_ASID_BASE             UINT32_C(0x5600)
 #define GIVP_SMMU_SMR_VALID_BIT         UINT32_C(0x80000000)
 #define GIVP_SMMU_S2CR_FAULT            UINT32_C(0x00020000)
@@ -132,11 +134,13 @@ extern "C" {
 #define GIVP_STEP_HFI_IMG_VER           UINT32_C(11)
 #define GIVP_STEP_HFI_PC_PREP           UINT32_C(12)
 #define GIVP_STEP_PAS_SHUTDOWN          UINT32_C(13)
+#define GIVP_STEP_CP_PROTECT            UINT32_C(14)
 
-/* SMC64 SiP PIL calls (Qualcomm SM8650 TZ). */
+/* SMC64 SiP PIL & MP calls (Qualcomm SM8650 TZ). */
 #define GIVP_SMC_INFO_AVAIL_FAST        UINT32_C(0xc2000601)
 #define GIVP_SMC_INFO_AVAIL_STD         UINT32_C(0x42000601)
 #define GIVP_SMC_PAS_BASE               UINT32_C(0x42000200)
+#define GIVP_SMC_MP_VIDEO_VAR           UINT32_C(0x42000c08) /* QCOM_SCM_SVC_MP(0xc)|MP_VIDEO_VAR(0x8) */
 #define GIVP_PAS_CMD_INIT_IMAGE         UINT32_C(1)
 #define GIVP_PAS_CMD_MEM_SETUP          UINT32_C(2)
 #define GIVP_PAS_CMD_AUTH_AND_RESET     UINT32_C(5)
@@ -144,7 +148,14 @@ extern "C" {
 #define GIVP_PAS_CMD_IS_SUPPORTED       UINT32_C(7)
 #define GIVP_SCM_INFO_INIT_IMAGE        UINT32_C(0x82) /* QCOM_SCM_ARGS(2, VAL, RW) */
 #define GIVP_SCM_INFO_MEM_SETUP         UINT32_C(3)
+#define GIVP_SCM_INFO_MP_VIDEO_VAR      UINT32_C(4) /* QCOM_SCM_ARGS(4, VAL, VAL, VAL, VAL) */
 #define GIVP_SCM_INFO_ONE_VAL           UINT32_C(1)
+
+/* SM8650 Iris v3.3 TZ Content Protection (CP) boundaries (firmware.c / iris_platform_vpu3x.c). */
+#define GIVP_CP_START_SM8650            UINT32_C(0x00000000)
+#define GIVP_CP_SIZE_SM8650             UINT32_C(0x25800000)
+#define GIVP_CP_NONPIXEL_START_SM8650   UINT32_C(0x01000000)
+#define GIVP_CP_NONPIXEL_SIZE_SM8650    UINT32_C(0x24800000)
 
 /* SM8650 Iris v3.3 MMIO offsets relative to 0x0aa00000 (msm_vidc_iris33.c). */
 #define GIVP_CPU_CS_BASE                UINT32_C(0x0a0000)
@@ -164,6 +175,7 @@ extern "C" {
 #define GIVP_REG_MMAP_ADDR              (GIVP_CPU_CS_BASE + UINT32_C(0x060))
 #define GIVP_REG_UC_REGION_ADDR         (GIVP_CPU_CS_BASE + UINT32_C(0x064))
 #define GIVP_REG_UC_REGION_SIZE         (GIVP_CPU_CS_BASE + UINT32_C(0x068))
+#define GIVP_REG_CPU_CS_PRESET_A013C    (GIVP_CPU_CS_BASE + UINT32_C(0x13c))
 #define GIVP_REG_CPU_CS_H2XSOFTINTEN    (GIVP_CPU_CS_BASE + UINT32_C(0x148))
 #define GIVP_REG_CPU_IC_SOFTINT         (GIVP_CPU_CS_BASE + UINT32_C(0x150))
 #define GIVP_REG_AHB_BRIDGE_SYNC_RESET  (GIVP_CPU_CS_BASE + UINT32_C(0x160))
@@ -203,6 +215,9 @@ extern "C" {
 #define GIVP_TZ_CPU_STATUS_WFI_BIT      UINT32_C(0x00000001)
 #define GIVP_X2RPMH_MASK_TENSILICA      UINT32_C(0x00000001)
 #define GIVP_X2RPMH_MASK_CORE_PWR_ON    UINT32_C(0x00000002)
+#define GIVP_CORE_BRIDGE_SW_RESET       UINT32_C(0x00000001)
+#define GIVP_CORE_BRIDGE_HW_RST_DIS     UINT32_C(0x00000002)
+#define GIVP_PRESET_A013C_VALUE         UINT32_C(0x00000099)
 
 /* HFIv2 queue and packet constants (iris_hfi_queue.h / iris_hfi_gen2_defines.h). */
 #define GIVP_HFI_QTBL_REGION_BYTES      UINT32_C(4096)
@@ -412,8 +427,10 @@ struct givp_hfi_packet_hdr {
 struct givp_hfi_ring {
     uint8_t *qtbl_va;       /* 4 KiB QTBL header + 3 * queue_bytes slab */
     uint8_t *sfr_va;        /* 4 KiB SFR diagnostic page (optional) */
+    uint8_t *mmap_va;       /* 4 KiB HFI_MMAP_ADDR v1 table page (optional) */
     uint64_t qtbl_phys;     /* Physical address of QTBL slab for disjoint check */
     uint64_t sfr_phys;      /* Physical address of SFR page (0 if omitted) */
+    uint64_t mmap_phys;     /* Physical address of MMAP page (0 if omitted) */
     uint32_t qtbl_iova;     /* 32-bit SMMU non_secure_cb IOVA of QTBL slab */
     uint32_t sfr_iova;      /* 32-bit SMMU IOVA of SFR page (0 if omitted) */
     uint32_t mmap_iova;     /* Optional Iris33 mmap buffer IOVA */
@@ -468,6 +485,7 @@ struct givp_state {
     uint64_t zeroed_bytes;
     uint64_t last_secure_result;
     uint64_t fail_scm_x[4];
+    uint64_t cp_scm_x[4];
     uint32_t phase;
     uint32_t result;
     uint32_t pas_supported;
@@ -496,6 +514,12 @@ struct givp_state {
     uint32_t overlap_region_idx;
     int32_t backend_rc;
     uint32_t pas_step;
+    uint32_t cp_protect_ok;
+    uint32_t cp_protect_rc;
+    uint32_t ctrl_before_init;
+    uint32_t uc_addr_rb;
+    uint32_t uc_size_rb;
+    uint32_t ctrl_init_rb;
     char fw_image_version[GIVP_FW_VERSION_STR_MAX];
 };
 
@@ -1126,9 +1150,9 @@ static inline int givp_scm_call_adapter(void *cookie, struct ggs_regs *regs)
     return ops->scm_call(ops->cookie, regs);
 }
 
-static inline int givp_scm_exchange(const struct givp_ops *ops, struct givp_state *st,
-                                    uint32_t fn, uint32_t info,
-                                    uint64_t a0, uint64_t a1, uint64_t a2)
+static inline int givp_scm_exchange4(const struct givp_ops *ops, struct givp_state *st,
+                                     uint32_t fn, uint32_t info,
+                                     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     struct ggs_ops transport;
     struct ggs_regs frame;
@@ -1145,6 +1169,7 @@ static inline int givp_scm_exchange(const struct givp_ops *ops, struct givp_stat
     frame.x[2] = a0;
     frame.x[3] = a1;
     frame.x[4] = a2;
+    frame.x[5] = a3;
 
     rc = ggs_exchange_frame(&transport, &st->scm, &frame);
     st->last_secure_result = st->scm.last_output.x[1];
@@ -1153,6 +1178,86 @@ static inline int givp_scm_exchange(const struct givp_ops *ops, struct givp_stat
         return GIVP_ERR_SCM_TRANSPORT;
     }
     return GIVP_OK;
+}
+
+static inline int givp_scm_exchange(const struct givp_ops *ops, struct givp_state *st,
+                                    uint32_t fn, uint32_t info,
+                                    uint64_t a0, uint64_t a1, uint64_t a2)
+{
+    return givp_scm_exchange4(ops, st, fn, info, a0, a1, a2, 0u);
+}
+
+/* Program SM8650 TrustZone VPU Content Protection (CP) boundaries via
+ * QCOM_SCM_MP_VIDEO_VAR (0x42000c08, 4 VAL args in x2..x5). Must be called
+ * after PAS_AUTH_AND_RESET(9) and before boot_firmware; without it, Iris v3.3
+ * firmware rejects UC_REGION_ADDR=0x25800000 with CTRL_STATUS=0x4
+ * (HFI_CTRL_ERROR_UC_REGION_NOT_SET). Matches OnePlus firmware.c:protect_cp_mem
+ * and mainline Linux iris_firmware.c:iris_fw_load. */
+static inline int givp_scm_mem_protect_video_var(const struct givp_ops *ops,
+                                                 struct givp_state *st,
+                                                 uint32_t cp_start,
+                                                 uint32_t cp_size,
+                                                 uint32_t cp_nonpixel_start,
+                                                 uint32_t cp_nonpixel_size)
+{
+    int rc;
+
+    if (!ops || !ops->scm_call || !ops->delay_us || !st) {
+        return GIVP_ERR_ARG;
+    }
+    if (st->quarantined || st->scm.quarantined) {
+        return GIVP_ERR_QUARANTINED;
+    }
+    st->pas_step = GIVP_STEP_CP_PROTECT;
+    rc = givp_scm_exchange4(ops, st,
+                            GIVP_SMC_MP_VIDEO_VAR,
+                            GIVP_SCM_INFO_MP_VIDEO_VAR,
+                            (uint64_t)cp_start,
+                            (uint64_t)cp_size,
+                            (uint64_t)cp_nonpixel_start,
+                            (uint64_t)cp_nonpixel_size);
+    st->cp_scm_x[0] = st->scm.last_output.x[0];
+    st->cp_scm_x[1] = st->scm.last_output.x[1];
+    st->cp_scm_x[2] = st->scm.last_output.x[2];
+    st->cp_scm_x[3] = st->scm.last_output.x[3];
+    if (rc != GIVP_OK) {
+        st->cp_protect_ok = 0u;
+        st->cp_protect_rc = (uint32_t)rc;
+        return rc;
+    }
+    if (st->last_secure_result != 0u) {
+        st->cp_protect_ok = 0u;
+        st->cp_protect_rc = GIVP_ERR_SCM_SECURE;
+        return GIVP_ERR_SCM_SECURE;
+    }
+    st->cp_protect_ok = 1u;
+    st->cp_protect_rc = GIVP_OK;
+    return GIVP_OK;
+}
+
+/* Apply SM8650 Iris v3.3 controller-domain preset registers proven in
+ * OnePlus pineapple_reg_preset_table & mainline iris_vpu_set_preset_registers. */
+static inline void givp_iris33_apply_presets(const struct givp_ops *ops)
+{
+    if (!ops || !ops->mmio_write32) {
+        return;
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_WRAPPER_CORE_CLK_CFG, UINT32_C(0));
+    ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_PRESET_A013C, GIVP_PRESET_A013C_VALUE);
+}
+
+/* Pulse SM8650 CPU_CS_AHB_BRIDGE_SYNC_RESET (0x0a0160: 3 -> 2 -> 0) after
+ * HFI_CTRL_READY, matching mainline iris_vpu_set_hwmode. */
+static inline void givp_iris33_pulse_ahb_bridge(const struct givp_ops *ops)
+{
+    if (!ops || !ops->mmio_write32) {
+        return;
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_AHB_BRIDGE_SYNC_RESET,
+                      GIVP_CORE_BRIDGE_SW_RESET | GIVP_CORE_BRIDGE_HW_RST_DIS);
+    ops->mmio_write32(ops->cookie, GIVP_REG_AHB_BRIDGE_SYNC_RESET,
+                      GIVP_CORE_BRIDGE_HW_RST_DIS);
+    ops->mmio_write32(ops->cookie, GIVP_REG_AHB_BRIDGE_SYNC_RESET, UINT32_C(0));
 }
 
 static inline int givp_ops_valid(const struct givp_ops *ops)
@@ -1611,6 +1716,9 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
     if (ring->sfr_va && ((ring->sfr_iova & (GIVP_PAGE_BYTES - 1u)) != 0u || ring->sfr_iova == 0u)) {
         return GIVP_ERR_HFI_QUEUE;
     }
+    if (ring->mmap_va && ((ring->mmap_iova & (GIVP_PAGE_BYTES - 1u)) != 0u || ring->mmap_iova == 0u)) {
+        return GIVP_ERR_HFI_QUEUE;
+    }
 
     slab_bytes = givp_hfi_total_slab_bytes(ring->queue_bytes);
     if ((uint64_t)ring->qtbl_iova + (uint64_t)slab_bytes > (uint64_t)GIVP_SMMU_NONSEC_IOVA_END) {
@@ -1627,6 +1735,13 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
     }
     if (ring->sfr_va && ring->sfr_phys != 0u) {
         rc = givp_check_phys_disjoint(ring->sfr_phys, (uint64_t)GIVP_HFI_SFR_BYTES,
+                                      0, 1, policy, &st->overlap_region_idx);
+        if (rc != GIVP_OK) {
+            return rc;
+        }
+    }
+    if (ring->mmap_va && ring->mmap_phys != 0u) {
+        rc = givp_check_phys_disjoint(ring->mmap_phys, (uint64_t)GIVP_HFI_MMAP_BYTES,
                                       0, 1, policy, &st->overlap_region_idx);
         if (rc != GIVP_OK) {
             return rc;
@@ -1684,6 +1799,19 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
         ++st->cache_clean_calls;
     }
 
+    if (ring->mmap_va) {
+        givp_memzero(ring->mmap_va, (size_t)GIVP_HFI_MMAP_BYTES);
+        /* HFI_MMAP_ADDR v1 payload header (OnePlus venus_hfi_queue.c:305). */
+        givp_wr32(ring->mmap_va, UINT32_C(1));
+        rc = ops->cache_clean(ops->cookie, ring->mmap_phys, ring->mmap_va,
+                              (size_t)GIVP_HFI_MMAP_BYTES);
+        if (rc != 0) {
+            st->backend_rc = (int32_t)rc;
+            return GIVP_ERR_CACHE_CLEAN;
+        }
+        ++st->cache_clean_calls;
+    }
+
     rc = ops->cache_clean(ops->cookie, ring->qtbl_phys, ring->qtbl_va, (size_t)slab_bytes);
     if (rc != 0) {
         st->backend_rc = (int32_t)rc;
@@ -1691,7 +1819,9 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
     }
     ++st->cache_clean_calls;
 
-    uc_sz = givp_align_up_u32(slab_bytes + (ring->sfr_va ? GIVP_HFI_SFR_BYTES : 0u),
+    uc_sz = givp_align_up_u32(slab_bytes
+                              + (ring->sfr_va ? GIVP_HFI_SFR_BYTES : 0u)
+                              + (ring->mmap_va ? GIVP_HFI_MMAP_BYTES : 0u),
                               UINT32_C(0x100000));
     ring->uc_region_size = uc_sz;
     ring->next_header_id = 1u;
@@ -1894,9 +2024,13 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
         max_polls = GIVP_DEFAULT_BOOT_POLLS;
     }
 
-    /* Snapshot wrapper hardware version and TZ CPU status before kicking HFI. */
+    /* Ensure controller-domain preset registers are applied before kicking HFI. */
+    givp_iris33_apply_presets(ops);
+
+    /* Snapshot wrapper hardware version, TZ CPU status, and pre-init CTRL_STATUS. */
     st->wrapper_hw_version = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_HW_VERSION);
     st->tz_cpu_status = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_TZ_CPU_STATUS);
+    st->ctrl_before_init = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_STATUS);
 
     /* Unmask A2H CPU and watchdog interrupts in wrapper. */
     mask_val = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_INTR_MASK);
@@ -1919,6 +2053,8 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
         ops->mmio_write32(ops->cookie, GIVP_REG_SFR_ADDR,
                           ring->sfr_iova | GIVP_HFI_VIDEO_ARCH_LX);
     }
+    st->uc_addr_rb = ops->mmio_read32(ops->cookie, GIVP_REG_UC_REGION_ADDR);
+    st->uc_size_rb = ops->mmio_read32(ops->cookie, GIVP_REG_UC_REGION_SIZE);
 
     /* Assert HFI_CTRL_INIT and poll CTRL_STATUS. */
     ops->mmio_write32(ops->cookie, GIVP_REG_CTRL_INIT, GIVP_CTRL_INIT_START);
@@ -1928,6 +2064,7 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
     for (i = 0u; i < max_polls; ++i) {
         status = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_STATUS);
         st->ctrl_status = status;
+        st->ctrl_init_rb = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_INIT);
         if ((status & GIVP_CTRL_STATUS_ERROR_MASK) != 0u) {
             return GIVP_ERR_HFI_BOOT_FATAL;
         }
@@ -1942,9 +2079,11 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
         return GIVP_ERR_HFI_BOOT_TMO;
     }
 
-    /* Enable Host->Xtensa software interrupt & unmask RPMh signaling. */
+    /* Enable Host->Xtensa software interrupt, unmask RPMh signaling, and
+     * synchronize AHB bridge (matching mainline iris_vpu_set_hwmode). */
     ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_H2XSOFTINTEN, GIVP_H2XSOFTINTEN_ENABLE);
     ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_X2RPMH, UINT32_C(0));
+    givp_iris33_pulse_ahb_bridge(ops);
     st->tz_cpu_status = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_TZ_CPU_STATUS);
     st->hfi_ready = 1u;
     st->phase = GIVP_PHASE_HFI_BOOTED;
@@ -2323,20 +2462,32 @@ static inline int givp_hfi_get_image_version(const struct givp_ops *ops,
                     uint32_t pay_len;
                     uint32_t out_n;
                     uint32_t j;
+                    uint32_t pending_sep;
 
+                    /* Qualcomm Iris firmware embeds leading/interior NUL bytes in
+                     * HFI_PROP_IMAGE_VERSION (OnePlus venus_hfi_response.c). Skip
+                     * leading/trailing NULs and collapse interior NULs to '/'. */
                     pay_len = p_sz - 32u;
                     if (pay_len >= GIVP_FW_VERSION_STR_MAX) {
                         pay_len = GIVP_FW_VERSION_STR_MAX - 1u;
                     }
                     givp_memzero(st->fw_image_version, sizeof(st->fw_image_version));
                     out_n = 0u;
-                    for (j = 0u; j < pay_len; ++j) {
+                    pending_sep = 0u;
+                    for (j = 0u; j < pay_len && out_n + 1u < GIVP_FW_VERSION_STR_MAX; ++j) {
                         uint8_t ch;
                         ch = rx_buf[p_off + 32u + j];
-                        if (ch == 0u) {
-                            break;
+                        if (ch == 0u || ch == (uint8_t)' ') {
+                            if (out_n > 0u) {
+                                pending_sep = 1u;
+                            }
+                            continue;
                         }
-                        if (ch >= 0x20u && ch <= 0x7eu) {
+                        if (pending_sep && out_n + 2u < GIVP_FW_VERSION_STR_MAX) {
+                            st->fw_image_version[out_n++] = '/';
+                        }
+                        pending_sep = 0u;
+                        if (ch >= 0x21u && ch <= 0x7eu) {
                             st->fw_image_version[out_n++] = (char)ch;
                         } else {
                             st->fw_image_version[out_n++] = '_';
@@ -2374,6 +2525,24 @@ static inline int givp_cold_boot_and_init(const struct givp_ops *ops,
     }
     rc = givp_pas_boot(ops, st, pack_data, pack_bytes, expected_pack_sha256, policy);
     if (rc != GIVP_OK) {
+        return rc;
+    }
+
+    rc = givp_scm_mem_protect_video_var(ops, st,
+                                        GIVP_CP_START_SM8650,
+                                        GIVP_CP_SIZE_SM8650,
+                                        GIVP_CP_NONPIXEL_START_SM8650,
+                                        GIVP_CP_NONPIXEL_SIZE_SM8650);
+    if (rc != GIVP_OK) {
+        uint64_t saved_sec;
+        saved_sec = st->last_secure_result;
+        givp_record_scm_failure(st);
+        (void)givp_pas_shutdown(ops, st);
+        if (saved_sec != 0u) {
+            st->last_secure_result = saved_sec;
+        }
+        st->phase = GIVP_PHASE_FAILED;
+        st->result = (uint32_t)rc;
         return rc;
     }
 

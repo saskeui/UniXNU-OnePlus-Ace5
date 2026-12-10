@@ -137,9 +137,9 @@ static void sim_2d_execute_ib1(struct sim_a750_2d *hw, const uint32_t *ib, uint3
                     assert(((src_sz >> 15) & 0x7fffu) == GG_A750_BLIT_HEIGHT);
                     assert(src_pitch == GG_A750_BLIT_PITCH_BYTES);
                     assert(hw->regs[GG_A750_R_GRAS_A2D_SRC_XMIN] == 0u &&
-                           hw->regs[GG_A750_R_GRAS_A2D_SRC_XMAX] == 63u &&
+                           hw->regs[GG_A750_R_GRAS_A2D_SRC_XMAX] == (63u << 8) &&
                            hw->regs[GG_A750_R_GRAS_A2D_SRC_YMIN] == 0u &&
-                           hw->regs[GG_A750_R_GRAS_A2D_SRC_YMAX] == 63u);
+                           hw->regs[GG_A750_R_GRAS_A2D_SRC_YMAX] == (63u << 8));
                     for (y = y0; y <= y1; ++y)
                         for (x = x0; x <= x1; ++x)
                             hw->ccu_staging[y * GG_A750_BLIT_WIDTH + x] =

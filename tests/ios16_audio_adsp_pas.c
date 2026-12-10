@@ -177,6 +177,13 @@ struct mock_adsp_hw {
     unsigned peer_extra_intent_batches;
     unsigned peer_drop_spf_queries;
     unsigned peer_open_sibling_channels;
+    unsigned peer_graph_started_seen;
+    unsigned peer_media_fmt_after_start;
+    unsigned peer_prm_req_seen;
+    unsigned peer_prm_rel_seen;
+    unsigned peer_extended_basic_rsp;
+    unsigned peer_emit_evt_accepted;
+    unsigned peer_bad_open_rsp_opcode;
 };
 
 static void hw_barrier(void *cookie)
@@ -422,11 +429,54 @@ static void hw_peer_handle_gpr_pkt(struct mock_adsp_hw *hw, const uint8_t *pkt, 
         hw_peer_enqueue_gpr_rsp(hw, rsp, GSPF_PKT_SHMEM_MAP_RSP_BYTES);
         return;
     }
+    if (op == GSPF_OP_PRM_REQ_HW_RSC || op == GSPF_OP_PRM_REL_HW_RSC) {
+        uint32_t rsp_op = (op == GSPF_OP_PRM_REQ_HW_RSC) ?
+            GSPF_OP_PRM_RSP_REQ_HW_RSC : GSPF_OP_PRM_RSP_REL_HW_RSC;
+        assert(dst_port == GSPF_PRM_PORT);
+        if (op == GSPF_OP_PRM_REQ_HW_RSC) {
+            assert(len == GSPF_PKT_PRM_CLK_REQ_BYTES);
+            assert(gspf_le32(pkt + 60u) == GSPF_CLK_ID_SEC_MI2S_IBIT);
+            assert(gspf_le32(pkt + 64u) == GSPF_SEC_MI2S_IBIT_3P072M);
+            assert(gspf_le32(pkt + 68u) == GSPF_CLK_ATTR_COUPLE_NO);
+            hw->peer_prm_req_seen++;
+        } else {
+            assert(len == GSPF_PKT_PRM_CLK_REL_BYTES);
+            assert(gspf_le32(pkt + 60u) == GSPF_CLK_ID_SEC_MI2S_IBIT);
+            hw->peer_prm_rel_seen++;
+        }
+        put32(rsp + 0u, (GSPF_PKT_PRM_RSP_BYTES << 8) | (6u << 4));
+        rsp[4] = 3u;
+        rsp[5] = 2u;
+        put32(rsp + 8u, GSPF_PRM_PORT);
+        put32(rsp + 12u, src_port);
+        put32(rsp + 16u, tok);
+        put32(rsp + 20u, rsp_op);
+        put32(rsp + 24u, GSPF_PID_PRM_AUDIO_HW_CLK);
+        put32(rsp + 28u, 0u);
+        hw_peer_enqueue_gpr_rsp(hw, rsp, GSPF_PKT_PRM_RSP_BYTES);
+        return;
+    }
     if (op == GSPF_OP_SHMEM_UNMAP) {
         assert(len == GSPF_PKT_SHMEM_UNMAP_BYTES);
         assert(gspf_le32(pkt + 24u) == hw->peer_mapped_handle);
         hw->peer_unmapped_seen++;
         if (hw->peer_drop_unmap_rsp) {
+            return;
+        }
+        if (hw->peer_extended_basic_rsp) {
+            put32(rsp + 0u, (36u << 8) | (7u << 4));
+            rsp[4] = 3u;
+            rsp[5] = 2u;
+            rsp[6] = 0x07u;
+            rsp[7] = 0x03u;
+            put32(rsp + 8u, 0u);
+            put32(rsp + 12u, src_port);
+            put32(rsp + 16u, 0u);
+            put32(rsp + 20u, GSPF_OP_BASIC_RSP);
+            put32(rsp + 24u, 0x11223344u);
+            put32(rsp + 28u, op);
+            put32(rsp + 32u, 0u);
+            hw_peer_enqueue_gpr_rsp(hw, rsp, 36u);
             return;
         }
         put32(rsp + 0u, (GSPF_PKT_BASIC_RSP_BYTES << 8) | (6u << 4));
@@ -445,11 +495,64 @@ static void hw_peer_handle_gpr_pkt(struct mock_adsp_hw *hw, const uint8_t *pkt, 
         op == GSPF_OP_GRAPH_PREPARE || op == GSPF_OP_GRAPH_START ||
         op == GSPF_OP_GRAPH_STOP || op == GSPF_OP_GRAPH_CLOSE ||
         op == GSPF_OP_WR_SHMEM_MEDIA_FMT) {
-        if (op == GSPF_OP_GRAPH_OPEN)       assert(len == GSPF_PKT_OPEN_BYTES);
+        if (op == GSPF_OP_GRAPH_OPEN) {
+            assert(len == GSPF_PKT_OPEN_BYTES);
+            if (hw->peer_bad_open_rsp_opcode) {
+                /* Inject unexpected opcode so unmatched diagnostic capture is tested. */
+                put32(rsp + 0u, (32u << 8) | (6u << 4));
+                rsp[4] = 3u;
+                rsp[5] = 2u;
+                put32(rsp + 8u, GSPF_APM_PORT);
+                put32(rsp + 12u, src_port);
+                put32(rsp + 16u, tok);
+                put32(rsp + 20u, 0x02009999u);
+                put32(rsp + 24u, op);
+                put32(rsp + 28u, 0x77u);
+                hw_peer_enqueue_gpr_rsp(hw, rsp, 32u);
+                return;
+            }
+        }
         if (op == GSPF_OP_SET_CFG)          assert(len == GSPF_PKT_SET_CFG_BYTES);
-        if (op == GSPF_OP_WR_SHMEM_MEDIA_FMT) assert(len == GSPF_PKT_SHMEM_MF_BYTES);
+        if (op == GSPF_OP_GRAPH_START)      hw->peer_graph_started_seen++;
+        if (op == GSPF_OP_WR_SHMEM_MEDIA_FMT) {
+            assert(len == GSPF_PKT_SHMEM_MF_BYTES);
+            /* Must arrive AFTER GRAPH_START per wr_sh_mem_ep_api.h:424! */
+            assert(hw->peer_graph_started_seen > 0u);
+            assert(pkt[24u + 18u] == GSPF_PCM_LSB_ALIGNED);
+            assert(pkt[24u + 19u] == GSPF_PCM_INTERLEAVED);
+            hw->peer_media_fmt_after_start++;
+        }
         if (op == GSPF_OP_GRAPH_STOP)       hw->peer_stopped_seen++;
         if (op == GSPF_OP_GRAPH_CLOSE)      hw->peer_closed_seen++;
+        if (hw->peer_emit_evt_accepted && op == GSPF_OP_GRAPH_OPEN) {
+            uint8_t acc[28];
+            memset(acc, 0, sizeof(acc));
+            put32(acc + 0u, (28u << 8) | (6u << 4));
+            acc[4] = 3u;
+            acc[5] = 2u;
+            put32(acc + 8u, dst_port);
+            put32(acc + 12u, src_port);
+            put32(acc + 16u, tok);
+            put32(acc + 20u, GSPF_OP_BASIC_EVT_ACCEPTED);
+            put32(acc + 24u, op);
+            hw_peer_enqueue_gpr_rsp(hw, acc, sizeof(acc));
+        }
+        if (hw->peer_extended_basic_rsp) {
+            put32(rsp + 0u, (36u << 8) | (7u << 4));
+            rsp[4] = 3u;
+            rsp[5] = 2u;
+            rsp[6] = 0x07u;
+            rsp[7] = 0x03u;
+            put32(rsp + 8u, 0u);
+            put32(rsp + 12u, src_port);
+            put32(rsp + 16u, 0u);
+            put32(rsp + 20u, GSPF_OP_BASIC_RSP);
+            put32(rsp + 24u, 0xaabbccddu);
+            put32(rsp + 28u, op);
+            put32(rsp + 32u, 0u);
+            hw_peer_enqueue_gpr_rsp(hw, rsp, 36u);
+            return;
+        }
         put32(rsp + 0u, (GSPF_PKT_BASIC_RSP_BYTES << 8) | (6u << 4));
         rsp[4] = 3u;
         rsp[5] = 2u;
@@ -1063,6 +1166,9 @@ struct mock_tone_dev {
     unsigned amp_reads;
     unsigned amp_writes;
     unsigned amp_reset_calls;
+    unsigned i2s_pins_enables;
+    unsigned i2s_pins_restores;
+    unsigned i2s_pins_active;
     int fail_amp_mute_writes;
 };
 
@@ -1098,6 +1204,19 @@ static int td_amp_open(void *c)
 static int td_amp_close(void *c)
 {
     ((struct mock_tone_dev *)c)->amp_closes++;
+    return 0;
+}
+
+static int td_i2s_pins_set(void *c, unsigned active)
+{
+    struct mock_tone_dev *d = (struct mock_tone_dev *)c;
+    if (active) {
+        d->i2s_pins_enables++;
+        d->i2s_pins_active = 1u;
+    } else {
+        d->i2s_pins_restores++;
+        d->i2s_pins_active = 0u;
+    }
     return 0;
 }
 
@@ -1166,6 +1285,7 @@ static struct gaap_tone_ops td_ops(struct mock_tone_dev *d)
     t.dma_clean = td_dma_clean;
     t.amp_open = td_amp_open;
     t.amp_close = td_amp_close;
+    t.i2s_pins_set = td_i2s_pins_set;
     t.amp_io.cookie = d;
     t.amp_io.read_reg16 = td_amp_read16;
     t.amp_io.write_reg16 = td_amp_write16;
@@ -1257,6 +1377,10 @@ static void test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback(void)
            tone_rep.dma_pinned == 0u);
     assert(tone_rep.frames_rendered == 72000u && tone_rep.bufs_submitted == 75u &&
            tone_rep.bufs_completed == 75u && hw.peer_wr_bufs_seen == 75u);
+    assert(hw.peer_media_fmt_after_start == 1u && hw.peer_prm_req_seen == 1u &&
+           hw.peer_prm_rel_seen == 1u && tone_rep.prm_clk_on == 1u && tone_rep.i2s_pins_on == 1u);
+    assert(td.i2s_pins_enables == 1u && td.i2s_pins_restores == 1u && td.i2s_pins_active == 0u);
+    assert(tone_rep.unmatched_pkts == 0u && tone_rep.rx_data_cmds >= 75u);
     assert(tone_rep.peak_abs > 1800u && tone_rep.peak_abs <= GSPF_TONE_SAFE_MAX_PEAK);
     assert(hw.peer_rx_intents_granted >= 1u); /* dynamic >=520B intent requested & granted! */
     assert(tone_rep.amp_enabled == 1u && tone_rep.amp_muted == 1u && tone_rep.amp_hard_reset_mask == 0u &&
@@ -1270,6 +1394,9 @@ static void test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback(void)
     assert(giulia_audio_adsp_format_tone(&tone_rep, line, sizeof(line)) > 60u);
     assert(strstr(line, "GIULIA AUDIO ADSP TONE: rc=0 step=0") != NULL);
     assert(strstr(line, "frames=72000 bufs=75/75") != NULL);
+    assert(giulia_audio_adsp_format_tone_diag(&tone_rep, line, sizeof(line)) > 40u);
+    assert(strstr(line, "GIULIA AUDIO ADSP TONE GLINK: prm=1 pins=1 li=1") != NULL);
+    assert(strstr(line, "unm=0 terr=0") != NULL);
 
     /* 4. Clean stop after playback. */
     assert(gaap_stop(&ops, st) == GAAP_OK);
@@ -1321,6 +1448,8 @@ static void test_tone_error_paths_mandatory_mute_hard_reset_and_dma_pin(void)
     assert(td.amp_reset_pin[0] == 1u && td.amp_reset_pin[1] == 1u);
     assert(rep.amp_session_closed == 1u && rep.graph_closed == 1u && rep.shmem_unmapped == 1u);
     assert(td.dma_frees == 1u && rep.dma_pinned == 0u);
+    assert(hw.peer_prm_req_seen == 1u && hw.peer_prm_rel_seen == 1u);
+    assert(td.i2s_pins_enables == 1u && td.i2s_pins_restores == 1u && td.i2s_pins_active == 0u);
 
     /* Case C: SHMEM_UNMAP drops response -> DMA MUST stay pinned (dma_frees == 0)
      * and subsequent tone calls refused until reboot! */
@@ -1400,6 +1529,67 @@ static void test_spf_unanswered_inflight_retry_and_fresh_followup(void)
     hw_destroy(&hw);
 }
 
+static void test_wave11d_extended_gpr_evt_accepted_and_unmatched_diag(void)
+{
+    struct mock_adsp_hw hw;
+    struct mock_tone_dev td;
+    struct gaap_ops ops;
+    struct gaap_tone_ops tops;
+    struct gaap_config cfg;
+    struct gaap_memmap mm = valid_ace5_memmap();
+    struct gaap_tone_report rep;
+    struct gaap_state *st = (struct gaap_state *)calloc(1u, sizeof(*st));
+    char line[384];
+    assert(st != NULL);
+
+    /* Case 1: Extended GPR headers (hs=28B), non-zero client_data/reserved, src_port=0,
+     * token=0 on BASIC_RSP, and GPR_IBASIC_EVT_ACCEPTED prior to GRAPH_OPEN BASIC_RSP! */
+    hw_init(&hw);
+    hw.emulate_glink_spf = 0;
+    hw.peer_mode_ace5_gpr = 1;
+    hw.peer_extended_basic_rsp = 1;
+    hw.peer_emit_evt_accepted = 1;
+    ops = hw_ops(&hw);
+    gaap_default_config(&cfg);
+    cfg.debug_enabled = 1u;
+    cfg.adsp_opt_in = 1u;
+    cfg.ready_timeout_ms = 50u;
+    cfg.glink_timeout_ms = 200u;
+    assert(gaap_start(&ops, &cfg, &mm, test_pack, sizeof(test_pack), st) == GAAP_OK);
+
+    td_init(&td);
+    tops = td_ops(&td);
+    tops.duration_frames = 1920u; /* 2 x 20 ms */
+    assert(gaap_play_tone(&ops, &tops, st, &rep) == GAAP_OK);
+    assert(rep.rc == GAAP_OK && rep.teardown_rc == GAAP_OK);
+    assert(rep.accepted_evts == 1u && rep.unmatched_pkts == 0u &&
+           rep.graph_opened == 1u && rep.graph_started == 1u &&
+           rep.graph_closed == 1u && rep.shmem_unmapped == 1u &&
+           rep.bufs_completed == 2u && rep.prm_clk_on == 1u && rep.i2s_pins_on == 1u);
+    assert(hw.peer_prm_req_seen == 1u && hw.peer_prm_rel_seen == 1u &&
+           hw.peer_media_fmt_after_start == 1u);
+    assert(giulia_audio_adsp_format_tone_diag(&rep, line, sizeof(line)) > 40u);
+    assert(strstr(line, "acc=1 unm=0") != NULL);
+
+    /* Case 2: Unexpected opcode during GRAPH_OPEN -> captured into tone_rep.last_rx_hdr
+     * and GIULIA AUDIO ADSP TONE GLINK diagnostic line while teardown still cleans up! */
+    hw.peer_bad_open_rsp_opcode = 1;
+    hw.peer_extended_basic_rsp = 0;
+    hw.peer_emit_evt_accepted = 0;
+    td_init(&td);
+    tops = td_ops(&td);
+    tops.duration_frames = 1920u;
+    assert(gaap_play_tone(&ops, &tops, st, &rep) == GAAP_E_GPR_TIMEOUT);
+    assert(rep.failed_step == GAAP_TONE_STEP_GRAPH_OPEN && rep.unmatched_pkts >= 1u);
+    assert(rep.last_rx_data_len == 32u && rep.last_rx_hdr[5] == 0x02009999u);
+    assert(rep.graph_closed == 1u && rep.shmem_unmapped == 1u && rep.dma_pinned == 0u);
+    assert(giulia_audio_adsp_format_tone_diag(&rep, line, sizeof(line)) > 50u);
+    assert(strstr(line, "unm=1") != NULL && strstr(line, "0x2009999") != NULL);
+
+    free(st);
+    hw_destroy(&hw);
+}
+
 int main(int argc, char **argv)
 {
     build_test_pack();
@@ -1430,6 +1620,7 @@ int main(int argc, char **argv)
     test_ace5_20_intents_spf_retry_and_full_1500ms_tone_playback();
     test_tone_error_paths_mandatory_mute_hard_reset_and_dma_pin();
     test_spf_unanswered_inflight_retry_and_fresh_followup();
+    test_wave11d_extended_gpr_evt_accepted_and_unmatched_diag();
     puts("SM8650 ADSP PAS 36+1, 4096-resume shutdown, SMP2P stop-ack, 20-intent GLINK/SPF, and 1.5s tone playback checks passed");
     return 0;
 }

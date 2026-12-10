@@ -97,6 +97,7 @@ struct giulia_wifi_runtime {
     IO80211Interface *service;unsigned stopping,worker_running;
     const char *error_domain,*operation;unsigned pci_trace,smmu_last_offset,smmu_last_value,smmu_seen,debug_wait;
     unsigned mhi_last_offset,mhi_last_value,mhi_seen;
+    unsigned post_en0_stage,ioctl_log_count,scan_log_count,idle_clean;
 };
 /* Wi-Fi's APSS QMP session. Platform-enabled profiles also hold the common
  * mailbox lease from open through close; another AOP client cannot enter a
@@ -434,7 +435,7 @@ static void gqp_drop_owner(giulia_wifi_runtime *r) {
     giulia_wifi_runtime *expected=r;
     (void)__atomic_compare_exchange_n(&gw_qmp.owner,&expected,(giulia_wifi_runtime *)NULL,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 }
-static int gq_power(void *v,const struct gwq_pmu_param *params,unsigned count) {
+static __attribute__((noinline)) int gq_power(void *v,const struct gwq_pmu_param *params,unsigned count) {
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
 #if GIULIA_PLATFORM_BROKER_ENABLED
     if(!giulia_platform_qmp_available()) {
@@ -586,7 +587,7 @@ static bool gw_allocate(giulia_wifi_runtime *r) {
         gwmap_dma_tables_valid(&r->dma,(uintptr_t)r->tables->getBytesNoCopy(),r->table_pa,0x4000);
 }
 #include "giulia_wifi_network_impl.h"
-static int gw_bringup(giulia_wifi_runtime *r) {
+static __attribute__((noinline)) int gw_bringup(giulia_wifi_runtime *r) {
     r->error_domain="XNU_PCIE";r->operation="link-training";
     if(r->handoff_mode==2) {r->stage=9;int e=gw_xnu_link(r);if(e)return e;}
     r->error_domain="WIFI_SETUP";r->operation="firmware-map";
@@ -771,10 +772,16 @@ static void gw_worker(void *v,wait_result_t) {
     if(!r->error && r->service)IOLog("GIULIA WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; not yet associated\n");
     while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
         r->error_domain="TRANSPORT";r->operation="transport-poll";
+        if(!r->post_en0_stage){r->post_en0_stage=1;IOLog("GIULIA WIFI: post-en0 loop enter\n");}
         IOLockLock(r->lock);
         gn_work(r);
-        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);IOLockUnlock(r->lock);
-        gn_deliver(r);IOSleep(5);
+        if(r->post_en0_stage==1){r->post_en0_stage=2;IOLog("GIULIA WIFI: post-en0 gn_work ok\n");}
+        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);
+        if(r->post_en0_stage==2){r->post_en0_stage=3;IOLog("GIULIA WIFI: post-en0 pump ok err=%u\n",r->error);}
+        IOLockUnlock(r->lock);
+        gn_deliver(r);
+        if(r->post_en0_stage==3){r->post_en0_stage=4;IOLog("GIULIA WIFI: post-en0 deliver ok\n");}
+        IOSleep(5);
     }
     if(r->error)IOLog("GIULIA WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
         r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
@@ -855,6 +862,7 @@ static errno_t gn_output(ifnet_t interface,mbuf_t packet) {
            !r->disconnect_pending && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
             /* Kernel RSN owns EAPOL; user data cannot impersonate its exchange. */
             error=frame[12]==0x88 && frame[13]==0x8e?EACCES:gwn_enqueue(&r->tx_queue,frame,bytes)?0:ENOBUFS;
+            if(!error)r->idle_clean=0;
         }
         IOLockUnlock(r->lock);
     }
@@ -864,40 +872,50 @@ static errno_t gn_ioctl(ifnet_t interface,unsigned long command,void *data) {
     if(!interface)return ENXIO;
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)ifnet_softc(interface);
     if(!r || !r->lock)return ENXIO;
+    errno_t err=EOPNOTSUPP;
     /* ether_ioctl is an EOPNOTSUPP stub in this XNU version. The driver
      * must implement the address/MTU/multicast callbacks used by IP setup. */
-    if(command==SIOCSIFADDR)return ifnet_set_flags(interface,IFF_UP,IFF_UP);
-    if(command==SIOCSIFMTU || command==SIOCGIFDEVMTU) {
-        if(!data)return EINVAL;struct ifreq *request=(struct ifreq *)data;
-        if(command==SIOCSIFMTU) {
-            if(request->ifr_mtu<IF_MINMTU || request->ifr_mtu>1500)return EINVAL;
-            return ifnet_set_mtu(interface,(unsigned)request->ifr_mtu);
+    if(command==SIOCSIFADDR)err=ifnet_set_flags(interface,IFF_UP,IFF_UP);
+    else if(command==SIOCSIFMTU || command==SIOCGIFDEVMTU) {
+        if(!data)err=EINVAL;
+        else {
+            struct ifreq *request=(struct ifreq *)data;
+            if(command==SIOCSIFMTU) {
+                if(request->ifr_mtu<IF_MINMTU || request->ifr_mtu>1500)err=EINVAL;
+                else err=ifnet_set_mtu(interface,(unsigned)request->ifr_mtu);
+            } else {
+                request->ifr_devmtu.ifdm_current=(int)ifnet_mtu(interface);
+                request->ifr_devmtu.ifdm_min=IF_MINMTU;request->ifr_devmtu.ifdm_max=1500;err=0;
+            }
         }
-        request->ifr_devmtu.ifdm_current=(int)ifnet_mtu(interface);
-        request->ifr_devmtu.ifdm_min=IF_MINMTU;request->ifr_devmtu.ifdm_max=1500;return 0;
     }
     /* The configured RX filter admits all multicast/broadcast data. BSD
      * owns group membership and Ethernet protocol demux; no FW list to edit. */
-    if(command==SIOCADDMULTI || command==SIOCDELMULTI)return 0;
-    if(command==SIOCGIFMEDIA32 || command==SIOCGIFMEDIA64){struct ifmediareq *m=(struct ifmediareq *)data;
-        if(!m)return EINVAL;
-        IOLockLock(r->lock);unsigned active=r->ready && r->powered && r->network_available && r->dp.authorized &&
-            !r->disconnect_pending && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE);IOLockUnlock(r->lock);
-        m->ifm_current=IFM_IEEE80211|IFM_AUTO;m->ifm_active=m->ifm_current;
-        m->ifm_mask=0;m->ifm_status=IFM_AVALID|(active?IFM_ACTIVE:0);m->ifm_count=0;return 0;}
-    if(command==SIOCSIFMEDIA) {
-        if(!data)return EINVAL;
-        return ((struct ifreq *)data)->ifr_media==(IFM_IEEE80211|IFM_AUTO)?0:EOPNOTSUPP;
-    }
-    if(command==SIOCSIFFLAGS) {
-        if(!(ifnet_flags(interface)&IFF_UP)) {
-            IOLockLock(r->lock);r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
-            gn_forget_profile(r);gwn_clear(&r->tx_queue,sizeof(r->tx_queue));IOLockUnlock(r->lock);
-            return ifnet_set_flags(interface,0,IFF_RUNNING);
+    else if(command==SIOCADDMULTI || command==SIOCDELMULTI)err=0;
+    else if(command==SIOCGIFMEDIA32 || command==SIOCGIFMEDIA64){struct ifmediareq *m=(struct ifmediareq *)data;
+        if(!m)err=EINVAL;
+        else {
+            IOLockLock(r->lock);unsigned active=r->ready && r->powered && r->network_available && r->dp.authorized &&
+                !r->disconnect_pending && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE);IOLockUnlock(r->lock);
+            m->ifm_current=IFM_IEEE80211|IFM_AUTO;m->ifm_active=m->ifm_current;
+            m->ifm_mask=0;m->ifm_status=IFM_AVALID|(active?IFM_ACTIVE:0);m->ifm_count=0;err=0;
         }
-        return 0;
     }
-    return EOPNOTSUPP;
+    else if(command==SIOCSIFMEDIA) {
+        if(!data)err=EINVAL;
+        else err=((struct ifreq *)data)->ifr_media==(IFM_IEEE80211|IFM_AUTO)?0:EOPNOTSUPP;
+    }
+    else if(command==SIOCSIFFLAGS) {
+        if(!(ifnet_flags(interface)&IFF_UP)) {
+            IOLockLock(r->lock);r->idle_clean=0;r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
+            gn_forget_profile(r);gwn_clear(&r->tx_queue,sizeof(r->tx_queue));IOLockUnlock(r->lock);
+            err=ifnet_set_flags(interface,0,IFF_RUNNING);
+        } else err=0;
+    }
+    unsigned seq=__atomic_fetch_add(&r->ioctl_log_count,1u,__ATOMIC_RELAXED);
+    if(seq<8)IOLog("GIULIA WIFI IOCTL: seq=%u cmd=0x%lx flags=0x%x err=%d\n",
+        seq,command,(unsigned)ifnet_flags(interface),(int)err);
+    return err;
 }
 bool IO80211Controller::publishInterface() {
     static const uint8_t broadcast[6]={255,255,255,255,255,255};struct ifnet_init_eparams p;bzero(&p,sizeof(p));
@@ -938,7 +956,7 @@ IOReturn IO80211Controller::query(const struct gwi_request &q,void *output,size_
             status=gwi_query(&state,&q,output,bytes,cursor,gw_now(NULL));
             if(status==GWI_OK){r->powered=state.powered;r->scan_pending=state.scan_pending;
                 if(q.set && q.type==GWI_POWER && !r->powered && r->network_available) {
-                    r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
+                    r->idle_clean=0;r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
                     gn_forget_profile(r);
                     gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
                 }}}
@@ -957,11 +975,12 @@ IOReturn IO80211Controller::query(const struct gwi_request &q,void *output,size_
 static void gw_free_request(uint8_t *p,size_t bytes) {
     if(p){gwn_clear(p,bytes);IOFreeData(p,bytes);}
 }
+static unsigned gw_uc_open_logs,gw_uc_req_logs;
 class GiuliaWiFiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(GiuliaWiFiUserClient);
     struct gwi_cursor cursor;
     IOLock *request_lock;
-    IOReturn performRequest(uint32_t,IOExternalMethodArguments *);
+    IOReturn performRequest(uint32_t,IOExternalMethodArguments *) __attribute__((noinline));
 public:
     bool initWithTask(task_t,void *,UInt32) APPLE_KEXT_OVERRIDE;
     void free(void) APPLE_KEXT_OVERRIDE;
@@ -971,8 +990,11 @@ public:
 OSDefineMetaClassAndStructors(GiuliaWiFiUserClient,IOUserClient);
 bool GiuliaWiFiUserClient::initWithTask(task_t t,void *security,UInt32 type) {
     request_lock=NULL;bzero(&cursor,sizeof(cursor));
-    if(type!=0 || !IOUserClient::initWithTask(t,security,type))return false;
-    request_lock=IOLockAlloc();return request_lock!=NULL;
+    bool ok=type==0 && IOUserClient::initWithTask(t,security,type);
+    if(ok){request_lock=IOLockAlloc();ok=request_lock!=NULL;}
+    unsigned open_seq=__atomic_fetch_add(&gw_uc_open_logs,1u,__ATOMIC_RELAXED);
+    if(open_seq<4)IOLog("GIULIA WIFI UC: open seq=%u type=%u ok=%u\n",open_seq,(unsigned)type,(unsigned)ok);
+    return ok;
 }
 void GiuliaWiFiUserClient::free(void) {
     if(request_lock){IOLockFree(request_lock);request_lock=NULL;}
@@ -980,7 +1002,7 @@ void GiuliaWiFiUserClient::free(void) {
 }
 IOReturn GiuliaWiFiUserClient::clientClose(void){terminate();return kIOReturnSuccess;}
 IOReturn GiuliaWiFiUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) {
-    if(!request_lock){if(a)a->structureOutputSize=0;return kIOReturnNotReady;}
+    if(!request_lock){if(a){a->structureOutputSize=0;a->structureOutputDescriptorSize=0;}return kIOReturnNotReady;}
     IOLockLock(request_lock);
     IOReturn result=performRequest(selector,a);
     IOLockUnlock(request_lock);return result;
@@ -989,13 +1011,22 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
     if(!a)return kIOReturnBadArgument;
     size_t direct_capacity=a->structureOutputSize;
     a->structureOutputSize=0;
+    a->structureOutputDescriptorSize=0;
+    unsigned req_seq=__atomic_fetch_add(&gw_uc_req_logs,1u,__ATOMIC_RELAXED);
+    if(!req_seq)IOLog("GIULIA WIFI UC: first sel=%u in_md=%u in_sz=%lu out_md=%u out_sz=%lu\n",
+        (unsigned)selector,(unsigned)(a->structureInputDescriptor!=NULL),
+        (unsigned long)(a->structureInputDescriptor?a->structureInputDescriptor->getLength():a->structureInputSize),
+        (unsigned)(a->structureOutputDescriptor!=NULL),
+        (unsigned long)(a->structureOutputDescriptor?a->structureOutputDescriptor->getLength():direct_capacity));
     if(a->scalarInputCount || a->scalarOutputCount)return kIOReturnBadArgument;
     if(selector==1 || selector==5) {
         if(a->structureInputSize || a->structureInputDescriptor || direct_capacity!=1 || !a->structureOutput || a->structureOutputDescriptor)return kIOReturnBadArgument;
         *(uint8_t *)a->structureOutput=selector==1?1:0;a->structureOutputSize=1;
+        if(req_seq<16)IOLog("GIULIA WIFI UC: req seq=%u sel=%u res=0x0 used=1\n",req_seq,(unsigned)selector);
         return kIOReturnSuccess; /* verified PF_SYSTEM notification fallback */
     }
     if(selector!=0)return kIOReturnUnsupported;
+    if(a->structureOutputDescriptor && direct_capacity)return kIOReturnBadArgument;
     size_t n=a->structureInputDescriptor?a->structureInputDescriptor->getLength():a->structureInputSize;
     size_t out=a->structureOutputDescriptor?a->structureOutputDescriptor->getLength():direct_capacity;
     if((n!=GWI_GET_BYTES&&n!=GWI_SET_BYTES) || out>GWI_SET_CAPACITY ||
@@ -1003,7 +1034,16 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
        (!a->structureOutputDescriptor && out && !a->structureOutput))return kIOReturnBadArgument;
     uint8_t *input=(uint8_t *)IOMallocData(n);if(!input)return kIOReturnNoMemory;
     if(a->structureInputDescriptor) {
-        if(a->structureInputDescriptor->readBytes(0,input,n)!=n){gw_free_request(input,n);return kIOReturnBadArgument;}
+        /* XNU is_io_connect_method creates user-task OOL descriptors unwired
+         * (_wireCount == 0). readBytes() panics unless prepared first. */
+        IOReturn prep=a->structureInputDescriptor->prepare(kIODirectionOut);
+        if(prep!=kIOReturnSuccess){
+            if(req_seq<16)IOLog("GIULIA WIFI UC: input prepare fail seq=%u err=0x%x\n",req_seq,(unsigned)prep);
+            gw_free_request(input,n);return prep;
+        }
+        IOByteCount got=a->structureInputDescriptor->readBytes(0,input,n);
+        (void)a->structureInputDescriptor->complete(kIODirectionOut);
+        if(got!=n){gw_free_request(input,n);return kIOReturnBadArgument;}
     }else memcpy(input,a->structureInput,n);
     struct gwi_request q;if(!gwi_decode(input,n,&q) || (!q.set && out>GWI_GET_CAPACITY)){
         gw_free_request(input,n);return kIOReturnBadArgument;}
@@ -1016,10 +1056,31 @@ IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethod
     size_t used=out;IOReturn result=provider->query(q,buffer,&used,&next_cursor);
     if(result==kIOReturnSuccess && used>out)result=kIOReturnBadArgument;
     if(result==kIOReturnSuccess && used) {
-        if(a->structureOutputDescriptor){if(a->structureOutputDescriptor->writeBytes(0,buffer,used)!=used)result=kIOReturnBadArgument;}
+        if(a->structureOutputDescriptor){
+            IOReturn prep=a->structureOutputDescriptor->prepare(kIODirectionIn);
+            if(prep!=kIOReturnSuccess){
+                if(req_seq<16)IOLog("GIULIA WIFI UC: output prepare fail seq=%u err=0x%x\n",req_seq,(unsigned)prep);
+                result=prep;
+            } else {
+                IOByteCount wrote=a->structureOutputDescriptor->writeBytes(0,buffer,used);
+                (void)a->structureOutputDescriptor->complete(kIODirectionIn);
+                if(wrote!=used)result=kIOReturnBadArgument;
+            }
+        }
         else memcpy(a->structureOutput,buffer,used);
     }
-    if(result==kIOReturnSuccess){cursor=next_cursor;a->structureOutputSize=(uint32_t)used;}
+    if(result==kIOReturnSuccess){
+        cursor=next_cursor;
+        /* XNU returns structureOutputSize via the 4096-byte inband reply and
+         * structureOutputDescriptorSize via the OOL output count. Never write
+         * an OOL byte count into structureOutputSize. */
+        if(a->structureOutputDescriptor)a->structureOutputDescriptorSize=(uint32_t)used;
+        else a->structureOutputSize=(uint32_t)used;
+    }
+    if(req_seq<16)IOLog("GIULIA WIFI UC: req seq=%u sel=0 set=%u type=%u in=%lu out=%lu used=%lu md=%u:%u res=0x%x\n",
+        req_seq,q.set,q.type,(unsigned long)n,(unsigned long)out,(unsigned long)used,
+        (unsigned)(a->structureInputDescriptor!=NULL),(unsigned)(a->structureOutputDescriptor!=NULL),
+        (unsigned)result);
     if(buffer)gw_free_request(buffer,out);gw_free_request(input,n);return result;
 }
 #endif

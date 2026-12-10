@@ -1603,6 +1603,8 @@ struct gmsp_vpu_power_lease {
     uint32_t orig_vcc_xo;
     uint32_t orig_mvs0c_gdscr;
     uint32_t orig_mvs0c_cbcr;
+    uint32_t orig_mvs0_gdscr;
+    uint32_t orig_mvs0_cbcr;
     uint32_t orig_mvs0_cmd;
     uint32_t orig_mvs0_cfg;
     uint32_t writes_gcc;
@@ -1616,6 +1618,10 @@ struct gmsp_vpu_power_lease {
     uint8_t mvs0c_uncollapsed;
     uint8_t changed_mvs0_rcg;
     uint8_t voted_mvs0c_clk;
+    uint8_t mvs0_uncollapsed;
+    uint8_t mvs0_gdsc_on;
+    uint8_t voted_mvs0_clk;
+    uint8_t mvs0_clk_on;
     uint8_t restore_failed;
     uint8_t _pad[2];
 };
@@ -3242,6 +3248,28 @@ static inline void gmsp_vpu_power_release(const struct gmsp_live_io *io,
     if (!io || !lease) {
         return;
     }
+    if (lease->voted_mvs0_clk) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR,
+                lease->orig_mvs0_cbcr, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_mvs0_clk = 0u;
+    }
+    if (lease->mvs0_uncollapsed) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR,
+                lease->orig_mvs0_gdscr, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        } else {
+            for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &cur_val) != GMSP_OK ||
+                    (cur_val & GMSP_GDSCR_PWR_ON) == 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+        }
+        lease->mvs0_uncollapsed = 0u;
+    }
     if (lease->voted_mvs0c_clk) {
         if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
                 lease->orig_mvs0c_cbcr, &lease->writes_videocc) != GMSP_OK) {
@@ -3445,6 +3473,59 @@ static inline int gmsp_vpu_power_acquire(const struct gmsp_live_io *io,
     if (!gmsp_cbcr_is_on(cur_val)) {
         gmsp_vpu_power_release(io, lease);
         return GMSP_E_CLOCK_OFF;
+    }
+    /* Best-effort bring-up of MVS0 (vcodec) GDSC + MVS0 clock (matching Linux
+     * iris_vpu_power_on & OnePlus __power_on_iris33_hardware). If MVS0 fails
+     * to uncollapse cleanly, roll back MVS0 immediately and continue on MVS0C. */
+    if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &lease->orig_mvs0_gdscr) == GMSP_OK &&
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &lease->orig_mvs0_cbcr) == GMSP_OK &&
+        lease->orig_mvs0_gdscr != 0xffffffffu && lease->orig_mvs0_cbcr != 0xffffffffu) {
+        if (gmsp_gdscr_is_on(lease->orig_mvs0_gdscr)) {
+            lease->mvs0_gdsc_on = 1u;
+        } else if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR,
+                lease->orig_mvs0_gdscr & ~GMSP_GDSCR_SW_COLLAPSE, &lease->writes_videocc) == GMSP_OK) {
+            lease->mvs0_uncollapsed = 1u;
+            cur_val = lease->orig_mvs0_gdscr;
+            for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &cur_val) != GMSP_OK) {
+                    break;
+                }
+                if (gmsp_gdscr_is_on(cur_val)) {
+                    lease->mvs0_gdsc_on = 1u;
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+            if (!lease->mvs0_gdsc_on) {
+                (void)gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR,
+                    lease->orig_mvs0_gdscr, &lease->writes_videocc);
+                lease->mvs0_uncollapsed = 0u;
+            }
+        }
+        if (lease->mvs0_gdsc_on) {
+            if (gmsp_cbcr_is_on(lease->orig_mvs0_cbcr)) {
+                lease->mvs0_clk_on = 1u;
+            } else if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR,
+                    lease->orig_mvs0_cbcr | GMSP_CBCR_CLK_ENABLE, &lease->writes_videocc) == GMSP_OK) {
+                lease->voted_mvs0_clk = 1u;
+                cur_val = lease->orig_mvs0_cbcr;
+                for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                    if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &cur_val) != GMSP_OK) {
+                        break;
+                    }
+                    if (gmsp_cbcr_is_on(cur_val)) {
+                        lease->mvs0_clk_on = 1u;
+                        break;
+                    }
+                    gmsp_live_delay_us(io, 10u);
+                }
+                if (!lease->mvs0_clk_on) {
+                    (void)gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR,
+                        lease->orig_mvs0_cbcr, &lease->writes_videocc);
+                    lease->voted_mvs0_clk = 0u;
+                }
+            }
+        }
     }
     lease->active = 1u;
     return GMSP_OK;

@@ -16,9 +16,9 @@ static int gd_receive(void *v,const void *data,size_t bytes) {
        __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
     if(p[12]==0x88 && p[13]==0x8e) {
         if(!r->station.request.security || !r->station.peer_mapped || !gwd_same(p,r->mac) || !gwd_same(p+6,r->station.request.bss.bssid))return 1;
-        if(gwn_enqueue(&r->eapol_queue,p,bytes))return 0;
+        if(gwn_enqueue(&r->eapol_queue,p,bytes)){r->idle_clean=0;return 0;}
     } else if(r->dp.authorized && r->interface && ((p[0]&1) || gwd_same(p,r->mac))) {
-        if(gwn_enqueue(&r->rx_queue,p,bytes))return 0;
+        if(gwn_enqueue(&r->rx_queue,p,bytes)){r->idle_clean=0;return 0;}
     }
     r->net_rx_drops++;return 1;
 }
@@ -160,7 +160,7 @@ static int gn_start(giulia_wifi_runtime *r) {
     IOLog("GIULIA WIFI NETWORK: datapath prepared; association and keys await requests\n");return 0;
 }
 static void gn_disable(giulia_wifi_runtime *r) {
-    r->network_available=0;r->join_pending=r->disconnect_pending=0;
+    r->network_available=0;r->join_pending=r->disconnect_pending=0;r->idle_clean=0;
     r->dp.authorized=0;r->rsn_started=0;r->link_pending=1;
     gwr_clear(&r->rsn);gwn_clear(&r->join,sizeof(r->join));
     gns_clear(r);
@@ -170,7 +170,7 @@ static void gn_disable(giulia_wifi_runtime *r) {
     gwn_clear(&r->tx_queue,sizeof(r->tx_queue));gwn_clear(&r->rx_queue,sizeof(r->rx_queue));
     gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
 }
-static int gn_begin_rsn(giulia_wifi_runtime *r) {
+static __attribute__((noinline)) int gn_begin_rsn(giulia_wifi_runtime *r) {
     uint8_t association[192];size_t association_bytes=gwt_assoc_frame(&r->station,association);
     const uint8_t *assoc_ie=NULL;size_t assoc_bytes=0;
     for(size_t at=28;at<association_bytes;) {
@@ -190,7 +190,7 @@ static int gn_begin_rsn(giulia_wifi_runtime *r) {
     gwn_clear(&r->join,sizeof(r->join));if(!error)r->rsn_started=1;return error;
 }
 #include "giulia_wifi_session_impl.h"
-static void gn_work(giulia_wifi_runtime *r) {
+static __attribute__((noinline)) void gn_work(giulia_wifi_runtime *r) {
     if(!r->network_available)return;
     gn_session_tick(r);
     gns_tick(r);
@@ -211,11 +211,16 @@ static void gn_work(giulia_wifi_runtime *r) {
         if(r->rsn.phase==GWR_FAILED){r->net_result=GWN_RESULT_RSN_TIMEOUT;(void)gwt_disconnect(&r->station,15);}
     }
     if(r->station.phase==GWT_STOPPING || r->station.phase==GWT_FAILED || r->station.phase==GWT_IDLE) {
-        if(!r->join_pending){gwr_clear(&r->rsn);gwn_clear(&r->join,sizeof(r->join));r->rsn_started=0;}
-        if(!r->join_pending && (!r->profile_connected || r->retry_count>=3 || r->station.phase==GWT_FAILED))gn_forget_profile(r);
-        gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
-        gwn_clear(&r->rx_queue,sizeof(r->rx_queue));gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
-    }
+        unsigned already_clean=r->station.phase==GWT_IDLE && !r->join_pending && r->idle_clean &&
+            !r->rsn_started && !r->profile_valid && !r->tx_queue.count && !r->rx_queue.count && !r->eapol_queue.count;
+        if(!already_clean) {
+            if(!r->join_pending){gwr_clear(&r->rsn);gwn_clear(&r->join,sizeof(r->join));r->rsn_started=0;}
+            if(!r->join_pending && (!r->profile_connected || r->retry_count>=3 || r->station.phase==GWT_FAILED))gn_forget_profile(r);
+            gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
+            gwn_clear(&r->rx_queue,sizeof(r->rx_queue));gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
+            if(r->station.phase==GWT_IDLE && !r->join_pending && !r->profile_valid)r->idle_clean=1;
+        }
+    } else r->idle_clean=0;
     for(unsigned i=0;i<16 && r->tx_queue.count && r->dp.authorized;i++) {
         const struct gwn_packet *p=gwn_front(&r->tx_queue);
         int error=gwd_send(&r->dp,&r->dio,p->data,p->bytes,++r->net_token);
@@ -231,7 +236,7 @@ static void gn_event(unsigned code,const void *body,size_t bytes) {
 }
 /* Called without the runtime lock: the network stack may synchronously
  * call output/ioctl back into this driver while consuming an input packet. */
-static void gn_deliver(giulia_wifi_runtime *r) {
+static __attribute__((noinline)) void gn_deliver(giulia_wifi_runtime *r) {
     unsigned link=0,notice=0,up=0,result=0,security=0,reason=0,scan=0,scan_status=0;
     int rssi=0,noise=0;uint8_t bssid[6];
     IOLockLock(r->lock);link=r->link_pending;r->link_pending=0;notice=r->assoc_notice;r->assoc_notice=0;
@@ -278,7 +283,7 @@ static void gn_deliver(giulia_wifi_runtime *r) {
         mbuf_adj(m,14);(void)ifnet_input(r->interface,m,NULL);
     }
 }
-static int gn_query(giulia_wifi_runtime *r,const struct gwi_request &q,void *output,size_t *bytes,int *handled) {
+static __attribute__((noinline)) int gn_query(giulia_wifi_runtime *r,const struct gwi_request &q,void *output,size_t *bytes,int *handled) {
     *handled=0;
     if(!r->network_available)return GWI_UNSUPPORTED;
     if(q.set && (q.type==GWN_ASSOCIATE || q.type==GWN_DISASSOCIATE)) {
@@ -297,13 +302,13 @@ static int gn_query(giulia_wifi_runtime *r,const struct gwi_request &q,void *out
             }
             if(r->wmi.bss_count>GWW_BSS_MAX){gwn_clear(&join,sizeof(join));return GWI_ARGUMENT;}
             const struct gww_bss *peer=gn_choose(r,&join);
-            r->join=join;r->join_automatic=0;r->retry_count=0;r->retry_at=0;
+            r->join=join;r->join_automatic=0;r->retry_count=0;r->retry_at=0;r->idle_clean=0;
             r->join_pending=GWN_JOIN_SELECT;r->join_deadline=gw_now(r)+45000;r->net_result=GWN_RESULT_PENDING;r->net_status=0;
             if(peer)(void)gwn_station_request(&r->join_request,&join,peer);
             gwn_clear(&join,sizeof(join));
         } else {
             unsigned reason=0;int error=gwn_disassociate_decode(&q,&reason);if(error)return error;
-            r->disconnect_pending=reason?reason:3;
+            r->disconnect_pending=reason?reason:3;r->idle_clean=0;
             gn_forget_profile(r);
             (void)gt_port(r,r->dp.peer_id,0);gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
         }

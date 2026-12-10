@@ -42,7 +42,7 @@ using IOOptionBits = unsigned;
 using errno_t = int;
 static unsigned long gPhysBase=0x880000000ULL,gPhysSize=0x100000000ULL;
 static void *kernel_task=nullptr;
-enum {kIODirectionInOut=3,kIOMemoryHostPhysicallyContiguous=0x80,
+enum {kIODirectionIn=1,kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryHostPhysicallyContiguous=0x80,
     kIOMemoryMapperNone=0x800,kIOMapInhibitCache=0x200};
 enum : IOReturn {
     kIOReturnSuccess=0, kIOReturnBadArgument=0xe00002c2,
@@ -116,12 +116,12 @@ struct IOMemoryMap {
 };
 struct IOMemoryDescriptor {
     std::vector<uint8_t> bytes;
-    bool shortRead=false,shortWrite=false;
+    bool shortRead=false,shortWrite=false,failPrepare=false;
     uint64_t physical=0;
-    unsigned activeMaps=0;
+    unsigned activeMaps=0,wireCount=0,prepareCalls=0,completeCalls=0,lastPrepareDir=0,lastCompleteDir=0;
     std::atomic<bool> *writeEntered=nullptr,*allowWrite=nullptr;
     explicit IOMemoryDescriptor(size_t n=0):bytes(n) {}
-    virtual ~IOMemoryDescriptor()=default;
+    virtual ~IOMemoryDescriptor(){assert(!wireCount);}
     static IOMemoryDescriptor *withPhysicalAddress(uint64_t pa,size_t n,unsigned options) {
         assert(options==kIODirectionInOut && pa && n);
         if(++descriptorCalls==failDescriptor)return nullptr;
@@ -135,15 +135,25 @@ struct IOMemoryDescriptor {
         ++maps;++activeMaps;return p;
     }
     virtual void release() {
-        assert(!activeMaps && descriptors);--descriptors;releases.emplace_back('d',physical);delete this;
+        assert(!activeMaps && !wireCount && descriptors);--descriptors;releases.emplace_back('d',physical);delete this;
+    }
+    IOReturn prepare(unsigned direction=0) {
+        ++prepareCalls;lastPrepareDir=direction;
+        if(failPrepare)return kIOReturnError;
+        ++wireCount;return kIOReturnSuccess;
+    }
+    IOReturn complete(unsigned direction=0) {
+        assert(wireCount);--wireCount;++completeCalls;lastCompleteDir=direction;return kIOReturnSuccess;
     }
     size_t getLength() { return bytes.size(); }
     size_t readBytes(size_t offset,void *p,size_t n) {
-        assert(offset<=bytes.size() && n<=bytes.size()-offset);
+        /* Mirror XNU IOGeneralMemoryDescriptor::dmaCommandOperation: unwired read panics. */
+        assert(wireCount && offset<=bytes.size() && n<=bytes.size()-offset);
         size_t used=shortRead&&n?n-1:n;memcpy(p,bytes.data()+offset,used);return used;
     }
     size_t writeBytes(size_t offset,const void *p,size_t n) {
-        assert(offset<=bytes.size() && n<=bytes.size()-offset);
+        /* Mirror XNU IOGeneralMemoryDescriptor::dmaCommandOperation: unwired write panics. */
+        assert(wireCount && offset<=bytes.size() && n<=bytes.size()-offset);
         if(writeEntered) {
             writeEntered->store(true);
             while(!allowWrite->load())std::this_thread::yield();
@@ -183,6 +193,7 @@ struct IOExternalMethodArguments {
     const void *structureInput=nullptr;
     void *structureOutput=nullptr;
     IOMemoryDescriptor *structureInputDescriptor=nullptr,*structureOutputDescriptor=nullptr;
+    uint32_t structureOutputDescriptorSize=0;
 };
 struct IOUserClient : IOService {
     bool terminated=false;
@@ -319,24 +330,43 @@ static void query_lengths_and_failures() {
 static void descriptor_io() {
     Fixture f;auto input=envelope(false,19,24);
     IOMemoryDescriptor in(input.size()),out(32);in.bytes=input;memset(out.bytes.data(),0xa5,out.bytes.size());
-    IOExternalMethodArguments a;a.structureInputDescriptor=&in;a.structureOutputDescriptor=&out;
+    IOExternalMethodArguments a;a.structureInputDescriptor=&in;a.structureOutputDescriptor=&out;a.structureOutputDescriptorSize=32;
     assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==0);
-    assert(a.structureOutputSize==24 && gwq_u32(out.bytes.data()+8)==1 && out.bytes[24]==0xa5);
+    assert(a.structureOutputSize==0 && a.structureOutputDescriptorSize==24 && gwq_u32(out.bytes.data()+8)==1 && out.bytes[24]==0xa5);
+    assert(!in.wireCount && !out.wireCount && in.prepareCalls==1 && in.completeCalls==1 && in.lastPrepareDir==kIODirectionOut);
+    assert(out.prepareCalls==1 && out.completeCalls==1 && out.lastPrepareDir==kIODirectionIn);
+    // Reject mixed OOL output descriptor with non-zero inband output capacity.
+    a.structureOutputSize=32;
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && !a.structureOutputSize && !a.structureOutputDescriptorSize);
+    in.failPrepare=true;
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnError && !in.wireCount && !a.structureOutputDescriptorSize && allocations.empty());
+    in.failPrepare=false;out.failPrepare=true;
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnError && !out.wireCount && !a.structureOutputDescriptorSize && allocations.empty());
+    out.failPrepare=false;
     in.shortRead=true;
-    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && allocations.empty());
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && !in.wireCount && allocations.empty());
     in.shortRead=false;out.shortWrite=true;
-    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && allocations.empty());
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && !out.wireCount && allocations.empty());
     out.shortWrite=false;out.bytes.resize(0x3c001);
     assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && allocations.empty());
+    // OOL output > 4096 bytes (GWI_CHANNELS = 4824 B) must report length via structureOutputDescriptorSize only.
+    in.bytes=envelope(false,GWI_CHANNELS,GWI_CHANNELS_BYTES);out.bytes.assign(GWI_CHANNELS_BYTES,0xa5);
+    a.structureOutputDescriptorSize=GWI_CHANNELS_BYTES;
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==0);
+    assert(a.structureOutputSize==0 && a.structureOutputDescriptorSize==GWI_CHANNELS_BYTES && gwq_u32(out.bytes.data()+4)==GWW_SCAN_CHANNELS);
+    assert(!in.wireCount && !out.wireCount);
     f.runtime.wmi.bss_count=2;
     for(unsigned i=0;i<2;i++) {
         auto &b=f.runtime.wmi.bss[i];b.frequency=2412;b.ssid_len=1;b.ssid[0]='A'+i;
     }
     in.bytes=envelope(false,11,GWI_SCAN_RESULT_BYTES);out.bytes.resize(GWI_SCAN_RESULT_BYTES);
     out.shortWrite=true;
-    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && a.structureOutputSize==0);
-    out.shortWrite=false;
-    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==0 && out.bytes[0x61]=='A');
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && a.structureOutputSize==0 && a.structureOutputDescriptorSize==0);
+    out.shortWrite=false;out.failPrepare=true;
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnError && a.structureOutputSize==0 && a.structureOutputDescriptorSize==0);
+    out.failPrepare=false;
+    assert(f.client.externalMethod(0,&a,nullptr,nullptr,nullptr)==0 && a.structureOutputSize==0 && a.structureOutputDescriptorSize==GWI_SCAN_RESULT_BYTES && out.bytes[0x61]=='A');
+    assert(!in.wireCount && !out.wireCount);
 }
 
 static void scan_and_power() {
@@ -503,8 +533,9 @@ static void concurrent_client_requests() {
     while(lockWaits.load()==priorWaits && std::chrono::steady_clock::now()<deadline)std::this_thread::yield();
     assert(lockWaits.load()>priorWaits && !secondFinished.load());
     allow=true;one.join();two.join();
-    assert(r1==0 && r2==0 && a.structureOutputSize==GWI_SCAN_RESULT_BYTES && b.structureOutputSize==GWI_SCAN_RESULT_BYTES);
-    assert(first.bytes[0x61]=='A' && second.bytes[0x61]=='B');
+    assert(r1==0 && r2==0 && a.structureOutputSize==0 && b.structureOutputSize==0 &&
+        a.structureOutputDescriptorSize==GWI_SCAN_RESULT_BYTES && b.structureOutputDescriptorSize==GWI_SCAN_RESULT_BYTES);
+    assert(!first.wireCount && !second.wireCount && first.bytes[0x61]=='A' && second.bytes[0x61]=='B');
 }
 
 #include "ios16_wifi_network_runtime.inc"

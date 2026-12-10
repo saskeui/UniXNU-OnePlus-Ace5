@@ -383,10 +383,12 @@ static inline int gg_a750_blit_build_copy(uint32_t *out, uint32_t cap, uint32_t 
     dst_regs[2] = GGU_CAST(uint32_t, (dst_iova >> 32) & 0xffffffffu);
     dst_regs[3] = pitch_bytes >> 6;
 
+    /* GRAS_A2D_SRC_{X,Y}{MIN,MAX} (0x8401..0x8404) use [24:8] fixed-point
+     * coordinates (a6xx.xml:2203-2206: low="8" high="24", integer << 8). */
     coords[0] = 0u;
-    coords[1] = width - 1u;
+    coords[1] = ((width - 1u) & 0x1ffffu) << 8;
     coords[2] = 0u;
-    coords[3] = height - 1u;
+    coords[3] = ((height - 1u) & 0x1ffffu) << 8;
     coords[4] = 0u; /* DEST_TL (0, 0) */
     coords[5] = ((width - 1u) & 0x3fffu) | (((height - 1u) & 0x3fffu) << 16);
 

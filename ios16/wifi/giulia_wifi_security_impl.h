@@ -8,7 +8,7 @@ static int gns_enqueue(giulia_wifi_runtime *r,unsigned kind,const uint8_t *p,siz
     if(!p || !bytes || bytes>GWT_MGMT_MAX || s->count>=GNS_QUEUE_COUNT ||
        !r->powered || r->disconnect_pending || __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
     struct gns_packet *q=&s->packets[s->head];q->kind=kind;q->status=status;q->frequency=frequency;
-    q->bytes=bytes;gwq_copy(q->data,p,bytes);s->head=(s->head+1)%GNS_QUEUE_COUNT;s->count++;return 0;
+    q->bytes=bytes;gwq_copy(q->data,p,bytes);s->head=(s->head+1)%GNS_QUEUE_COUNT;s->count++;r->idle_clean=0;return 0;
 }
 static int gns_auth_send(void *v,const uint8_t *p,size_t bytes) {
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
@@ -40,13 +40,17 @@ static int gns_igtk(void *v,unsigned index,uint64_t ipn,const uint8_t key[16]) {
     return gpm_install_igtk(&((giulia_wifi_runtime *)v)->security.pmf,index,ipn,key);
 }
 static int gns_prepare(giulia_wifi_runtime *r) {
-    gns_clear(r);if(!r->join_request.pmf)return 0;
+    r->idle_clean=0;gns_clear(r);if(!r->join_request.pmf)return 0;
     struct gpm_ops ops={r,gpm_crypto_cmac,gns_random,gw_now};
     return gpm_init(&r->security.pmf,&ops,r->mac,r->join_request.bss.bssid);
 }
-static void gns_tick(giulia_wifi_runtime *r) {
+static __attribute__((noinline)) void gns_tick(giulia_wifi_runtime *r) {
     struct gns_state *s=&r->security;
-    if(r->station.phase==GWT_IDLE || r->station.phase==GWT_FAILED){gns_clear(r);return;}
+    if(r->station.phase==GWT_IDLE || r->station.phase==GWT_FAILED) {
+        if(!r->idle_clean || s->count || s->head || s->tail || s->accepted || s->pending_ptk || s->sae.phase || s->pmf.initialized)gns_clear(r);
+        return;
+    }
+    r->idle_clean=0;
     if(r->station.phase==GWT_STOPPING || r->disconnect_pending || !r->powered) {
         gsa_clear(&s->sae);gwn_clear(s->packets,sizeof(s->packets));s->head=s->tail=s->count=0;
         gwn_clear(s->ptk,sizeof(s->ptk));s->pending_ptk=0;return;

@@ -243,6 +243,8 @@ static void sim_exec_live_rb0()
                     } else {
                         uint64_t src_va = (uint64_t)g_sim_2d_regs[0xb2c2u] | ((uint64_t)g_sim_2d_regs[0xb2c3u] << 32);
                         assert((g_sim_2d_regs[0xb2c4u] >> 3) == 256u);
+                        assert(g_sim_2d_regs[0x8401u] == 0u && g_sim_2d_regs[0x8402u] == (63u << 8) &&
+                               g_sim_2d_regs[0x8403u] == 0u && g_sim_2d_regs[0x8404u] == (63u << 8));
                         for (uint32_t k = 0u; k < 4096u; ++k) {
                             uint8_t *sp = sim_cb0_walk(src_va + (uint64_t)k * 4u, 4u);
                             assert(sp != nullptr);

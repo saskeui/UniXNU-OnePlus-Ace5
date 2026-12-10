@@ -213,6 +213,7 @@ struct mock_hw {
     int fail_init_image;
     int fail_mem_setup;
     int fail_auth_reset;
+    int fail_cp_protect;
     int fail_shutdown;
     int fail_wc_chunk_at;
     int fail_cache_clean_at;
@@ -220,10 +221,14 @@ struct mock_hw {
     int fail_hfi_boot_tmo;
     int fail_hfi_sys_init_err;
     int fail_hfi_pc_busy;
+    int use_embedded_nul_imgver;
 
     /* Recorded calls. */
     uint32_t scm_log[64];
     uint32_t scm_log_count;
+    uint32_t cp_protect_calls;
+    uint32_t ahb_bridge_seq[4];
+    uint32_t ahb_bridge_writes;
     int wc_calls;
     int cache_calls;
     uint32_t last_softint_count;
@@ -237,14 +242,18 @@ struct mock_hw {
     uint32_t reg_ctrl_status;
     uint32_t reg_qtbl_info;
     uint32_t reg_qtbl_addr;
+    uint32_t reg_mmap_addr;
     uint32_t reg_uc_addr;
     uint32_t reg_uc_size;
     uint32_t reg_sfr_addr;
     uint32_t reg_h2x_en;
     uint32_t reg_x2rpmh;
+    uint32_t reg_core_clk_cfg;
+    uint32_t reg_preset_a013c;
     uint32_t reg_intr_mask;
     uint32_t reg_intr_status;
     int ctrl_polls;
+    uint32_t pad_tail;
 };
 
 static void mock_hw_init(struct mock_hw *hw, uint8_t *carveout_mem, struct givp_hfi_ring *ring)
@@ -254,6 +263,7 @@ static void mock_hw_init(struct mock_hw *hw, uint8_t *carveout_mem, struct givp_
     hw->mdt_pa_to_return = UINT64_C(0xc0010000);
     hw->reg_hw_ver = UINT32_C(0x30300001); /* Iris v3.3 */
     hw->reg_tz_cpu = GIVP_TZ_CPU_STATUS_WFI_BIT;
+    hw->reg_core_clk_cfg = UINT32_C(0x11);
     hw->reg_intr_mask = UINT32_C(0xffffffff);
     hw->carveout_mem = carveout_mem;
     hw->ring = ring;
@@ -385,6 +395,13 @@ static int mock_scm_call(void *cookie, struct ggs_regs *r)
                    || r->x[4] != GIVP_CARVEOUT_BYTES) ? 1u : 0u;
     } else if (fn == (GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_AUTH_AND_RESET)) {
         r->x[1] = (hw->fail_auth_reset || r->x[2] != 9u) ? 1u : 0u;
+    } else if (fn == GIVP_SMC_MP_VIDEO_VAR) {
+        ++hw->cp_protect_calls;
+        r->x[1] = (hw->fail_cp_protect || arg_info != GIVP_SCM_INFO_MP_VIDEO_VAR
+                   || r->x[2] != GIVP_CP_START_SM8650
+                   || r->x[3] != GIVP_CP_SIZE_SM8650
+                   || r->x[4] != GIVP_CP_NONPIXEL_START_SM8650
+                   || r->x[5] != GIVP_CP_NONPIXEL_SIZE_SM8650) ? 1u : 0u;
     } else if (fn == (GIVP_SMC_PAS_BASE | GIVP_PAS_CMD_SHUTDOWN)) {
         r->x[1] = (hw->fail_shutdown || r->x[2] != 9u) ? 1u : 0u;
     }
@@ -470,8 +487,12 @@ static void mock_fw_process_cmdq(struct mock_hw *hw)
         hw->reg_intr_status |= GIVP_WRAPPER_INTR_A2HCPU_BIT;
     } else if (pkt_type == GIVP_HFI_PROP_IMAGE_VERSION) {
         static const char k_ver[] = "VIDEO.VPU.3.3-00068-PROD-1";
-        uint8_t ver_resp[96];
-        uint32_t ver_total = 96u;
+        static const uint8_t k_ver_nul[] = {
+            0u, 0u, 0u, 'v', 'i', 'd', 'e', 'o', '-', 'f', 'w', '.', '3', '.', '4',
+            0u, 0u, 'P', 'R', 'O', 'D', 0u, 0u, 0u
+        };
+        uint8_t ver_resp[128];
+        uint32_t ver_total = 128u;
         memset(ver_resp, 0, sizeof(ver_resp));
         givp_wr32(ver_resp + 0, ver_total);
         givp_wr32(ver_resp + 4, 0u);
@@ -483,7 +504,11 @@ static void mock_fw_process_cmdq(struct mock_hw *hw)
         givp_wr32(ver_resp + 32 + 12, GIVP_HFI_PAYLOAD_STRING);
         givp_wr32(ver_resp + 32 + 16, GIVP_HFI_PORT_NONE);
         givp_wr32(ver_resp + 32 + 20, pkt_id);
-        memcpy(ver_resp + 64, k_ver, sizeof(k_ver));
+        if (hw->use_embedded_nul_imgver) {
+            memcpy(ver_resp + 64, k_ver_nul, sizeof(k_ver_nul));
+        } else {
+            memcpy(ver_resp + 64, k_ver, sizeof(k_ver));
+        }
 
         qh_msg = hw->ring->qtbl_va + 288u + GIVP_HFI_QID_MSG * 56u;
         qbase_msg = hw->ring->qtbl_va + givp_hfi_queue_offset(GIVP_HFI_QID_MSG, q_bytes);
@@ -523,13 +548,24 @@ static uint32_t mock_mmio_read32(void *cookie, uint32_t offset)
     if (offset == GIVP_REG_WRAPPER_INTR_STATUS) {
         return hw->reg_intr_status;
     }
+    if (offset == GIVP_REG_UC_REGION_ADDR) {
+        return hw->reg_uc_addr;
+    }
+    if (offset == GIVP_REG_UC_REGION_SIZE) {
+        return hw->reg_uc_size;
+    }
+    if (offset == GIVP_REG_CTRL_INIT) {
+        return hw->reg_ctrl_init;
+    }
     if (offset == GIVP_REG_CTRL_STATUS) {
-        ++hw->ctrl_polls;
-        if (hw->reg_ctrl_init == GIVP_CTRL_INIT_START && hw->ctrl_polls >= 2) {
-            if (hw->fail_hfi_boot_fatal) {
-                hw->reg_ctrl_status = GIVP_CTRL_STATUS_ERROR_FATAL;
-            } else if (!hw->fail_hfi_boot_tmo) {
-                hw->reg_ctrl_status |= GIVP_CTRL_STATUS_READY | GIVP_CTRL_STATUS_VCODEC_IDLE;
+        if (hw->reg_ctrl_init == GIVP_CTRL_INIT_START) {
+            ++hw->ctrl_polls;
+            if (hw->ctrl_polls >= 2) {
+                if (hw->fail_hfi_boot_fatal) {
+                    hw->reg_ctrl_status = GIVP_CTRL_STATUS_ERROR_FATAL;
+                } else if (!hw->fail_hfi_boot_tmo) {
+                    hw->reg_ctrl_status |= GIVP_CTRL_STATUS_READY | GIVP_CTRL_STATUS_VCODEC_IDLE;
+                }
             }
         }
         return hw->reg_ctrl_status;
@@ -545,10 +581,18 @@ static void mock_mmio_write32(void *cookie, uint32_t offset, uint32_t val)
     else if (offset == GIVP_REG_UC_REGION_SIZE) hw->reg_uc_size = val;
     else if (offset == GIVP_REG_QTBL_ADDR) hw->reg_qtbl_addr = val;
     else if (offset == GIVP_REG_QTBL_INFO) hw->reg_qtbl_info = val;
+    else if (offset == GIVP_REG_MMAP_ADDR) hw->reg_mmap_addr = val;
     else if (offset == GIVP_REG_SFR_ADDR) hw->reg_sfr_addr = val;
     else if (offset == GIVP_REG_CTRL_INIT) hw->reg_ctrl_init = val;
     else if (offset == GIVP_REG_CPU_CS_H2XSOFTINTEN) hw->reg_h2x_en = val;
     else if (offset == GIVP_REG_CPU_CS_X2RPMH) hw->reg_x2rpmh = val;
+    else if (offset == GIVP_REG_WRAPPER_CORE_CLK_CFG) hw->reg_core_clk_cfg = val;
+    else if (offset == GIVP_REG_CPU_CS_PRESET_A013C) hw->reg_preset_a013c = val;
+    else if (offset == GIVP_REG_AHB_BRIDGE_SYNC_RESET) {
+        if (hw->ahb_bridge_writes < 4u) {
+            hw->ahb_bridge_seq[hw->ahb_bridge_writes++] = val;
+        }
+    }
     else if (offset == GIVP_REG_WRAPPER_INTR_MASK) hw->reg_intr_mask = val;
     else if (offset == GIVP_REG_CPU_CS_A2HSOFTINTCLR) {
         hw->reg_intr_status &= ~GIVP_WRAPPER_INTR_A2HCPU_BIT;
@@ -736,6 +780,15 @@ static void test_full_cold_boot_and_pc_prep(void)
     CHECK(hw.last_cmd_pkt_type == GIVP_HFI_CMD_INIT && hw.last_cmd_num_pkts == 8u,
           "HFI_CMD_INIT + 7 SM8650 UBWC 4.0 packets enqueued");
     CHECK(st.wrapper_hw_version == UINT32_C(0x30300001), "WRAPPER_HW_VERSION read");
+    CHECK(st.cp_protect_ok == 1u && hw.cp_protect_calls == 1u,
+          "QCOM_SCM_MP_VIDEO_VAR(0, 0x25800000, 0x01000000, 0x24800000) invoked");
+    CHECK(hw.reg_core_clk_cfg == 0u && hw.reg_preset_a013c == GIVP_PRESET_A013C_VALUE,
+          "Iris v3.3 controller presets (0xb0088=0, 0xa013c=0x99) applied");
+    CHECK(hw.ahb_bridge_writes == 3u && hw.ahb_bridge_seq[0] == 3u
+          && hw.ahb_bridge_seq[1] == 2u && hw.ahb_bridge_seq[2] == 0u,
+          "AHB_BRIDGE_SYNC_RESET pulsed 3->2->0 after HFI_CTRL_READY");
+    CHECK(st.uc_addr_rb == ring.qtbl_iova && st.uc_size_rb == ring.uc_region_size,
+          "UC_REGION_ADDR/SIZE readback captured");
     CHECK(st.hfi_ready == 1u && st.hfi_sys_init_ack == 1u, "HFI ready & SYS_INIT acked");
 
     /* Exercise ring wrap-around explicitly near end of 16 KiB CMDQ & MSGQ. */
@@ -750,7 +803,13 @@ static void test_full_cold_boot_and_pc_prep(void)
         CHECK(rc == GIVP_OK, "HFI CMDQ + MSGQ wrap-around write/read succeeds");
     }
 
-    /* Query HFI_PROP_IMAGE_VERSION -> firmware build string. */
+    /* Query HFI_PROP_IMAGE_VERSION -> firmware build string (both embedded-NUL and plain). */
+    hw.use_embedded_nul_imgver = 1;
+    rc = givp_hfi_get_image_version(&ops, &ring, &st, 20u);
+    CHECK(rc == GIVP_OK && st.hfi_image_ver_ok == 1u
+          && strcmp(st.fw_image_version, "video-fw.3.4/PROD") == 0,
+          "HFI_PROP_IMAGE_VERSION handles Qualcomm leading/interior NUL bytes");
+    hw.use_embedded_nul_imgver = 0;
     rc = givp_hfi_get_image_version(&ops, &ring, &st, 20u);
     CHECK(rc == GIVP_OK && st.hfi_image_ver_ok == 1u
           && strcmp(st.fw_image_version, "VIDEO.VPU.3.3-00068-PROD-1") == 0,
@@ -862,6 +921,35 @@ static void test_rollback_and_quarantine_paths(void)
           "failed PAS_SHUTDOWN quarantines state");
     CHECK(givp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL) == GIVP_ERR_QUARANTINED,
           "quarantined state refuses retry");
+
+    /* Case 6: QCOM_SCM_MP_VIDEO_VAR secure error rolls back PAS 9 cleanly. */
+    init_test_ring(&ring, slab, sfr);
+    mock_hw_init(&hw, NULL, &ring);
+    hw.fail_cp_protect = 1;
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    rc = givp_cold_boot_and_init(&ops, &st, &ring, pack, pack_len, pack_sha, NULL, NULL);
+    CHECK(rc == GIVP_ERR_SCM_SECURE && st.cp_protect_ok == 0u && st.pas_step == GIVP_STEP_CP_PROTECT,
+          "QCOM_SCM_MP_VIDEO_VAR failure detected at CP_PROTECT step");
+    CHECK(st.rollback_attempted == 1u && st.rollback_ok == 1u && st.fail_scm_x[1] == 1u,
+          "CP protect failure rolled back via PAS_SHUTDOWN(9) and preserved fail_scm_x");
+
+    /* Case 7: Optional 4 KiB HFI_MMAP_ADDR v1 page initialized & written to MMAP_ADDR. */
+    {
+        uint8_t mmap_buf[GIVP_HFI_MMAP_BYTES];
+        memset(mmap_buf, 0xaa, sizeof(mmap_buf));
+        init_test_ring(&ring, slab, sfr);
+        ring.mmap_va = mmap_buf;
+        ring.mmap_phys = UINT64_C(0xc0221000);
+        ring.mmap_iova = GIVP_SMMU_HFI_MMAP_IOVA;
+        mock_hw_init(&hw, NULL, &ring);
+        ops = make_mock_ops(&hw);
+        memset(&st, 0, sizeof(st));
+        rc = givp_cold_boot_and_init(&ops, &st, &ring, pack, pack_len, pack_sha, NULL, NULL);
+        CHECK(rc == GIVP_OK && givp_rd32(mmap_buf) == 1u && hw.reg_mmap_addr == GIVP_SMMU_HFI_MMAP_IOVA,
+              "HFI_MMAP_ADDR v1 buffer initialized and programmed");
+        CHECK(givp_pas_shutdown(&ops, &st) == GIVP_OK, "MMAP test clean shutdown");
+    }
 
     free(pack);
     free(slab);
@@ -1187,7 +1275,7 @@ static void test_apps_smmu_sid1940_lpae_and_restore(void)
     spec.qtbl_iova  = GIVP_SMMU_HFI_QTBL_IOVA; /* 0x25800000 */
     spec.qtbl_bytes = UINT32_C(0x10000);       /* 64 KiB = 16 pages */
     spec.sfr_iova   = GIVP_SMMU_HFI_SFR_IOVA;  /* 0x25820000 */
-    spec.sfr_bytes  = GIVP_HFI_SFR_BYTES;      /* 4 KiB = 1 page */
+    spec.sfr_bytes  = GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES; /* 8 KiB = SFR + MMAP_BUF */
     spec.sid        = GIVP_SMMU_NONSEC_SID;    /* 0x1940 */
     spec.use_wb_pte = 0u;
 
@@ -1216,7 +1304,9 @@ static void test_apps_smmu_sid1940_lpae_and_restore(void)
     CHECK(tables[1024u + 16u] == 0u && tables[1024u + 31u] == 0u, "guard pages between QTBL and SFR unmapped");
     CHECK(tables[1024u + 32u] == (spec.sfr_pa | GIVP_SMMU_PTE_L3_NC_ATTRS),
           "L3[32] (0x25820000) maps 36-bit SFR PA + Normal-NC");
-    CHECK(tables[1024u + 33u] == 0u, "guard page after SFR unmapped");
+    CHECK(tables[1024u + 33u] == ((spec.sfr_pa + UINT64_C(0x1000)) | GIVP_SMMU_PTE_L3_NC_ATTRS),
+          "L3[33] (0x25821000) maps 36-bit MMAP_BUF PA + Normal-NC");
+    CHECK(tables[1024u + 34u] == 0u, "guard page after MMAP_BUF unmapped");
 
     /* 4. Fault snapshot captures simulated FAR/FSR/FSYNR. */
     smmu.cb_fsr[68] = UINT32_C(0x00000002);

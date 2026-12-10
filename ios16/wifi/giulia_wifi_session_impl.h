@@ -34,6 +34,11 @@ static int gn_begin_scan(giulia_wifi_runtime *r,unsigned kind,struct gww_scan_re
     q->connected=r->station.phase==GWT_RUN;q->home_frequency=q->connected?r->station.request.bss.frequency:0;
     int error=gww_scan_begin(&r->wmi,&r->wio,q);
     if(!error){r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;}
+    if(r->scan_log_count<8) {
+        r->scan_log_count++;
+        IOLog("GIULIA WIFI: scan begin seq=%u kind=%u active=%u ch=%u ssid=%u bssid=%u err=%d id=%u\n",
+            r->scan_log_count,kind,q->active,q->frequency_count,q->ssid_count,q->bssid_count,error,r->wmi.scan_id);
+    }
     return error;
 }
 static void gn_consider_roam(giulia_wifi_runtime *r) {
@@ -57,7 +62,7 @@ static void gn_consider_roam(giulia_wifi_runtime *r) {
     }
     gwn_clear(&desired,sizeof(desired));
 }
-static void gn_session_tick(giulia_wifi_runtime *r) {
+static __attribute__((noinline)) void gn_session_tick(giulia_wifi_runtime *r) {
     uint64_t now=gw_now(r);
     if(r->disconnect_pending) {
         /* Cancelling a queued/scanning join can leave the station IDLE, so

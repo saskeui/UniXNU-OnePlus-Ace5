@@ -1247,37 +1247,43 @@ static inline int gg_a750_ring_run(const struct gg_a750_ring_ops *ops,
                        (uint32_t)GG_A750_SMMU_GPU_BANK * (uint32_t)GG_A750_SMMU_CB_STRIDE;
         uint32_t cb2 = (uint32_t)GG_A750_SMMU_CB_BASE +
                        (uint32_t)GG_A750_SMMU_GMU_BANK * (uint32_t)GG_A750_SMMU_CB_STRIDE;
+        uint32_t pf_id = 0u, pf_val = 0u;
         if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, GG_A750_SMMU_ID0, &v) ||
-            v != (uint32_t)GG_A750_SMMU_ID0_SM8650 ||
-            ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, GG_A750_SMMU_GFSR, &v) || v != 0u ||
-            ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb2 + 0x58u, &v) ||
-            (v & (uint32_t)GG_A750_SMMU_FAULT_MASK) != 0u ||
-            ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb0 + 0x58u, &v) ||
-            (v & (uint32_t)GG_A750_SMMU_FAULT_MASK) != 0u ||
-            ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb0 + 0x00u, &v) || (v & 1u) == 0u ||
-            ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU,
-                        GG_A750_SMMU_SMR_BASE + 4u * (uint32_t)GG_A750_SMMU_GPU_SLOT, &v) ||
-            v != (0x80000000u | (uint32_t)GG_A750_SMMU_GPU_SID) ||
-            ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU,
-                        GG_A750_SMMU_S2CR_BASE + 4u * (uint32_t)GG_A750_SMMU_GPU_SLOT, &v2) ||
-            v2 != (uint32_t)GG_A750_SMMU_GPU_BANK ||
-            gg_a750_ring_gmu_rd(ops, GG_A750_W_CM3_SYSRESET, &v) || v != 0u ||
-            gg_a750_ring_gmu_rd(ops, GG_A750_W_CM3_FW_INIT, &v) ||
-            (v & (uint32_t)GG_A750_FW_INIT_MASK) != (uint32_t)GG_A750_FW_INIT_OK ||
-            (v & (uint32_t)GG_A750_FW_NMI_MASK) != 0u ||
-            gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU2HOST_INFO, &v) ||
-            (v & (uint32_t)GG_A750_INTR_CM3_FAULT) != 0u ||
-            gg_a750_ring_gmu_rd(ops, GG_A750_W_GFX_PWR_CLK, &v) || (v & 3u) != 0u ||
-            gg_a750_ring_gmu_rd(ops, GG_A750_W_AHB_FENCE_CTRL, &v) || v != 0u) {
+            v != (uint32_t)GG_A750_SMMU_ID0_SM8650) { pf_id = 1u; pf_val = v; }
+        else if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, GG_A750_SMMU_GFSR, &v) ||
+                 v != 0u) { pf_id = 2u; pf_val = v; }
+        else if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb2 + 0x58u, &v) ||
+                 (v & (uint32_t)GG_A750_SMMU_FAULT_MASK) != 0u) { pf_id = 3u; pf_val = v; }
+        else if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb0 + 0x58u, &v) ||
+                 (v & (uint32_t)GG_A750_SMMU_FAULT_MASK) != 0u) { pf_id = 4u; pf_val = v; }
+        else if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU, cb0 + 0x00u, &v) ||
+                 (v & 1u) == 0u) { pf_id = 5u; pf_val = v; }
+        else if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU,
+                             GG_A750_SMMU_SMR_BASE + 4u * (uint32_t)GG_A750_SMMU_GPU_SLOT, &v) ||
+                 v != (0x80000000u | (uint32_t)GG_A750_SMMU_GPU_SID)) { pf_id = 6u; pf_val = v; }
+        else if (ops->read32(ops->cookie, GG_A750_RING_WIN_SMMU,
+                             GG_A750_SMMU_S2CR_BASE + 4u * (uint32_t)GG_A750_SMMU_GPU_SLOT, &v2) ||
+                 v2 != (uint32_t)GG_A750_SMMU_GPU_BANK) { pf_id = 7u; pf_val = v2; }
+        else if (gg_a750_ring_gmu_rd(ops, GG_A750_W_CM3_SYSRESET, &v) ||
+                 v != 0u) { pf_id = 8u; pf_val = v; }
+        else if (gg_a750_ring_gmu_rd(ops, GG_A750_W_CM3_FW_INIT, &v) ||
+                 (v & (uint32_t)GG_A750_FW_INIT_MASK) != (uint32_t)GG_A750_FW_INIT_OK ||
+                 (v & (uint32_t)GG_A750_FW_NMI_MASK) != 0u) { pf_id = 9u; pf_val = v; }
+        else if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU2HOST_INFO, &v) ||
+                 (v & (uint32_t)GG_A750_INTR_CM3_FAULT) != 0u) { pf_id = 10u; pf_val = v; }
+        else if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GFX_PWR_CLK, &v) ||
+                 (v & 3u) != 0u) { pf_id = 11u; pf_val = v; }
+        else if (gg_a750_ring_gmu_rd(ops, GG_A750_W_AHB_FENCE_CTRL, &v) ||
+                 v != 0u) { pf_id = 12u; pf_val = v; }
+        else if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS, &res->rbbm_status_before) ||
+                 res->rbbm_status_before == UINT32_MAX) { pf_id = 13u; pf_val = res->rbbm_status_before; }
+        else if (gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_SQE_CNTL, &res->sqe_cntl_before) ||
+                 res->sqe_cntl_before == UINT32_MAX ||
+                 res->sqe_cntl_before == (uint32_t)GG_A750_RING_SQE_RUN) { pf_id = 14u; pf_val = res->sqe_cntl_before; }
+        if (pf_id != 0u) {
+            res->sub_error = (int)pf_id;
             res->error = GG_A750_RING_ERR_PREFLIGHT;
-            return GG_A750_RING_ERR_PREFLIGHT;
-        }
-        if (gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS, &res->rbbm_status_before) ||
-            res->rbbm_status_before == UINT32_MAX ||
-            gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_SQE_CNTL, &res->sqe_cntl_before) ||
-            res->sqe_cntl_before == UINT32_MAX ||
-            res->sqe_cntl_before == (uint32_t)GG_A750_RING_SQE_RUN) {
-            res->error = GG_A750_RING_ERR_PREFLIGHT;
+            gg_a750_ring_ckpt(ops, "preflight_fail", pf_id, pf_val);
             return GG_A750_RING_ERR_PREFLIGHT;
         }
     }

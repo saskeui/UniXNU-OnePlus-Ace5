@@ -109,9 +109,11 @@ static void test_gpr_packet_builders(void)
     /* Independent cross-check using existing giulia_audio_graph.h parameter validator! */
     assert(gag_parameters(pkt + GSPF_APM_PREFIX_BYTES,
                           len - GSPF_APM_PREFIX_BYTES, GAG_MAX_PAYLOAD) == GAG_OK);
-    /* Verify exact section PIDs & Ace 5 module topology (SH_MEM_EP -> PCM_CNV -> I2S_SINK). */
+    /* Verify exact section PIDs, APM_CONTAINER_TYPE_ID_GC, & Ace 5 module topology. */
     assert(rd_le32(pkt + 40u + 4u) == GSPF_PID_SUB_GRAPH_CFG);
     assert(rd_le32(pkt + 40u + 112u + 4u) == GSPF_PID_CONTAINER_CFG);
+    assert(rd_le32(pkt + 40u + 112u + 20u + 20u) == GSPF_CONT_TYPE_GC);
+    assert(rd_le32(pkt + 40u + 112u + 20u + 60u + 20u) == GSPF_CONT_TYPE_GC);
     assert(rd_le32(pkt + 40u + 256u + 4u) == GSPF_PID_MODULE_LIST);
     assert(rd_le32(pkt + 40u + 256u + 32u) == GSPF_MOD_WR_SHMEM_EP);
     assert(rd_le32(pkt + 40u + 256u + 40u) == GSPF_MOD_PCM_CONVERTER);
@@ -129,6 +131,8 @@ static void test_gpr_packet_builders(void)
     assert(rd_le32(pkt + 20u) == GSPF_OP_SET_CFG);
     assert(gag_parameters(pkt + GSPF_APM_PREFIX_BYTES,
                           len - GSPF_APM_PREFIX_BYTES, GAG_MAX_PAYLOAD) == GAG_OK);
+    /* Verify PCM_CONVERTER outputs PCM_DEINTERLEAVED_UNPACKED (required by I2S_SINK). */
+    assert(rd_le16(pkt + 40u + 38u) == GSPF_PCM_DEINTERLEAVED_UNPACKED);
     /* Verify Secondary MI2S interface params (LPAIF=0, SECONDARY=1, SD0=1, WS_INTERNAL=1). */
     assert(rd_le32(pkt + 40u + 48u + 0u) == ids.i2s_sink_inst_id);
     assert(rd_le32(pkt + 40u + 48u + 4u) == GSPF_PID_I2S_INTF_CFG);
@@ -154,6 +158,8 @@ static void test_gpr_packet_builders(void)
     assert(rd_le32(pkt + 24u + 4u) == GSPF_MEDIA_FMT_PCM);
     assert(rd_le32(pkt + 24u + 12u) == 48000u);
     assert(rd_le16(pkt + 24u + 16u) == 16u);
+    assert(pkt[24u + 18u] == GSPF_PCM_LSB_ALIGNED);
+    assert(pkt[24u + 19u] == GSPF_PCM_INTERLEAVED);
     assert(pkt[24u + 28u] == GSPF_PCM_CH_FL && pkt[24u + 29u] == GSPF_PCM_CH_FR);
 
     /* 4. APM_CMD_SHARED_MEM_MAP/UNMAP_REGIONS (44 B / 28 B) + alignment checks. */
@@ -201,6 +207,90 @@ static void test_gpr_packet_builders(void)
     assert(rd_le32(pkt + 40u) == 0x00001234u && rd_le32(pkt + 44u) == 2u);
     assert(rd_le32(pkt + 48u) == GSPF_WR_FLAG_TS_VALID);
     assert(rd_le32(pkt + 52u) == 0u && rd_le32(pkt + 64u) == 0u);
+
+    /* 7. PRM_CMD_REQUEST_HW_RSC (76 B) & PRM_CMD_RELEASE_HW_RSC (64 B) for Secondary MI2S IBIT. */
+    assert(gspf_build_prm_clk_req(pkt, GSPF_PKT_PRM_CLK_REQ_BYTES - 1u,
+                                  GSPF_CLK_ID_SEC_MI2S_IBIT, GSPF_SEC_MI2S_IBIT_3P072M,
+                                  GSPF_CLK_ATTR_COUPLE_NO, GSPF_CLK_ROOT_DEFAULT,
+                                  0x2010u, 111u, &len) == GSPF_EBUF);
+    assert(gspf_build_prm_clk_req(pkt, sizeof(pkt),
+                                  GSPF_CLK_ID_SEC_MI2S_IBIT, GSPF_SEC_MI2S_IBIT_3P072M,
+                                  GSPF_CLK_ATTR_COUPLE_NO, GSPF_CLK_ROOT_DEFAULT,
+                                  0x2010u, 111u, &len) == GSPF_OK);
+    assert(len == GSPF_PKT_PRM_CLK_REQ_BYTES);
+    assert(rd_le32(pkt + 12u) == GSPF_PRM_PORT && rd_le32(pkt + 20u) == GSPF_OP_PRM_REQ_HW_RSC);
+    assert(rd_le32(pkt + 36u) == 36u && rd_le32(pkt + 40u) == GSPF_PRM_PORT);
+    assert(rd_le32(pkt + 44u) == GSPF_PID_PRM_AUDIO_HW_CLK && rd_le32(pkt + 48u) == 20u);
+    assert(rd_le32(pkt + 56u) == 1u && rd_le32(pkt + 60u) == GSPF_CLK_ID_SEC_MI2S_IBIT);
+    assert(rd_le32(pkt + 64u) == GSPF_SEC_MI2S_IBIT_3P072M && rd_le32(pkt + 68u) == GSPF_CLK_ATTR_COUPLE_NO);
+    assert(rd_le32(pkt + 72u) == GSPF_CLK_ROOT_DEFAULT);
+
+    assert(gspf_build_prm_clk_rel(pkt, sizeof(pkt), GSPF_CLK_ID_SEC_MI2S_IBIT,
+                                  0x2010u, 112u, &len) == GSPF_OK);
+    assert(len == GSPF_PKT_PRM_CLK_REL_BYTES);
+    assert(rd_le32(pkt + 12u) == GSPF_PRM_PORT && rd_le32(pkt + 20u) == GSPF_OP_PRM_REL_HW_RSC);
+    assert(rd_le32(pkt + 36u) == 24u && rd_le32(pkt + 48u) == 8u);
+    assert(rd_le32(pkt + 56u) == 1u && rd_le32(pkt + 60u) == GSPF_CLK_ID_SEC_MI2S_IBIT);
+
+    /* 8. Extended GPR header (hs=28B), non-zero client_data/reserved, src_port=0, token=0,
+     *    GPR_IBASIC_EVT_ACCEPTED, and PRM response parsing (success + BASIC_RSP error). */
+    {
+        uint8_t ext[40];
+        uint32_t st = 0xffffffffu;
+        memset(ext, 0, sizeof(ext));
+        /* 28B extended header (7 words) + 8B basic_rsp = 36B total, client_data=0x5, reserved=0x2. */
+        gspf_put32(ext + 0u, (36u << 8) | (7u << 4));
+        ext[4] = (uint8_t)GSPF_DOMAIN_APPS;
+        ext[5] = (uint8_t)GSPF_DOMAIN_ADSP;
+        ext[6] = 0x05u;
+        ext[7] = 0x02u;
+        gspf_put32(ext + 8u, 0u); /* src_port=0 tolerated on BASIC_RSP */
+        gspf_put32(ext + 12u, 0x2010u);
+        gspf_put32(ext + 16u, 0u); /* token=0 tolerated on BASIC_RSP */
+        gspf_put32(ext + 20u, GSPF_OP_BASIC_RSP);
+        gspf_put32(ext + 24u, 0xdeadbeefu); /* 4B optional GPR header extension */
+        gspf_put32(ext + 28u, GSPF_OP_GRAPH_OPEN);
+        gspf_put32(ext + 32u, 0u);
+        assert(gspf_parse_basic_rsp(ext, 36u, GSPF_APM_PORT, 0x2010u, 100u, GSPF_OP_GRAPH_OPEN, &st) == GSPF_OK && st == 0u);
+        /* Non-zero wrong token MUST still be rejected! */
+        gspf_put32(ext + 16u, 777u);
+        assert(gspf_parse_basic_rsp(ext, 36u, GSPF_APM_PORT, 0x2010u, 100u, GSPF_OP_GRAPH_OPEN, &st) == GSPF_EINVAL);
+
+        /* GPR_IBASIC_EVT_ACCEPTED (0x02001006). */
+        memset(ext, 0, sizeof(ext));
+        gspf_put32(ext + 0u, (28u << 8) | (6u << 4));
+        ext[4] = (uint8_t)GSPF_DOMAIN_APPS;
+        ext[5] = (uint8_t)GSPF_DOMAIN_ADSP;
+        gspf_put32(ext + 8u, GSPF_APM_PORT);
+        gspf_put32(ext + 12u, 0x2010u);
+        gspf_put32(ext + 16u, 100u);
+        gspf_put32(ext + 20u, GSPF_OP_BASIC_EVT_ACCEPTED);
+        gspf_put32(ext + 24u, GSPF_OP_GRAPH_OPEN);
+        assert(gspf_parse_basic_evt_accepted(ext, 28u, GSPF_APM_PORT, 0x2010u, 100u, GSPF_OP_GRAPH_OPEN) == GSPF_OK);
+
+        /* PRM_CMD_RSP_REQUEST_HW_RSC (0x02001002) success & remote error + BASIC_RSP fallback. */
+        memset(ext, 0, sizeof(ext));
+        gspf_put32(ext + 0u, (32u << 8) | (6u << 4));
+        ext[4] = (uint8_t)GSPF_DOMAIN_APPS;
+        ext[5] = (uint8_t)GSPF_DOMAIN_ADSP;
+        ext[6] = 0x03u;
+        gspf_put32(ext + 8u, GSPF_PRM_PORT);
+        gspf_put32(ext + 12u, 0x2010u);
+        gspf_put32(ext + 16u, 111u);
+        gspf_put32(ext + 20u, GSPF_OP_PRM_RSP_REQ_HW_RSC);
+        gspf_put32(ext + 24u, GSPF_PID_PRM_AUDIO_HW_CLK);
+        gspf_put32(ext + 28u, 0u);
+        assert(gspf_parse_prm_rsp(ext, 32u, 0x2010u, 111u, GSPF_OP_PRM_REQ_HW_RSC,
+                                  GSPF_OP_PRM_RSP_REQ_HW_RSC, GSPF_PID_PRM_AUDIO_HW_CLK, &st) == GSPF_OK && st == 0u);
+        gspf_put32(ext + 28u, 9u);
+        assert(gspf_parse_prm_rsp(ext, 32u, 0x2010u, 111u, GSPF_OP_PRM_REQ_HW_RSC,
+                                  GSPF_OP_PRM_RSP_REQ_HW_RSC, GSPF_PID_PRM_AUDIO_HW_CLK, &st) == GSPF_EREMOTE && st == 9u);
+        gspf_put32(ext + 20u, GSPF_OP_BASIC_RSP);
+        gspf_put32(ext + 24u, GSPF_OP_PRM_REQ_HW_RSC);
+        gspf_put32(ext + 28u, 4u);
+        assert(gspf_parse_prm_rsp(ext, 32u, 0x2010u, 111u, GSPF_OP_PRM_REQ_HW_RSC,
+                                  GSPF_OP_PRM_RSP_REQ_HW_RSC, GSPF_PID_PRM_AUDIO_HW_CLK, &st) == GSPF_EREMOTE && st == 4u);
+    }
 }
 
 static void test_graph_lifecycle_fsm(void)

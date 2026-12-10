@@ -42,10 +42,11 @@
 #define GSPF_DOMAIN_ADSP                2u
 #define GSPF_DOMAIN_APPS                3u
 #define GSPF_APM_PORT                   1u  /* APM_MODULE_INSTANCE_ID */
+#define GSPF_PRM_PORT                   2u  /* PRM_MODULE_INSTANCE_ID */
 #define GSPF_CLIENT_PORT_MIN            0x2010u
 #define GSPF_CLIENT_PORT_MAX            0x2100u
 
-/* AudioReach APM & SH_MEM_EP Opcodes */
+/* AudioReach APM, PRM & SH_MEM_EP Opcodes */
 #define GSPF_OP_GRAPH_OPEN              0x01001000u
 #define GSPF_OP_GRAPH_PREPARE           0x01001001u
 #define GSPF_OP_GRAPH_START             0x01001002u
@@ -55,16 +56,21 @@
 #define GSPF_OP_SET_CFG                 0x01001006u
 #define GSPF_OP_SHMEM_MAP               0x0100100cu
 #define GSPF_OP_SHMEM_UNMAP             0x0100100du
+#define GSPF_OP_PRM_REQ_HW_RSC          0x0100100fu
+#define GSPF_OP_PRM_REL_HW_RSC          0x01001010u
 #define GSPF_OP_GET_SPF_STATE           0x01001021u
 #define GSPF_OP_RSP_SHMEM_MAP           0x02001001u
+#define GSPF_OP_PRM_RSP_REQ_HW_RSC      0x02001002u
+#define GSPF_OP_PRM_RSP_REL_HW_RSC      0x02001003u
 #define GSPF_OP_BASIC_RSP               0x02001005u
+#define GSPF_OP_BASIC_EVT_ACCEPTED      0x02001006u
 #define GSPF_OP_RSP_SPF_STATE           0x02001007u
 #define GSPF_OP_WR_SHMEM_MEDIA_FMT      0x04001001u
 #define GSPF_OP_WR_SHMEM_EOS            0x04001002u
 #define GSPF_OP_WR_SHMEM_BUF_V2         0x0400100au
 #define GSPF_OP_RSP_WR_SHMEM_DONE_V2    0x05001004u
 
-/* AudioReach APM & Module Parameter IDs */
+/* AudioReach APM, PRM & Module Parameter IDs */
 #define GSPF_PID_CONTAINER_CFG          0x08001000u
 #define GSPF_PID_SUB_GRAPH_CFG          0x08001001u
 #define GSPF_PID_MODULE_LIST            0x08001002u
@@ -83,6 +89,13 @@
 #define GSPF_PID_HW_EP_MF_CFG           0x08001017u
 #define GSPF_PID_HW_EP_FRAME_SIZE       0x08001018u
 #define GSPF_PID_I2S_INTF_CFG           0x08001019u
+#define GSPF_PID_PRM_AUDIO_HW_CLK       0x0800102cu
+
+/* AudioReach PRM Secondary MI2S IBIT Clock Constants (audio_hw_clk_api.h / audio_prm.h) */
+#define GSPF_CLK_ID_SEC_MI2S_IBIT       0x00000102u
+#define GSPF_CLK_ATTR_COUPLE_NO         0x00000001u
+#define GSPF_CLK_ROOT_DEFAULT           0x00000000u
+#define GSPF_SEC_MI2S_IBIT_3P072M       3072000u /* 48 kHz * 2 ch * 32 bit */
 
 /* AudioReach Module IDs & Standard Port IDs */
 #define GSPF_MOD_WR_SHMEM_EP            0x07001000u
@@ -95,7 +108,9 @@
 #define GSPF_SG_PERF_LOW_LATENCY        2u
 #define GSPF_SG_DIR_RX                  2u
 #define GSPF_SG_SID_AUDIO_PLAYBACK      1u
-#define GSPF_CONT_CAP_PP                1u
+#define GSPF_CONT_CAP_PP                1u          /* Legacy SC (not valid for EP modules) */
+#define GSPF_CONT_TYPE_SC               0x0b001000u /* APM_CONTAINER_TYPE_ID_SC */
+#define GSPF_CONT_TYPE_GC               0x0b001001u /* APM_CONTAINER_TYPE_ID_GC (WR_SHMEM/PCM/I2S) */
 #define GSPF_CONT_POS_STREAM            1u
 #define GSPF_CONT_POS_GLOBAL_DEV        4u
 #define GSPF_CONT_STACK_BYTES           4096u
@@ -107,6 +122,8 @@
 #define GSPF_PCM_LSB_ALIGNED            1u
 #define GSPF_PCM_LITTLE_ENDIAN          1u
 #define GSPF_PCM_INTERLEAVED            1u
+#define GSPF_PCM_DEINTERLEAVED_PACKED   2u
+#define GSPF_PCM_DEINTERLEAVED_UNPACKED 3u /* Required by MODULE_ID_I2S_SINK (i2s_api.h:188) */
 #define GSPF_PCM_CH_FL                  1u
 #define GSPF_PCM_CH_FR                  2u
 #define GSPF_LPAIF_TYPE_LPAIF           0u /* MI2S-LPAIF-RX-SECONDARY */
@@ -127,7 +144,7 @@
 #define GSPF_DEFAULT_PCM_CNV_INST_ID    0x000040c0u /* 16576 */
 #define GSPF_DEFAULT_I2S_SINK_INST_ID   0x000042c8u /* 17096 */
 
-/* Exact Wire Packet Sizes (verified against audioreach.c & gag_parameters) */
+/* Exact Wire Packet Sizes (verified against audioreach.c, audio_prm.c & gag_parameters) */
 #define GSPF_PKT_OPEN_BYTES             520u /* 40B prefix + 480B 5-section open */
 #define GSPF_PKT_SET_CFG_BYTES          176u /* 40B prefix + 136B 4-param cfg */
 #define GSPF_PKT_SHMEM_MF_BYTES         56u  /* 24B GPR + 32B media_fmt */
@@ -135,7 +152,10 @@
 #define GSPF_PKT_SHMEM_UNMAP_BYTES      28u  /* 24B GPR + 4B handle */
 #define GSPF_PKT_GRAPH_MGMT_BYTES       72u  /* 40B prefix + 32B 2-SG list */
 #define GSPF_PKT_WR_BUF_V2_BYTES        68u  /* 24B GPR + 44B wr_buf_v2 */
+#define GSPF_PKT_PRM_CLK_REQ_BYTES      76u  /* 40B prefix + 16B param + 4B n + 16B cfg */
+#define GSPF_PKT_PRM_CLK_REL_BYTES      64u  /* 40B prefix + 16B param + 4B n + 4B clk_id */
 #define GSPF_PKT_BASIC_RSP_BYTES        32u  /* 24B GPR + 8B basic_rsp */
+#define GSPF_PKT_PRM_RSP_BYTES          32u  /* 24B GPR + 8B prm_rsp */
 #define GSPF_PKT_SHMEM_MAP_RSP_BYTES    28u  /* 24B GPR + 4B handle */
 #define GSPF_PKT_WR_DONE_V2_BYTES       56u  /* 24B GPR + 32B done_v2 */
 
@@ -555,11 +575,12 @@ static inline int gspf_build_graph_open(uint8_t *out, size_t cap,
         uint8_t *c = p + 20u + (size_t)i * 60u;
         gspf_put32(c + 0u, cont_ids[i]);
         gspf_put32(c + 4u, 4u); /* 4 properties */
-        /* Capability list property (prop_size = 8: count=1, cap_id=PP) */
+        /* Container type property (apm_cont_prop_id_type_t: version=1, type=GC 0x0B001001).
+         * WR_SH_MEM_EP, PCM_CONVERTER and I2S_SINK all require APM_CONTAINER_TYPE_ID_GC. */
         gspf_put32(c + 8u, GSPF_PID_CONT_CAP_LIST);
         gspf_put32(c + 12u, 8u);
         gspf_put32(c + 16u, 1u);
-        gspf_put32(c + 20u, GSPF_CONT_CAP_PP);
+        gspf_put32(c + 20u, GSPF_CONT_TYPE_GC);
         gspf_put_prop_u32(c + 24u, GSPF_PID_CONT_GRAPH_POS, cont_pos[i]);
         gspf_put_prop_u32(c + 36u, GSPF_PID_CONT_STACK_SIZE, GSPF_CONT_STACK_BYTES);
         gspf_put_prop_u32(c + 48u, GSPF_PID_CONT_PROC_DOMAIN, GSPF_PROC_DOMAIN_ADSP);
@@ -659,7 +680,8 @@ static inline int gspf_build_media_set_cfg(uint8_t *out, size_t cap,
     gspf_put16(p + 32u, m->sink_bits);
     gspf_put16(p + 34u, sink_q_factor);
     gspf_put16(p + 36u, GSPF_PCM_LITTLE_ENDIAN);
-    gspf_put16(p + 38u, GSPF_PCM_INTERLEAVED);
+    /* I2S_SINK requires PCM_DEINTERLEAVED_UNPACKED (i2s_api.h:188). */
+    gspf_put16(p + 38u, GSPF_PCM_DEINTERLEAVED_UNPACKED);
     gspf_put16(p + 40u, 0u);
     gspf_put16(p + 42u, m->num_channels);
     p[44] = (uint8_t)GSPF_PCM_CH_FL;
@@ -719,7 +741,9 @@ static inline int gspf_build_shmem_media_fmt(uint8_t *out, size_t cap,
     gspf_put32(p + 8u, 20u); /* payload_media_fmt_pcm(16) + 2ch + 2pad */
     gspf_put32(p + 12u, m->sample_rate);
     gspf_put16(p + 16u, m->input_bits);
-    gspf_put16(p + 18u, GSPF_PCM_LSB_ALIGNED);
+    /* payload_media_fmt_pcm_t: uint8_t alignment (+6), uint8_t interleaved (+7). */
+    p[18] = (uint8_t)GSPF_PCM_LSB_ALIGNED;
+    p[19] = (uint8_t)GSPF_PCM_INTERLEAVED;
     gspf_put16(p + 20u, m->input_bits);
     gspf_put16(p + 22u, in_q_factor);
     gspf_put16(p + 24u, GSPF_PCM_LITTLE_ENDIAN);
@@ -888,31 +912,119 @@ static inline int gspf_build_wr_data_buffer_v2(uint8_t *out, size_t cap,
     return GSPF_OK;
 }
 
+/* Build PRM_CMD_REQUEST_HW_RSC (0x0100100F, 76 B) for Secondary MI2S IBIT clock.
+ * Matches OnePlusOSS SM8650 audio_prm.c:286-347 & mainline q6prm.c:112-147.
+ */
+static inline int gspf_build_prm_clk_req(uint8_t *out, size_t cap,
+    uint32_t clk_id, uint32_t freq_hz, uint32_t clk_attri, uint32_t clk_root,
+    uint32_t src_port, uint32_t token, size_t *pkt_len_out)
+{
+    uint8_t *p;
+
+    if (!out || !pkt_len_out || !clk_id || !freq_hz || !clk_attri ||
+        gspf_validate_port_token(src_port, token) != GSPF_OK) {
+        return GSPF_EINVAL;
+    }
+    if (cap < GSPF_PKT_PRM_CLK_REQ_BYTES) {
+        return GSPF_EBUF;
+    }
+
+    gspf_zero(out, GSPF_PKT_PRM_CLK_REQ_BYTES);
+    gspf_put_gpr_hdr(out, GSPF_PKT_PRM_CLK_REQ_BYTES,
+                     src_port, GSPF_PRM_PORT, token, GSPF_OP_PRM_REQ_HW_RSC);
+    /* In-band apm_cmd_header_t (payload_size = 36 B). */
+    gspf_put32(out + 36u, GSPF_PKT_PRM_CLK_REQ_BYTES - GSPF_APM_PREFIX_BYTES);
+    p = out + GSPF_APM_PREFIX_BYTES;
+    /* apm_module_param_data_t: inst=PRM(2), pid=PARAM_ID_RSC_AUDIO_HW_CLK, size=20. */
+    gspf_put_param_hdr(p, GSPF_PRM_PORT, GSPF_PID_PRM_AUDIO_HW_CLK, 20u);
+    gspf_put32(p + 16u, 1u); /* num_clock_id = 1 */
+    gspf_put32(p + 20u, clk_id);
+    gspf_put32(p + 24u, freq_hz);
+    gspf_put32(p + 28u, clk_attri);
+    gspf_put32(p + 32u, clk_root);
+
+    *pkt_len_out = GSPF_PKT_PRM_CLK_REQ_BYTES;
+    return GSPF_OK;
+}
+
+/* Build PRM_CMD_RELEASE_HW_RSC (0x01001010, 64 B) for Secondary MI2S IBIT clock.
+ * Matches OnePlusOSS SM8650 audio_prm.c:349-397 & mainline q6prm.c:149-181.
+ */
+static inline int gspf_build_prm_clk_rel(uint8_t *out, size_t cap,
+    uint32_t clk_id, uint32_t src_port, uint32_t token, size_t *pkt_len_out)
+{
+    uint8_t *p;
+
+    if (!out || !pkt_len_out || !clk_id ||
+        gspf_validate_port_token(src_port, token) != GSPF_OK) {
+        return GSPF_EINVAL;
+    }
+    if (cap < GSPF_PKT_PRM_CLK_REL_BYTES) {
+        return GSPF_EBUF;
+    }
+
+    gspf_zero(out, GSPF_PKT_PRM_CLK_REL_BYTES);
+    gspf_put_gpr_hdr(out, GSPF_PKT_PRM_CLK_REL_BYTES,
+                     src_port, GSPF_PRM_PORT, token, GSPF_OP_PRM_REL_HW_RSC);
+    /* In-band apm_cmd_header_t (payload_size = 24 B). */
+    gspf_put32(out + 36u, GSPF_PKT_PRM_CLK_REL_BYTES - GSPF_APM_PREFIX_BYTES);
+    p = out + GSPF_APM_PREFIX_BYTES;
+    /* apm_module_param_data_t: inst=PRM(2), pid=PARAM_ID_RSC_AUDIO_HW_CLK, size=8. */
+    gspf_put_param_hdr(p, GSPF_PRM_PORT, GSPF_PID_PRM_AUDIO_HW_CLK, 8u);
+    gspf_put32(p + 16u, 1u); /* num_clock_id = 1 */
+    gspf_put32(p + 20u, clk_id);
+
+    *pkt_len_out = GSPF_PKT_PRM_CLK_REL_BYTES;
+    return GSPF_OK;
+}
+
 /* ============================================================================
  * 7. GPR Response Decoders & Playback Graph Lifecycle State Machine
  * ============================================================================
+ * Matches OnePlusOSS gpr-lite.c:304-365, AudioReach gsl_graph.c:262-311, and
+ * Linux apr.c:262-313: supports extended GPR header sizes (hdr_size >= 6 words),
+ * ignores client_data/reserved bytes, and reads payloads dynamically at pkt+hs.
  */
-static inline int gspf_check_rsp_gpr(const uint8_t *pkt, size_t len,
-    uint32_t expected_len, uint32_t expected_src_port,
-    uint32_t expected_dst_port, uint32_t expected_token,
-    uint32_t expected_opcode)
+static inline int gspf_parse_rsp_hdr(const uint8_t *pkt, size_t len,
+    size_t min_payload, uint32_t expected_src_port, unsigned allow_apm_src,
+    uint32_t expected_dst_port, uint32_t expected_token, unsigned allow_zero_tok,
+    uint32_t expected_opcode, size_t *hdr_bytes_out)
 {
     uint32_t word0;
+    size_t hs;
+    uint32_t pkt_size;
+    uint32_t src_port;
+    uint32_t tok;
 
-    if (!pkt || len != (size_t)expected_len) {
+    if (!pkt || !hdr_bytes_out || len < GSPF_GPR_HDR_BYTES) {
         return GSPF_EINVAL;
     }
     word0 = gspf_le32(pkt + 0u);
-    if (word0 != ((expected_len << 8) | (GSPF_GPR_HDR_WORDS << 4)) ||
-        pkt[4] != (uint8_t)GSPF_DOMAIN_APPS ||
+    if ((word0 & 0xfu) != 0u) {
+        return GSPF_EINVAL;
+    }
+    hs = (size_t)(((word0 >> 4) & 0xfu) * 4u);
+    pkt_size = word0 >> 8;
+    if (hs < GSPF_GPR_HDR_BYTES || hs > len || (size_t)pkt_size != len ||
+        len - hs < min_payload) {
+        return GSPF_EINVAL;
+    }
+    if (pkt[4] != (uint8_t)GSPF_DOMAIN_APPS ||
         pkt[5] != (uint8_t)GSPF_DOMAIN_ADSP ||
-        pkt[6] != 0u || pkt[7] != 0u ||
-        gspf_le32(pkt + 8u) != expected_src_port ||
         gspf_le32(pkt + 12u) != expected_dst_port ||
-        gspf_le32(pkt + 16u) != expected_token ||
         gspf_le32(pkt + 20u) != expected_opcode) {
         return GSPF_EINVAL;
     }
+    src_port = gspf_le32(pkt + 8u);
+    if (src_port != expected_src_port && src_port != 0u &&
+        !(allow_apm_src && src_port == GSPF_APM_PORT)) {
+        return GSPF_EINVAL;
+    }
+    tok = gspf_le32(pkt + 16u);
+    if (tok != expected_token && !(allow_zero_tok && tok == 0u)) {
+        return GSPF_EINVAL;
+    }
+    *hdr_bytes_out = hs;
     return GSPF_OK;
 }
 
@@ -921,39 +1033,83 @@ static inline int gspf_parse_basic_rsp(const uint8_t *pkt, size_t len,
     uint32_t expected_token, uint32_t expected_cmd_opcode,
     uint32_t *status_out)
 {
+    size_t hs = 0u;
     uint32_t status;
 
     if (!status_out) {
         return GSPF_EINVAL;
     }
-    if (gspf_check_rsp_gpr(pkt, len, GSPF_PKT_BASIC_RSP_BYTES,
-            expected_src_port, expected_dst_port, expected_token,
-            GSPF_OP_BASIC_RSP) != GSPF_OK) {
+    if (gspf_parse_rsp_hdr(pkt, len, 8u, expected_src_port, 1u,
+            expected_dst_port, expected_token, 1u,
+            GSPF_OP_BASIC_RSP, &hs) != GSPF_OK) {
         return GSPF_EINVAL;
     }
-    if (gspf_le32(pkt + 24u) != expected_cmd_opcode) {
+    if (gspf_le32(pkt + hs) != expected_cmd_opcode) {
         return GSPF_EINVAL;
     }
-    status = gspf_le32(pkt + 28u);
+    status = gspf_le32(pkt + hs + 4u);
     *status_out = status;
     return status == 0u ? GSPF_OK : GSPF_EREMOTE;
+}
+
+static inline int gspf_parse_basic_evt_accepted(const uint8_t *pkt, size_t len,
+    uint32_t expected_src_port, uint32_t expected_dst_port,
+    uint32_t expected_token, uint32_t expected_cmd_opcode)
+{
+    size_t hs = 0u;
+
+    if (gspf_parse_rsp_hdr(pkt, len, 4u, expected_src_port, 1u,
+            expected_dst_port, expected_token, 1u,
+            GSPF_OP_BASIC_EVT_ACCEPTED, &hs) != GSPF_OK) {
+        return GSPF_EINVAL;
+    }
+    if (expected_cmd_opcode != 0u && gspf_le32(pkt + hs) != expected_cmd_opcode) {
+        return GSPF_EINVAL;
+    }
+    return GSPF_OK;
+}
+
+static inline int gspf_parse_prm_rsp(const uint8_t *pkt, size_t len,
+    uint32_t expected_dst_port, uint32_t expected_token,
+    uint32_t expected_cmd_opcode, uint32_t expected_rsp_opcode,
+    uint32_t expected_param_id, uint32_t *status_out)
+{
+    size_t hs = 0u;
+    uint32_t status;
+
+    if (!status_out) {
+        return GSPF_EINVAL;
+    }
+    if (gspf_parse_rsp_hdr(pkt, len, 8u, GSPF_PRM_PORT, 0u,
+            expected_dst_port, expected_token, 1u,
+            expected_rsp_opcode, &hs) == GSPF_OK) {
+        if (gspf_le32(pkt + hs) != expected_param_id) {
+            return GSPF_EINVAL;
+        }
+        status = gspf_le32(pkt + hs + 4u);
+        *status_out = status;
+        return status == 0u ? GSPF_OK : GSPF_EREMOTE;
+    }
+    return gspf_parse_basic_rsp(pkt, len, GSPF_PRM_PORT, expected_dst_port,
+                                expected_token, expected_cmd_opcode, status_out);
 }
 
 static inline int gspf_parse_shmem_map_rsp(const uint8_t *pkt, size_t len,
     uint32_t expected_dst_port, uint32_t expected_token,
     uint32_t *mem_map_handle_out)
 {
+    size_t hs = 0u;
     uint32_t handle;
 
     if (!mem_map_handle_out) {
         return GSPF_EINVAL;
     }
-    if (gspf_check_rsp_gpr(pkt, len, GSPF_PKT_SHMEM_MAP_RSP_BYTES,
-            GSPF_APM_PORT, expected_dst_port, expected_token,
-            GSPF_OP_RSP_SHMEM_MAP) != GSPF_OK) {
+    if (gspf_parse_rsp_hdr(pkt, len, 4u, GSPF_APM_PORT, 0u,
+            expected_dst_port, expected_token, 0u,
+            GSPF_OP_RSP_SHMEM_MAP, &hs) != GSPF_OK) {
         return GSPF_EINVAL;
     }
-    handle = gspf_le32(pkt + 24u);
+    handle = gspf_le32(pkt + hs);
     if (handle == 0u) {
         return GSPF_EREMOTE;
     }
@@ -966,20 +1122,21 @@ static inline int gspf_parse_wr_done_v2_rsp(const uint8_t *pkt, size_t len,
     uint32_t expected_token, uint64_t *buf_pa_out,
     uint32_t *mem_map_handle_out, uint32_t *status_out)
 {
+    size_t hs = 0u;
     uint32_t status;
 
     if (!buf_pa_out || !mem_map_handle_out || !status_out) {
         return GSPF_EINVAL;
     }
-    if (gspf_check_rsp_gpr(pkt, len, GSPF_PKT_WR_DONE_V2_BYTES,
-            shmem_inst_id, expected_dst_port, expected_token,
-            GSPF_OP_RSP_WR_SHMEM_DONE_V2) != GSPF_OK) {
+    if (gspf_parse_rsp_hdr(pkt, len, 32u, shmem_inst_id, 0u,
+            expected_dst_port, expected_token, 0u,
+            GSPF_OP_RSP_WR_SHMEM_DONE_V2, &hs) != GSPF_OK) {
         return GSPF_EINVAL;
     }
-    *buf_pa_out = (uint64_t)gspf_le32(pkt + 24u) |
-                  ((uint64_t)gspf_le32(pkt + 28u) << 32);
-    *mem_map_handle_out = gspf_le32(pkt + 32u);
-    status = gspf_le32(pkt + 36u);
+    *buf_pa_out = (uint64_t)gspf_le32(pkt + hs + 0u) |
+                  ((uint64_t)gspf_le32(pkt + hs + 4u) << 32);
+    *mem_map_handle_out = gspf_le32(pkt + hs + 8u);
+    status = gspf_le32(pkt + hs + 12u);
     *status_out = status;
     return status == 0u ? GSPF_OK : GSPF_EREMOTE;
 }
