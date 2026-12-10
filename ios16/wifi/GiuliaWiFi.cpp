@@ -702,7 +702,11 @@ static int gw_bringup(giulia_wifi_runtime *r) {
     r->error_domain="DATA";r->operation="datapath-prepare";
     e=gn_prepare(r);if(e)return e;
     r->error_domain="WMI";r->operation="wmi-initialize";
-    r->stage=7;e=gww_initialize(&r->wmi,&r->wio,r->mac);if(e)return e;
+    r->stage=7;e=gww_initialize(&r->wmi,&r->wio,r->mac);
+    if(e){IOLog("GIULIA WMI: fail err=%u htc=%u ep=%u ct=%u c=%u cs=%u mm=%u sr=%u ext=%u ext2=%u fr=%u\n",
+        (unsigned)e,r->wmi.htc_ready,r->wmi.endpoint,r->wmi.credit_total,r->wmi.credits,
+        r->wmi.credit_size,r->wmi.max_message,r->wmi.service_ready,r->wmi.service_ext,
+        r->wmi.service_ext2,r->wmi.fw_ready);return e;}
     r->operation="regulatory-country";
     e=gww_set_country_cn(&r->wmi,&r->wio);if(e)return e;
     r->error_domain="DATA";r->operation="datapath-start";

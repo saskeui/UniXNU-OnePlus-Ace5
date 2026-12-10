@@ -30,6 +30,11 @@ on:
         description: Include the unified modem framework and shared platform resource broker (requires GUI)
         type: boolean
         default: false
+      dualboot_ios_root:
+        description: Optional post-repartition sda LBA 0..1 CRC32 (e.g. 0x12345678) to bind UFS strictly to sda16 ios_root
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 env:
@@ -177,7 +182,11 @@ jobs:
           git -C dxb fetch -q --depth 1 https://github.com/blacktop/darwin-xnu-build 663906528d1cd5ea8fde7de6f16de73db9511549
           git -C dxb checkout -q FETCH_HEAD
           python3 reference/tools/strict_profile_patches.py dxb/build.sh
-          python3 scripts/prepare-ios16.py --reference reference --work profile-source --out profile ${{ inputs.profile == 'gui' && '--gui' || '' }} ${{ inputs.touch && '--touch' || '' }} ${{ inputs.wifi && '--wifi' || '' }} ${{ inputs.gpu && '--gpu' || '' }} ${{ inputs.audio && '--audio' || '' }} ${{ inputs.modem && '--modem' || '' }}
+          DUALBOOT_ARGS=()
+          if [ -n '${{ inputs.dualboot_ios_root }}' ]; then
+            DUALBOOT_ARGS=(--dualboot-ios-root '${{ inputs.dualboot_ios_root }}')
+          fi
+          python3 scripts/prepare-ios16.py --reference reference --work profile-source --out profile ${{ inputs.profile == 'gui' && '--gui' || '' }} ${{ inputs.touch && '--touch' || '' }} ${{ inputs.wifi && '--wifi' || '' }} ${{ inputs.gpu && '--gpu' || '' }} ${{ inputs.audio && '--audio' || '' }} ${{ inputs.modem && '--modem' || '' }} "${DUALBOOT_ARGS[@]}"
           python3 tests/ios16_terminal_profile.py profile
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I profile-source/vermeer tests/ios16_dma.c -o /tmp/dma-test
           /tmp/dma-test
@@ -224,6 +233,9 @@ jobs:
           fi
           if [ '${{ inputs.gpu }}' = true ]; then
             python3 scripts/check-ios16-gpu-kernel.py dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+          fi
+          if [ -n '${{ inputs.dualboot_ios_root }}' ]; then
+            python3 -c "from pathlib import Path; b=Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes(); assert b'ios_root first=%llu blocks=%llu' in b, 'Missing dualboot ios_root binding in kernel'"
           fi
           if [ '${{ inputs.modem }}' = true ]; then
             python3 -c "import sys; sys.path.insert(0,'scripts'); from pathlib import Path; from ios16_modem import kernel_declaration; d=kernel_declaration(Path('dxb/fakeroot/System/Library/Kernels/kernel.development.sweet').read_bytes()); assert d['modem_runtime_included'] and d['modem_platform_broker_included']"

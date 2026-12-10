@@ -16,12 +16,25 @@ int main(void) {
  assert(!vusb_dma_allowed(gPhysBase+gPhysSize,0x4000,36));
  assert(!vusb_dma_allowed(gPhysBase+1,0x4000,36));
  assert(!vusb_dma_allowed(UINT64_MAX-0x3fff,0x4000,64));
+#if VI_FIRST == 52931584ULL
+ assert(VI_PART_BLOCKS==8388608ULL);
+ assert(vi_write_allowed(1,52931584ULL,8388608ULL,52931584ULL,2));
+ assert(!vi_write_allowed(1,3920350ULL,57400861ULL,3920350ULL,2));
+ assert(!vi_write_allowed(1,3920350ULL,49011234ULL,3920350ULL,2));
+ assert(!vi_write_allowed(1,52931584ULL,8388608ULL,52931583ULL,1));
+ assert(!vi_write_allowed(1,2570304ULL,59272123ULL,2570304ULL,2));
+ assert(VU_DMA_SIZE==0x24000U);
+ assert(vi_write_allowed(1,52931584ULL,8388608ULL,52931584ULL,32));
+ assert(!vi_write_allowed(1,52931584ULL,8388608ULL,52931584ULL,33));
+ assert(!vi_write_allowed(1,52931584ULL,8388608ULL,52931584ULL+4194304ULL-1,2));
+#else
  assert(vi_write_allowed(1,3920350,57400861,3920350,2));
  assert(!vi_write_allowed(1,2570304,59272123,2570304,2));
  assert(VU_DMA_SIZE==0x24000U);
  assert(vi_write_allowed(1,3920350,57400861,3920350,32));
  assert(!vi_write_allowed(1,3920350,57400861,3920350,33));
  assert(!vi_write_allowed(1,3920350,57400861,3920350+4194304-1,2));
+#endif
  assert(!vu_dma_allowed(gPhysBase+gPhysSize-0x20000,1,0x01000000,0x5111));
  gPhysSize=1;
  assert(!vusb_dma_allowed(gPhysBase,0x4000,36));

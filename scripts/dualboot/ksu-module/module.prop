@@ -1,0 +1,6 @@
+id=ace5_ios16_dualboot
+name=Ace 5 iOS 16 Dual-Boot Switcher
+version=v1.0
+versionCode=100
+author=saskeui / UniXNU-OnePlus-Ace5
+description=1-tap PC-free switch from untouched ColorOS 16 (Slot A) to single-trial 8-core iOS 16 (Slot B, tries=1). Any reboot from iOS 16 auto-returns to ColorOS 16.
