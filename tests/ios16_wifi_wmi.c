@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "fixtures/ath12k_wifi_station_layout.h"
 #include "../ios16/wifi/giulia_wifi_wmi.h"
-struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
+struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,chan_list_sent,chan_list_active_chans,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
 static int mock_alloc(void *v,size_t n,uint64_t *pa,void **va) {
     struct fixture *f=v;if(!n || n>sizeof(f->mem_pool)-f->mem_used)return 1;
     uint8_t *p=f->mem_pool+f->mem_used;memset(p,0xaa,n);
@@ -169,6 +169,26 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
         f->encap_params++;return 0;
     }
     if(msg==0x3a004){assert(bytes==28&&gwq_u16(cmd+6)==647&&gwq_u32(cmd+8)==0&&cmd[16]=='C'&&cmd[17]=='N');f->country_pending=3;return 0;}
+    if(msg==0x3003) {
+        /* WMI_SCAN_CHAN_LIST_CMDID: fixed param (tag 79, len 12) + ARRAY_STRUCT (tag 18) of 22 wmi_channel (tag 80, len 24). */
+        assert(bytes==8+4+16+4+GWW_SCAN_CHANNELS*28u);
+        assert(gwq_u16(cmd+4)==12u && gwq_u16(cmd+6)==79u);
+        assert(gwq_u32(cmd+8)==GWW_SCAN_CHANNELS && gwq_u32(cmd+12)==0u && gwq_u32(cmd+16)==0u);
+        assert(gwq_u16(cmd+20)==GWW_SCAN_CHANNELS*28u && gwq_u16(cmd+22)==18u);
+        unsigned active=0;
+        for(unsigned i=0;i<GWW_SCAN_CHANNELS;i++) {
+            const uint8_t *ch=cmd+24+i*28u;
+            assert(gwq_u16(ch)==24u && gwq_u16(ch+2)==80u);
+            unsigned freq=gwq_u32(ch+4);
+            assert(freq==gww_scan_frequencies[i] && gwq_u32(ch+8)==freq && gwq_u32(ch+12)==0u);
+            unsigned info=gwq_u32(ch+16);
+            assert((info&0x3fu)==(freq<3000u?1u:0u) && (info&(1u<<11)) && (info&(1u<<17)));
+            assert(((info&(1u<<12))!=0)==(freq>=3000u));
+            if(!(info&(1u<<7))){active++;assert(((gwq_u32(ch+20)>>16)&0xffu)==20u && ((gwq_u32(ch+24)>>8)&0xffu)==20u);}
+            else assert(gwq_u32(ch+20)==0u && gwq_u32(ch+24)==0u);
+        }
+        f->chan_list_sent++;f->chan_list_active_chans=active;return 0;
+    }
     if(msg==WMI_STOP_SCAN_CMDID){assert(bytes==12+sizeof(struct wmi_stop_scan_cmd));return 0;}
     assert(msg==0x3001);assert(bytes==276&&gwq_u32(cmd+4+60)==0x10001&&gwq_u32(cmd+4+68)==22);
     assert(gwq_u16(cmd+166)==16&&gwq_u32(cmd+168)==2412&&gwq_u32(cmd+252)==5825);return 0;
@@ -184,6 +204,7 @@ static void beacon(struct fixture *f,int corrupt){
 int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(f->s.vdev&&f->s.fw_ready&&f->encap_params==2);
     assert(f->s.hw_valid&&f->s.service_ext&&!f->s.pdev&&!f->s.pmac&&f->s.fw_pdev==1&&f->s.num_phy==2&&f->s.max_bssid_indicator==4);assert(gww_service(&f->s,117)&&gww_service(&f->s,79));
     assert(!gww_set_country_cn(&f->s,&f->io) && f->s.regulatory.valid && !f->country_pending && f->time>=3);
+    assert(f->chan_list_sent==1 && f->chan_list_active_chans==13 && f->s.chan_list_count==GWW_SCAN_CHANNELS && f->s.chan_list_active==13);
     unsigned sent=f->sent;assert(!gww_set_country_cn(&f->s,&f->io) && f->sent==sent);
     assert(!gww_scan(&f->s,&f->io));assert(gww_scan(&f->s,&f->io)==GWW_BUSY);beacon(f,1);assert(!f->s.bss_count);beacon(f,0);
     assert(f->s.bss_count==1&&f->s.bss[0].ssid_len==3&&f->s.bss[0].rssi==-54&&f->s.bss[0].capability==0x11);
@@ -303,8 +324,16 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
     {
         f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(!gww_set_country_cn(&f->s,&f->io));
         assert(!gww_scan(&f->s,&f->io));
-        /* Mismatched scan event increments scan_event_mismatches without ending scan. */
-        scan_event(f,1,0,f->s.scan_id+5);assert(f->s.scan_events==1 && f->s.scan_event_mismatches==1 && f->s.scanning);
+        /* Mismatched scan event increments scan_event_mismatches and records trace entry without ending scan. */
+        scan_event(f,1,0,f->s.scan_id+5);
+        assert(f->s.scan_events==1 && f->s.scan_event_mismatches==1 && f->s.scanning);
+        assert(f->s.scan_ev_log_count==1 && f->s.scan_ev_log[0].event==1 && f->s.scan_ev_log[0].scan_id==f->s.scan_id+5);
+        /* Dynamic regulatory update refreshes WMI_SCAN_CHAN_LIST_CMDID via gww_tick once scan ends. */
+        scan_event(f,1,0,f->s.scan_id);scan_event(f,2,0,f->s.scan_id);assert(!f->s.scanning);
+        assert(f->s.scan_ev_log_count==3 && f->s.scan_ev_log[2].event==2 && f->s.scan_ev_log[2].reason==0);
+        unsigned prev_cl=f->chan_list_sent;f->s.regulatory.generation++;
+        gww_tick(&f->s,&f->io);assert(f->chan_list_sent==prev_cl+1 && f->s.chan_list_generation==f->s.regulatory.generation);
+        assert(!gww_scan(&f->s,&f->io));assert(f->s.scan_ev_log_count==0);
         /* 2.4 GHz channel=6 (2437 MHz), chan_freq=0, rssi=0, snr=37 -> rssi=-58. */
         uint8_t b[160]={0};gwq_w32(b,0x7001);gww_tlv(b+4,44,68);
         gwq_w32(b+8+0,6);gwq_w32(b+8+4,37);gwq_w32(b+8+16,44);gwq_w32(b+8+44,0);gwq_w32(b+8+64,0);

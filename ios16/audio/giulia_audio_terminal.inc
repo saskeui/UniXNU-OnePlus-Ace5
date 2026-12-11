@@ -265,7 +265,8 @@ static int gaudio_command(const char *cmd)
     }
     if (cmd && (!strcmp(cmd, "audio.adsp.status") || !strcmp(cmd, "audio.adsp.start") ||
                 !strcmp(cmd, "audio.adsp.stop") || !strcmp(cmd, "audio.adsp.spf") ||
-                !strcmp(cmd, "audio.adsp.tone"))) {
+                !strcmp(cmd, "audio.adsp.tone") || !strcmp(cmd, "audio.adsp.chime") ||
+                !strcmp(cmd, "audio.adsp.bridge") || !strcmp(cmd, "audio.adsp.bridge_stop"))) {
         printf("GIULIA AUDIO ADSP: command=%s compiled=0 stage=not-compiled writes=0\n", cmd);
         return 1;
     }

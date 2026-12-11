@@ -192,6 +192,8 @@ extern "C" {
 #define GIVP_REG_WRAPPER_TZ_AXI_CLK     (GIVP_WRAPPER_TZ_BASE + UINT32_C(0x014))
 #define GIVP_REG_WRAPPER_TZ_QNS_RESET   (GIVP_WRAPPER_TZ_BASE + UINT32_C(0x018))
 
+#define GIVP_REG_VCODEC_SS_IDLE_STATUS0 UINT32_C(0x000070)
+
 #define GIVP_REG_AON_MVP_NOC_LPI_CTRL   (GIVP_AON_BASE + UINT32_C(0x000))
 #define GIVP_REG_AON_MVP_NOC_LPI_STAT   (GIVP_AON_BASE + UINT32_C(0x004))
 
@@ -219,6 +221,11 @@ extern "C" {
 #define GIVP_CORE_BRIDGE_SW_RESET       UINT32_C(0x00000001)
 #define GIVP_CORE_BRIDGE_HW_RST_DIS     UINT32_C(0x00000002)
 #define GIVP_PRESET_A013C_VALUE         UINT32_C(0x00000099)
+#define GIVP_WRAPPER_CORE_PWR_ON_BIT    UINT32_C(0x00000002)
+#define GIVP_VCODEC_IDLE_BIT            UINT32_C(0x00400000)
+#define GIVP_AON_LPI_REQ_PWR_DOWN       UINT32_C(0x00000001)
+#define GIVP_AON_LPI_STATUS_DONE        UINT32_C(0x00000001)
+#define GIVP_AON_LPI_STATUS_BUSY        UINT32_C(0x00000006)
 
 /* HFIv2 queue and packet constants (iris_hfi_queue.h / iris_hfi_gen2_defines.h). */
 #define GIVP_HFI_QTBL_REGION_BYTES      UINT32_C(4096)
@@ -1278,8 +1285,8 @@ static inline void givp_iris33_apply_presets(const struct givp_ops *ops)
     ops->mmio_write32(ops->cookie, GIVP_REG_CPU_CS_PRESET_A013C, GIVP_PRESET_A013C_VALUE);
 }
 
-/* Pulse SM8650 CPU_CS_AHB_BRIDGE_SYNC_RESET (0x0a0160: 3 -> 2 -> 0) after
- * HFI_CTRL_READY, matching mainline iris_vpu_set_hwmode. */
+/* Pulse SM8650 CPU_CS_AHB_BRIDGE_SYNC_RESET (0x0a0160: 3 -> 2 -> 0) during
+ * MVS0 hardware power-off, matching mainline iris_vpu33_power_off_hardware. */
 static inline void givp_iris33_pulse_ahb_bridge(const struct givp_ops *ops)
 {
     if (!ops || !ops->mmio_write32) {
@@ -1290,6 +1297,87 @@ static inline void givp_iris33_pulse_ahb_bridge(const struct givp_ops *ops)
     ops->mmio_write32(ops->cookie, GIVP_REG_AHB_BRIDGE_SYNC_RESET,
                       GIVP_CORE_BRIDGE_HW_RST_DIS);
     ops->mmio_write32(ops->cookie, GIVP_REG_AHB_BRIDGE_SYNC_RESET, UINT32_C(0));
+}
+
+/* SM8650 HPG 6.1.1 Iris v3.3 MNoC LPI quiesce & AHB2AHB bridge sync reset
+ * (verbatim mainline iris_vpu3x.c:iris_vpu33_power_off_hardware & OnePlus
+ * msm_vidc_iris33.c:__power_off_iris33_hardware). MUST run AFTER PAS_SHUTDOWN(9)
+ * and BEFORE disabling video_cc_mvs0_clk / collapsing video_cc_mvs0_gdsc. */
+static inline int givp_iris33_mvs0_lpi_quiesce(const struct givp_ops *ops,
+                                               uint32_t *lpi_status_out)
+{
+    uint32_t pwr_st;
+    uint32_t clk_cfg;
+    uint32_t idle_val;
+    uint32_t lpi_val;
+    uint32_t i;
+
+    if (lpi_status_out) {
+        *lpi_status_out = 0u;
+    }
+    if (!ops || !ops->mmio_read32 || !ops->mmio_write32 || !ops->delay_us) {
+        return GIVP_ERR_ARG;
+    }
+
+    pwr_st = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_CORE_PWR_STAT);
+    if (pwr_st == UINT32_C(0xffffffff)) {
+        return GIVP_ERR_STATE;
+    }
+    if ((pwr_st & GIVP_WRAPPER_CORE_PWR_ON_BIT) == 0u) {
+        return GIVP_OK; /* MVS0 hardware is already power-collapsed. */
+    }
+
+    /* Ensure core clock branch is unhalted before reading VCODEC idle status. */
+    clk_cfg = ops->mmio_read32(ops->cookie, GIVP_REG_WRAPPER_CORE_CLK_CFG);
+    if (clk_cfg != 0u && clk_cfg != UINT32_C(0xffffffff)) {
+        ops->mmio_write32(ops->cookie, GIVP_REG_WRAPPER_CORE_CLK_CFG, UINT32_C(0));
+    }
+
+    for (i = 0u; i < 10u; ++i) {
+        idle_val = ops->mmio_read32(ops->cookie, GIVP_REG_VCODEC_SS_IDLE_STATUS0);
+        if (idle_val == UINT32_C(0xffffffff)) {
+            return GIVP_ERR_STATE;
+        }
+        if ((idle_val & GIVP_VCODEC_IDLE_BIT) != 0u) {
+            break;
+        }
+        if (ops->delay_us(ops->cookie, 2000u) != 0) {
+            break;
+        }
+    }
+
+    /* Bounded SM8650 HPG 6.1.1 AON_WRAPPER_MVP_NOC_LPI handshake. */
+    lpi_val = 0u;
+    for (i = 0u; i < 100u; ++i) {
+        ops->mmio_write32(ops->cookie, GIVP_REG_AON_MVP_NOC_LPI_CTRL,
+                          GIVP_AON_LPI_REQ_PWR_DOWN);
+        (void)ops->delay_us(ops->cookie, 15u);
+        lpi_val = ops->mmio_read32(ops->cookie, GIVP_REG_AON_MVP_NOC_LPI_STAT);
+        if (lpi_val == UINT32_C(0xffffffff)) {
+            break;
+        }
+        if ((lpi_val & GIVP_AON_LPI_STATUS_DONE) != 0u
+            || (lpi_val & GIVP_AON_LPI_STATUS_BUSY) == 0u) {
+            break;
+        }
+        ops->mmio_write32(ops->cookie, GIVP_REG_AON_MVP_NOC_LPI_CTRL, UINT32_C(0));
+        (void)ops->delay_us(ops->cookie, 15u);
+    }
+    for (i = 0u; i < 10u; ++i) {
+        lpi_val = ops->mmio_read32(ops->cookie, GIVP_REG_AON_MVP_NOC_LPI_STAT);
+        if (lpi_val == UINT32_C(0xffffffff) || (lpi_val & GIVP_AON_LPI_STATUS_DONE) != 0u) {
+            break;
+        }
+        (void)ops->delay_us(ops->cookie, 200u);
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_AON_MVP_NOC_LPI_CTRL, UINT32_C(0));
+    if (lpi_status_out) {
+        *lpi_status_out = lpi_val;
+    }
+
+    givp_iris33_pulse_ahb_bridge(ops);
+    return ((lpi_val != UINT32_C(0xffffffff)) && (lpi_val & GIVP_AON_LPI_STATUS_DONE) != 0u)
+        ? GIVP_OK : GIVP_ERR_HFI_PC_PREP;
 }
 
 static inline int givp_ops_valid(const struct givp_ops *ops)

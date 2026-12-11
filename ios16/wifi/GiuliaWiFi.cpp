@@ -157,6 +157,8 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
         uint8_t bssid[6];char ssid[33];uint8_t ssid_len;
         uint16_t frequency,beacon,capability;int16_t rssi,noise;
     } snap[16];
+    struct gww_scan_ev_log ev_log[8];
+    unsigned ev_log_count=0;
     unsigned count=0,copied=0,scan_status=0,scan_ev=0,last_ev=0,last_rsn=0,ev_mis=0;
     unsigned mgmt_ev=0,mgmt_bcn=0,mgmt_drop=0,mgmt_dr=0,last_len=0,last_freq=0,last_ch=0,last_snr=0,last_st=0,last_fc=0;
     int last_rssi=0;uint32_t scan_id=0;
@@ -165,6 +167,8 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
     copied=count>16u?16u:count;
     scan_id=r->wmi.scan_id;scan_status=r->wmi.scan_status;
     scan_ev=r->wmi.scan_events;last_ev=r->wmi.last_scan_event;last_rsn=r->wmi.last_scan_reason;ev_mis=r->wmi.scan_event_mismatches;
+    ev_log_count=r->wmi.scan_ev_log_count>8u?8u:r->wmi.scan_ev_log_count;
+    for(unsigned i=0;i<ev_log_count;i++)ev_log[i]=r->wmi.scan_ev_log[i];
     mgmt_ev=r->wmi.mgmt_rx_events;mgmt_bcn=r->wmi.mgmt_rx_beacons;mgmt_drop=r->wmi.mgmt_rx_drops;mgmt_dr=r->wmi.mgmt_rx_drop_reason;
     last_len=r->wmi.mgmt_rx_last_len;last_freq=r->wmi.mgmt_rx_last_freq;last_ch=r->wmi.mgmt_rx_last_chan;
     last_snr=r->wmi.mgmt_rx_last_snr;last_rssi=r->wmi.mgmt_rx_last_rssi;last_st=r->wmi.mgmt_rx_last_status;last_fc=r->wmi.mgmt_rx_last_fc;
@@ -183,6 +187,9 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
         source?source:"unknown",count,copied,scan_id,scan_status);
     IOLog("GIULIA WIFI SCAN DIAG: ev=%u last=%u/%u mis=%u mgmt=%u bcn=%u drop=%u(r=%u) last=fc:0x%x,len:%u,ch:%u,freq:%u,snr:%u,rssi:%d,st:0x%x\n",
         scan_ev,last_ev,last_rsn,ev_mis,mgmt_ev,mgmt_bcn,mgmt_drop,mgmt_dr,last_fc,last_len,last_ch,last_freq,last_snr,last_rssi,last_st);
+    for(unsigned i=0;i<ev_log_count;i++)
+        IOLog("GIULIA WIFI SCAN EV[%u]: ev=0x%x reason=%u freq=%u req=0x%x id=0x%x vdev=%u\n",
+            i,ev_log[i].event,ev_log[i].reason,ev_log[i].freq,ev_log[i].req_id,ev_log[i].scan_id,ev_log[i].vdev_id);
     for(unsigned i=0;i<copied;i++) {
         const char *name=snap[i].ssid_len?snap[i].ssid:"<hidden>";
         IOLog("GIULIA WIFI BSS: [%u] ch=%u freq=%u rssi=%d noise=%d bi=%u cap=0x%x bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%s\"\n",
@@ -863,6 +870,8 @@ static __attribute__((noinline)) int gw_bringup(giulia_wifi_runtime *r) {
         r->wmi.regulatory.min_bw[0],r->wmi.regulatory.max_bw[0],
         r->wmi.regulatory.min_bw[1],r->wmi.regulatory.max_bw[1],
         r->wmi.regulatory.last_tag0,r->wmi.regulatory.last_len0);
+    IOLog("GIULIA WMI: chan_list ok count=%u active=%u gen=%u\n",
+        r->wmi.chan_list_count,r->wmi.chan_list_active,r->wmi.chan_list_generation);
     r->error_domain="DATA";r->operation="datapath-start";
     e=gn_start(r);
     if(e){IOLog("GIULIA DP: start fail err=%u stage=%u ep=%u ver=0x%x\n",

@@ -578,6 +578,9 @@ static void terminal_scan_and_bss() {
         else if(i==1){b.ssid_len=4;b.ssid[0]='A';b.ssid[1]=0x01;b.ssid[2]=0x7f;b.ssid[3]='Z';}
         else {b.ssid_len=3;b.ssid[0]='A';b.ssid[1]='P';b.ssid[2]=(uint8_t)('0'+(i%10));}
     }
+    r.wmi.scan_ev_log_count=2;
+    r.wmi.scan_ev_log[0]={1,0,2412,0xa001,0xa005,0};
+    r.wmi.scan_ev_log[1]={2,0,0,0xa001,0xa005,0};
     gw_log_bss_snapshot(&r,"terminal");assert(!f.lock.locked);
     gw_notice(&r,0,0xa005);assert(r.scan_dump_pending==1 && r.scan_notice_pending==1);
 }

@@ -53,8 +53,12 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertIn('"platform.nfc.probe"', src)
         self.assertIn('"platform.vpu.probe"', src)
         self.assertIn('"platform.vpu.status"', src)
+        self.assertIn('"platform.vpu.pas"', src)
         self.assertIn('"platform.vpu.start"', src)
         self.assertIn('"platform.cam.probe"', src)
+        self.assertIn('kernel_thread_start(giulia_platform_vpu_worker', src)
+        self.assertIn('gmsp_vpu_mvs0_acquire(&pwrIo, &ctx->pwr)', src)
+        self.assertIn('givp_iris33_mvs0_lpi_quiesce(&vpuOps, &lpiStat)', src)
         self.assertIn('giulia_platform_media_probe_opted_in()', src)
         self.assertIn('gmsp_gpio_is_tz_reserved(gpio)', src)
         self.assertIn('gmsp_aarch64_mmio_write32', src)
@@ -83,9 +87,10 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertIn('"platform.nfc.probe"', inc)
         self.assertIn('"platform.vpu.probe"', inc)
         self.assertIn('"platform.vpu.status"', inc)
+        self.assertIn('"platform.vpu.pas"', inc)
         self.assertIn('"platform.vpu.start"', inc)
         self.assertIn('"platform.cam.probe"', inc)
-        self.assertIn('GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.start,platform.cam.probe compiled=%u', inc)
+        self.assertIn('GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.cam.probe compiled=%u', inc)
 
     def test_platform_media_terminal_host_execution_leak_free(self):
         compiler = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++')
@@ -342,11 +347,13 @@ int main()
     gLogs.clear(); gMappedPhys.clear();
     assert(giulia_platform_terminal("platform.nfc.probe") == 1);
     assert(giulia_platform_terminal("platform.vpu.probe") == 1);
+    assert(giulia_platform_terminal("platform.vpu.pas") == 1);
     assert(giulia_platform_terminal("platform.vpu.start") == 1);
     assert(giulia_platform_terminal("platform.cam.probe") == 1);
     assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
     assert(logs_contain("GIULIA NFC: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA VPU: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
+    assert(logs_contain("GIULIA VPU: pas disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA VPU: start disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA CAM: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
 
@@ -361,6 +368,7 @@ int main()
     gLogs.clear(); gMappedPhys.clear();
     assert(giulia_platform_terminal("platform.nfc.probe") == 1);
     assert(giulia_platform_terminal("platform.vpu.probe") == 1);
+    assert(giulia_platform_terminal("platform.vpu.pas") == 1);
     assert(giulia_platform_terminal("platform.vpu.start") == 1);
     assert(giulia_platform_terminal("platform.cam.probe") == 1);
     assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
@@ -379,6 +387,8 @@ int main()
     assert(giulia_media_rw_write_allowed(GMSP_SPACE_TLMM, GMSP_NFC_GPIO_SDA * GMSP_TLMM_STRIDE) == 1);
     assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, GMSP_GCC_APCS_VOTE1) == 1);
     assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR) == 1);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR) == 1);
+    assert(giulia_media_rw_write_allowed(GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR) == 1);
     assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR) == 1);
     assert(giulia_media_rw_write_allowed(GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR) == 1);
     assert(giulia_media_rw_write_allowed(GMSP_SPACE_GCC, 0x0u) == 0);
@@ -415,6 +425,7 @@ int main()
     assert(logs_contain("platform.nfc.probe"));
     assert(logs_contain("platform.vpu.probe"));
     assert(logs_contain("platform.vpu.status"));
+    assert(logs_contain("platform.vpu.pas"));
     assert(logs_contain("platform.vpu.start"));
     assert(logs_contain("platform.cam.probe"));
     assert(giulia_platform_terminal("audio.status") == 0);

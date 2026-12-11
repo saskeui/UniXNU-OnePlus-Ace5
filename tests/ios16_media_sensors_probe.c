@@ -759,11 +759,17 @@ static int mock_live_write32(void *cookie, unsigned space, uint32_t offset, uint
         } else {
             mock_set(&m->base, GMSP_SPACE_VIDEOCC, offset, value & ~GMSP_GDSCR_PWR_ON);
         }
+    } else if (space == GMSP_SPACE_VIDEOCC && offset == GMSP_VIDEOCC_MVS0_GDSCR) {
+        if ((value & GMSP_GDSCR_SW_COLLAPSE) == 0u && m->vpu_mvs0c_allow_pwron) {
+            mock_set(&m->base, GMSP_SPACE_VIDEOCC, offset, value | GMSP_GDSCR_PWR_ON);
+        } else {
+            mock_set(&m->base, GMSP_SPACE_VIDEOCC, offset, value & ~GMSP_GDSCR_PWR_ON);
+        }
     } else if (space == GMSP_SPACE_VIDEOCC && offset == GMSP_VIDEOCC_MVS0_CMD_RCGR) {
         mock_set(&m->base, GMSP_SPACE_VIDEOCC, offset, value & ~(GMSP_RCG_CMD_UPDATE | GMSP_RCG_CMD_ROOT_OFF));
     } else if (space == GMSP_SPACE_VIDEOCC &&
-               (offset == GMSP_VIDEOCC_MVS0C_CBCR || offset == GMSP_VIDEOCC_AHB_CBCR ||
-                offset == GMSP_VIDEOCC_XO_CBCR)) {
+               (offset == GMSP_VIDEOCC_MVS0C_CBCR || offset == GMSP_VIDEOCC_MVS0_CBCR ||
+                offset == GMSP_VIDEOCC_AHB_CBCR || offset == GMSP_VIDEOCC_XO_CBCR)) {
         uint32_t next = (value & GMSP_CBCR_CLK_ENABLE) ? (value & ~GMSP_CBCR_CLK_OFF) : (value | GMSP_CBCR_CLK_OFF);
         mock_set(&m->base, GMSP_SPACE_VIDEOCC, offset, next);
     } else if (space == GMSP_SPACE_NFC_I2C) {
@@ -1085,17 +1091,40 @@ static void test_vpu_live_probe(void)
     assert(res.videocc_probed == 1u && res.writes_videocc == 0u && res.writes_iris == 0u);
     assert(m.base.space_reads[GMSP_SPACE_IRIS_VPU] == 0u && res.restore_failed == 0u);
 
-    /* 4. VPU power lease acquire + release round-trip (used by platform.vpu.start). */
+    /* 4. VPU power lease acquire + release round-trip (MVS0C-only for platform.vpu.pas
+     *    and layered MVS0 acquire/release for full platform.vpu.start). */
     {
         struct gmsp_vpu_power_lease lease;
         seed_live_ace5_cold_state(&m);
         m.vpu_mvs0c_allow_pwron = 1;
         assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_OK);
         assert(lease.active == 1u && lease.mvs0c_uncollapsed == 1u);
+        assert(lease.mvs0_active == 0u && lease.mvs0_uncollapsed == 0u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+        assert(gmsp_vpu_mvs0_acquire(&io, &lease) == GMSP_OK);
+        assert(lease.mvs0_active == 1u && lease.mvs0_uncollapsed == 1u &&
+               lease.mvs0_gdsc_on == 1u && lease.mvs0_clk_on == 1u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR) & GMSP_GDSCR_PWR_ON) != 0u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR) & GMSP_CBCR_CLK_OFF) == 0u);
+        gmsp_vpu_mvs0_release(&io, &lease);
+        assert(lease.mvs0_active == 0u && lease.mvs0_uncollapsed == 0u && lease.restore_failed == 0u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR) & GMSP_CBCR_CLK_OFF) != 0u);
         gmsp_vpu_power_release(&io, &lease);
         assert(lease.active == 0u && lease.restore_failed == 0u);
         assert(mock_live_get(&m, GMSP_SPACE_GCC, GMSP_GCC_VIDEO_AHB_CBCR) == 0x80000002u);
         assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+
+        /* MVS0 acquire fails closed if PWR_ON never asserts (rolls back MVS0 without dropping MVS0C). */
+        seed_live_ace5_cold_state(&m);
+        m.vpu_mvs0c_allow_pwron = 1;
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_OK);
+        m.vpu_mvs0c_allow_pwron = 0; /* block MVS0 PWR_ON */
+        assert(gmsp_vpu_mvs0_acquire(&io, &lease) == GMSP_E_GDSC_OFF);
+        assert(lease.mvs0_active == 0u && lease.mvs0_uncollapsed == 0u && lease.active == 1u);
+        assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+        gmsp_vpu_power_release(&io, &lease);
+        assert(lease.active == 0u && lease.restore_failed == 0u);
     }
 
     /* 5. Formatter edge cases. */

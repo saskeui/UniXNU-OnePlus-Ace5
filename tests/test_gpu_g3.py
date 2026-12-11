@@ -17,6 +17,7 @@ from ios16_gpu_patch import gpu_patch
 
 HARNESS = r'''
 #include <cassert>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -162,6 +163,132 @@ static uint32_t g_sim_cs_consts[256];
 static uint64_t g_sim_cs_uche_addrs[512];
 static uint32_t g_sim_cs_uche_vals[512];
 static uint32_t g_sim_cs_uche_cnt = 0;
+static uint32_t g_sim_vis_override = 0;
+static uint32_t g_sim_draw_states_dis = 0;
+
+static float sim_u32_f32(uint32_t u) { float f; memcpy(&f, &u, 4u); return f; }
+static uint32_t sim_f32_u32(float f) { uint32_t u; memcpy(&u, &f, 4u); return u; }
+static uint32_t sim_clamp_u8(float x) {
+    if (x <= 0.0f) return 0u;
+    if (x >= 1.0f) return 255u;
+    float s = std::floor(x * 255.0f + 0.5f);
+    return s <= 0.0f ? 0u : (s >= 255.0f ? 255u : (uint32_t)s);
+}
+static void sim_run_ir3_3d_stage(uint64_t sh_base, uint32_t instrlen, uint32_t *gpr,
+                                 const float *v0, const float *v1, const float *v2)
+{
+    bool ended = false;
+    for (uint32_t pc = 0u; pc < instrlen * 16u && !ended; ++pc) {
+        uint8_t *sp = sim_cb0_walk(sh_base + (uint64_t)pc * 8u, 8u);
+        assert(sp != nullptr);
+        uint32_t lo = 0u, hi = 0u;
+        memcpy(&lo, sp, 4u);
+        memcpy(&hi, sp + 4u, 4u);
+        uint64_t insn = (uint64_t)lo | ((uint64_t)hi << 32);
+        uint32_t cat = (uint32_t)((insn >> 61) & 7u);
+        if (cat == 0u) {
+            uint32_t opc = (uint32_t)((insn >> 55) & 0xfu);
+            if (opc == 6u) ended = true;
+            else assert(opc == 0u);
+        } else if (cat == 1u) {
+            uint32_t sk = (uint32_t)((insn >> 53) & 3u);
+            uint32_t dst = (uint32_t)((insn >> 32) & 0xffu);
+            if (sk == 2u) gpr[dst] = (uint32_t)(insn & 0xffffffffu);
+            else { assert(sk == 0u); gpr[dst] = gpr[insn & 0xffu]; }
+        } else if (cat == 2u) {
+            uint32_t opc = (uint32_t)((insn >> 53) & 0x3fu);
+            uint32_t dst = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t inloc = (uint32_t)(insn & 0x7ffu);
+            uint32_t ij = (uint32_t)((insn >> 16) & 0xffu);
+            assert(opc == 0x39u && inloc < 16u && v0 && v1 && v2);
+            float iw = sim_u32_f32(gpr[ij]), jw = sim_u32_f32(gpr[ij + 1u]);
+            gpr[dst] = sim_f32_u32((1.0f - iw - jw) * v0[inloc] + iw * v1[inloc] + jw * v2[inloc]);
+        } else {
+            assert(0);
+        }
+    }
+    assert(ended);
+}
+
+static void sim_exec_a750_draw3d(uint32_t ninst, uint32_t nverts)
+{
+    assert(ninst == 1u && nverts == 3u && g_sim_marker == 1u);
+    assert(g_sim_vis_override == 1u && g_sim_draw_states_dis == 1u);
+    assert(g_sim_2d_regs[0x8812u] == 0x3ffu && g_sim_2d_regs[0x9308u] == 0x20000u &&
+           g_sim_2d_regs[0x9309u] == 0x1e0000u && g_sim_2d_regs[0x9b09u] == 0x20000u);
+    assert(g_sim_2d_regs[0x8820u] == 0x780u && g_sim_2d_regs[0x8822u] == 0x30u &&
+           (g_sim_2d_regs[0x8823u] << 6) == 256u);
+    uint64_t vs_base = (uint64_t)g_sim_2d_regs[0xa81cu] | ((uint64_t)g_sim_2d_regs[0xa81du] << 32);
+    uint64_t fs_base = (uint64_t)g_sim_2d_regs[0xa983u] | ((uint64_t)g_sim_2d_regs[0xa984u] << 32);
+    uint64_t vb_base = (uint64_t)g_sim_2d_regs[0xa010u] | ((uint64_t)g_sim_2d_regs[0xa011u] << 32);
+    uint64_t rt_base = (uint64_t)g_sim_2d_regs[0x8825u] | ((uint64_t)g_sim_2d_regs[0x8826u] << 32);
+    uint32_t vs_len = g_sim_2d_regs[0xa824u], fs_len = g_sim_2d_regs[0xab05u];
+    uint32_t vb_stride = g_sim_2d_regs[0xa013u];
+    uint32_t attr_cnt = g_sim_2d_regs[0xa000u] & 0x3fu;
+    uint32_t out_cnt = g_sim_2d_regs[0xa802u] & 0x3fu;
+    uint32_t out0 = g_sim_2d_regs[0xa803u], vpc0 = g_sim_2d_regs[0xa813u];
+    uint32_t pos_loc = (g_sim_2d_regs[0x9301u] >> 8) & 0xffu;
+    uint32_t num_var = g_sim_2d_regs[0x9304u] & 0xffu;
+    uint32_t fs_out_reg = g_sim_2d_regs[0xa98eu] & 0xffu;
+    uint32_t ij_reg = g_sim_2d_regs[0xa9c9u] & 0xffu;
+    for (uint32_t k = 0u; k < 4096u; ++k) {
+        uint8_t *rp = sim_cb0_walk(rt_base + (uint64_t)k * 4u, 4u);
+        assert(rp != nullptr);
+        memcpy(&g_sim_ccu_buf[k], rp, 4u);
+    }
+    g_sim_ccu_dst_iova = rt_base;
+    float vpc_out[3][16]{};
+    for (uint32_t v = 0u; v < 3u; ++v) {
+        uint32_t gpr[256]{};
+        for (uint32_t a = 0u; a < attr_cnt; ++a) {
+            uint32_t off = (g_sim_2d_regs[0xa090u + a * 2u] >> 5) & 0xfffu;
+            uint32_t reg = (g_sim_2d_regs[0xa0d0u + a] >> 4) & 0xffu;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                uint8_t *vp = sim_cb0_walk(vb_base + (uint64_t)(v * vb_stride + off + c * 4u), 4u);
+                assert(vp != nullptr);
+                memcpy(&gpr[reg + c], vp, 4u);
+            }
+        }
+        sim_run_ir3_3d_stage(vs_base, vs_len, gpr, nullptr, nullptr, nullptr);
+        for (uint32_t a = 0u; a < out_cnt; ++a) {
+            uint32_t reg = (out0 >> (a * 16u)) & 0xffu;
+            uint32_t loc = (vpc0 >> (a * 8u)) & 0xffu;
+            for (uint32_t c = 0u; c < 4u; ++c) vpc_out[v][loc + c] = sim_u32_f32(gpr[reg + c]);
+        }
+    }
+    float xoff = sim_u32_f32(g_sim_2d_regs[0x8010u]), xsc = sim_u32_f32(g_sim_2d_regs[0x8011u]);
+    float yoff = sim_u32_f32(g_sim_2d_regs[0x8012u]), ysc = sim_u32_f32(g_sim_2d_regs[0x8013u]);
+    float sx[3], sy[3];
+    for (uint32_t v = 0u; v < 3u; ++v) {
+        float w = vpc_out[v][pos_loc + 3u];
+        sx[v] = xsc * (vpc_out[v][pos_loc + 0u] / w) + xoff;
+        sy[v] = ysc * (vpc_out[v][pos_loc + 1u] / w) + yoff;
+    }
+    float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
+    assert(area > 0.0f);
+    for (uint32_t py = 0u; py < 64u; ++py) {
+        for (uint32_t px = 0u; px < 64u; ++px) {
+            float cx = (float)px + 0.5f, cy = (float)py + 0.5f;
+            float e0 = (sx[1] - sx[0]) * (cy - sy[0]) - (sy[1] - sy[0]) * (cx - sx[0]);
+            float e1 = (sx[2] - sx[1]) * (cy - sy[1]) - (sy[2] - sy[1]) * (cx - sx[1]);
+            float e2 = (sx[0] - sx[2]) * (cy - sy[2]) - (sy[0] - sy[2]) * (cx - sx[2]);
+            if (e0 > 0.0f && e1 > 0.0f && e2 > 0.0f) {
+                uint32_t gpr[256]{};
+                if (num_var > 0u) {
+                    gpr[ij_reg + 0u] = sim_f32_u32(e2 / area);
+                    gpr[ij_reg + 1u] = sim_f32_u32(e0 / area);
+                }
+                sim_run_ir3_3d_stage(fs_base, fs_len, gpr, vpc_out[0], vpc_out[1], vpc_out[2]);
+                uint32_t r8 = sim_clamp_u8(sim_u32_f32(gpr[fs_out_reg + 0u]));
+                uint32_t g8 = sim_clamp_u8(sim_u32_f32(gpr[fs_out_reg + 1u]));
+                uint32_t b8 = sim_clamp_u8(sim_u32_f32(gpr[fs_out_reg + 2u]));
+                uint32_t a8 = sim_clamp_u8(sim_u32_f32(gpr[fs_out_reg + 3u]));
+                g_sim_ccu_buf[py * 64u + px] = (a8 << 24) | (b8 << 16) | (g8 << 8) | r8;
+            }
+        }
+    }
+    g_sim_ccu_dirty = true;
+}
 
 static uint32_t sim_ir3_ms(const uint32_t *gpr, uint32_t ms)
 {
@@ -311,6 +438,19 @@ static void sim_exec_live_rb0()
                     ++writes;
                 } else if (iop == 0x65u && icnt == 1u) {
                     memcpy(&g_sim_marker, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                } else if (iop == 0x64u && icnt == 1u) {
+                    memcpy(&g_sim_vis_override, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                } else if (iop == 0x43u && icnt == 3u) {
+                    uint32_t sds = 0u;
+                    memcpy(&sds, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                    if (sds & (1u << 18)) g_sim_draw_states_dis = 1u;
+                } else if (iop == 0x38u && icnt == 3u) {
+                    uint32_t di = 0u, ni = 0u, nv = 0u;
+                    memcpy(&di, sim_cb0_walk(ib + (uint64_t)(pos + 1u) * 4u, 4u), 4u);
+                    memcpy(&ni, sim_cb0_walk(ib + (uint64_t)(pos + 2u) * 4u, 4u), 4u);
+                    memcpy(&nv, sim_cb0_walk(ib + (uint64_t)(pos + 3u) * 4u, 4u), 4u);
+                    assert(di == 0x84u);
+                    sim_exec_a750_draw3d(ni, nv);
                 } else if (iop == 0x2cu && icnt == 1u) {
                     /* Adreno 750v2 CP_BLIT(BLIT_OP_SCALE) via CB0 LPAE into simulated CCU */
                     uint32_t blit_op = 0u;
@@ -673,6 +813,7 @@ static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_
 #include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_a750_blit.h"
 #include "giulia_gpu_a750_compute.h"
+#include "giulia_gpu_a750_draw3d.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_fence_provider.h"
 #include "giulia_gpu_platform.h"
@@ -723,6 +864,7 @@ struct GiuliaGPU : public IOService {
     int a750BlitCommand();
     int a750UabiSmokeCommand();
     int a750ComputeCommand();
+    int a750Draw3dCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     using IOService::newUserClient;
@@ -1469,6 +1611,46 @@ int main()
         assert(gpu.a750OfflineCommand() == 0);
         assert(!gpu.isLiveOnline());
 
+        /* 19. Milestone G7 gpu.a750.draw3d: strict gate + standalone (offline->online->offline)
+         *     + already-online (kept_online=1) running Pass A (flat 3D) & Pass B (Gouraud RGB 3D) */
+        g_debug_bootarg = 0;
+        g_logs.clear();
+        assert(gpu.a750Draw3dCommand() == 1);
+        assert(has_log("GIULIA GPU A750 DRAW3D: rejected reason=debug-bootarg-required"));
+        g_debug_bootarg = 1;
+
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_logs.clear();
+        assert(gpu.a750Draw3dCommand() == 0);
+        assert(!gpu.isLiveOnline());
+        assert(has_log("GIULIA GPU A750 DRAW3D: bo ib=0x43a00000 sh=0x43a04000 vb=0x43a08000 rt=0x43a0c000"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: flat ok=1 lit=1128 in_mis=0 bg_mis=0 bg=0xff101820 c0=0xff33aa55 crc=0x91991dd8"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: grad ok=1 lit=1128 mis=0 bg_mis=0 crc=0x8bf9c7e1"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: grad_px bg=0xff101820"));
+        assert(has_log("kept_online=0"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: result=ok err=0 flat_ok=1 grad_ok=1 acceleration=0"));
+        assert(g_live_bufs == 0 && g_live_descs == 0 && g_live_maps == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0);
+
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.isLiveOnline());
+        g_logs.clear();
+        assert(gpu.a750Draw3dCommand() == 0);
+        assert(gpu.isLiveOnline());
+        assert(has_log("kept_online=1"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: result=ok err=0 flat_ok=1 grad_ok=1 acceleration=0"));
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(!gpu.isLiveOnline());
+
         g_smoke_gpu = nullptr;
         IOLockFree(gpu.liveLock);
         gpu.liveLock = nullptr;
@@ -1502,6 +1684,7 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_a750_live.h"
 #include "giulia_gpu_a750_blit.h"
 #include "giulia_gpu_a750_compute.h"
+#include "giulia_gpu_a750_draw3d.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
@@ -1670,7 +1853,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_a750_draw3d.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -1696,6 +1879,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750BlitCommand', start_body)
         self.assertNotIn('a750UabiSmokeCommand', start_body)
         self.assertNotIn('a750ComputeCommand', start_body)
+        self.assertNotIn('a750Draw3dCommand', start_body)
 
 
 if __name__ == '__main__':

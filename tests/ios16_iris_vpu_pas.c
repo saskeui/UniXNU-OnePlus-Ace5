@@ -253,6 +253,12 @@ struct mock_hw {
     uint32_t reg_preset_a013c;
     uint32_t reg_intr_mask;
     uint32_t reg_intr_status;
+    uint32_t reg_core_pwr_stat;
+    uint32_t reg_vcodec_idle0;
+    uint32_t reg_aon_lpi_ctrl;
+    uint32_t reg_aon_lpi_stat;
+    uint32_t lpi_busy_retries;
+    uint32_t lpi_ctrl_writes;
     int ctrl_polls;
 };
 
@@ -558,6 +564,22 @@ static uint32_t mock_mmio_read32(void *cookie, uint32_t offset)
     if (offset == GIVP_REG_UC_REGION_SIZE) {
         return hw->reg_uc_size;
     }
+    if (offset == GIVP_REG_WRAPPER_CORE_PWR_STAT) {
+        return hw->reg_core_pwr_stat;
+    }
+    if (offset == GIVP_REG_WRAPPER_CORE_CLK_CFG) {
+        return hw->reg_core_clk_cfg;
+    }
+    if (offset == GIVP_REG_VCODEC_SS_IDLE_STATUS0) {
+        return hw->reg_vcodec_idle0;
+    }
+    if (offset == GIVP_REG_AON_MVP_NOC_LPI_STAT) {
+        if (hw->lpi_busy_retries > 0u) {
+            --hw->lpi_busy_retries;
+            return GIVP_AON_LPI_STATUS_BUSY;
+        }
+        return hw->reg_aon_lpi_stat;
+    }
     if (offset == GIVP_REG_CTRL_INIT) {
         return hw->reg_ctrl_init;
     }
@@ -592,6 +614,10 @@ static void mock_mmio_write32(void *cookie, uint32_t offset, uint32_t val)
     else if (offset == GIVP_REG_CPU_CS_X2RPMH) hw->reg_x2rpmh = val;
     else if (offset == GIVP_REG_WRAPPER_CORE_CLK_CFG) hw->reg_core_clk_cfg = val;
     else if (offset == GIVP_REG_CPU_CS_PRESET_A013C) hw->reg_preset_a013c = val;
+    else if (offset == GIVP_REG_AON_MVP_NOC_LPI_CTRL) {
+        hw->reg_aon_lpi_ctrl = val;
+        ++hw->lpi_ctrl_writes;
+    }
     else if (offset == GIVP_REG_AHB_BRIDGE_SYNC_RESET) {
         if (hw->ahb_bridge_writes < 4u) {
             hw->ahb_bridge_seq[hw->ahb_bridge_writes++] = val;
@@ -1370,6 +1396,47 @@ static void test_apps_smmu_sid1940_lpae_and_restore(void)
           "unexpected apps_smmu IDR0 rejected");
 }
 
+static void test_iris33_mvs0_lpi_quiesce(void)
+{
+    struct mock_hw hw;
+    struct givp_ops ops;
+    uint32_t lpi_stat = 0xdeadbeefu;
+    int rc;
+
+    /* 1. Already power-collapsed (WRAPPER_CORE_POWER_STATUS bit1 == 0): 0 writes, OK. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.reg_core_pwr_stat = 0u;
+    ops = make_mock_ops(&hw);
+    rc = givp_iris33_mvs0_lpi_quiesce(&ops, &lpi_stat);
+    CHECK(rc == GIVP_OK && lpi_stat == 0u && hw.lpi_ctrl_writes == 0u && hw.ahb_bridge_writes == 0u,
+          "MVS0 LPI quiesce skips writes when hardware already collapsed");
+
+    /* 2. Active MVS0: clears CORE_CLK_CFG, retries LPI BUSY -> DONE, clears LPI_CTRL, pulses 0xa0160 3->2->0. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.reg_core_pwr_stat = GIVP_WRAPPER_CORE_PWR_ON_BIT;
+    hw.reg_core_clk_cfg  = UINT32_C(0x11);
+    hw.reg_vcodec_idle0  = GIVP_VCODEC_IDLE_BIT;
+    hw.lpi_busy_retries  = 2u;
+    hw.reg_aon_lpi_stat  = GIVP_AON_LPI_STATUS_DONE;
+    ops = make_mock_ops(&hw);
+    rc = givp_iris33_mvs0_lpi_quiesce(&ops, &lpi_stat);
+    CHECK(rc == GIVP_OK && lpi_stat == GIVP_AON_LPI_STATUS_DONE,
+          "MVS0 HPG 6.1.1 LPI handshake succeeds after BUSY retries");
+    CHECK(hw.reg_core_clk_cfg == 0u && hw.reg_aon_lpi_ctrl == 0u && hw.lpi_ctrl_writes >= 4u,
+          "CORE_CLK_CFG cleared and LPI_CTRL pulsed/cleared cleanly");
+    CHECK(hw.ahb_bridge_writes == 3u && hw.ahb_bridge_seq[0] == 3u
+          && hw.ahb_bridge_seq[1] == 2u && hw.ahb_bridge_seq[2] == 0u,
+          "AHB_BRIDGE_SYNC_RESET (0x0a0160) pulsed 3->2->0 during MVS0 teardown");
+
+    /* 3. Dead 0xffffffff MMIO read fails closed with zero writes. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.reg_core_pwr_stat = UINT32_C(0xffffffff);
+    ops = make_mock_ops(&hw);
+    rc = givp_iris33_mvs0_lpi_quiesce(&ops, &lpi_stat);
+    CHECK(rc == GIVP_ERR_STATE && hw.lpi_ctrl_writes == 0u && hw.ahb_bridge_writes == 0u,
+          "MVS0 LPI quiesce rejects dead 0xffffffff status read");
+}
+
 int main(int argc, char **argv)
 {
     test_abi_wire_sizes();
@@ -1378,6 +1445,7 @@ int main(int argc, char **argv)
     test_rollback_and_quarantine_paths();
     test_high_pa_and_phased_pas_fallback();
     test_apps_smmu_sid1940_lpae_and_restore();
+    test_iris33_mvs0_lpi_quiesce();
     if (argc > 1 && argv[1] && argv[1][0] != '\0') {
         test_real_pack_file(argv[1]);
     }

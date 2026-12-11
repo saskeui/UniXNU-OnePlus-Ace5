@@ -22,13 +22,13 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.stop',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status','idle.ret.probe',
-                   'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe','platform.vpu.status','platform.vpu.start','platform.cam.probe',
+                   'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe','platform.vpu.status','platform.vpu.pas','platform.vpu.start','platform.cam.probe',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
-                   'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.preflight','audio.start','audio.stop','audio.test',
+                   'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.status','modem.mpss.start','modem.mpss.stop',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uabi_smoke','gpu.a750.blit','gpu.a750.compute','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uabi_smoke','gpu.a750.blit','gpu.a750.compute','gpu.a750.draw3d','gpu.cmddb','gpu.stack','gpu.share',
                    'usb.ncm.status','usb.ncm.txtest','usb.ncm.ping','usb.ncm.ipv4','usb.ncm.renotify',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
@@ -71,6 +71,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   gpu.a750.uabi_smoke     opt-in Adreno 750v2 G5B UABI BO + IB1 fence smoke test (giulia_debug=1)
   gpu.a750.blit           opt-in Adreno 750v2 G5C hardware 2D solid fill + texture copy verification (giulia_debug=1)
   gpu.a750.compute        opt-in Adreno 750v2 G6 programmable SP ir3 compute shader verification (giulia_debug=1)
+  gpu.a750.draw3d         opt-in Adreno 750v2 G7 hardware 3D flat + Gouraud RGB triangle verification (giulia_debug=1)
   usb.ncm.status          USB CDC-NCM en1 480 Mbps Ethernet link/ring/counter status (giulia_usb_ncm=1)
   audio.status           audio stage + read-only SIA9177 I2C4 GCC/TLMM pinmux probe (writes=0)
   audio.map              firmware/source board metadata; does not map MMIO
@@ -80,6 +81,9 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   audio.adsp.stop        opt-in SM8650 ADSP PAS 1+36 clean shutdown (giulia_audio=1 giulia_debug=1 giulia_audio_adsp=1)
   audio.adsp.spf         opt-in live GLINK adsp_apps + GPR APM_CMD_GET_SPF_STATE handshake (after audio.adsp.start)
   audio.adsp.tone        opt-in bounded 1.5s -24 dBFS 440 Hz speaker tone + unconditional SIA9177 mute (after audio.adsp.start)
+  audio.adsp.chime       opt-in bounded 1.8s -12 dBFS C5->E5->G5 L/R/Stereo chime + SIA9177 readout (after audio.adsp.start)
+  audio.adsp.bridge      opt-in persistent ADSP/SMMU/SIA9177 SPSC ring consumer for GiuliaAudioUserClient (after audio.adsp.start)
+  audio.adsp.bridge_stop stop persistent ADSP bridge and unconditionally mute SIA9177 amps
   audio.preflight        opted-in runtime firmware/provider status
   audio.start / audio.stop   require native platform lease (not yet supplied)
   audio.test             bounded speaker test; also requires calibrated PCM provider
@@ -114,7 +118,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   platform.nfc.probe      opt-in NXP SN220T NFC 0x28 NCI CORE_RESET probe on QUP1 SE0 (giulia_debug=1 giulia_media_probe=1)
   platform.vpu.probe      opt-in SM8650 VideoCC 0x0aaf0000 & Iris VPU v3.3 0x0aa00000 probe (giulia_debug=1 giulia_media_probe=1)
   platform.vpu.status     read-only Iris VPU v3.3 __VPU_FW pack digest & last PAS 9/HFIv2 status (writes=0)
-  platform.vpu.start      opt-in SM8650 Iris VPU v3.3 PAS 9 + HFIv2 SYS_INIT/IMAGE_VERSION bring-up (giulia_debug=1 giulia_media_probe=1)
+  platform.vpu.pas        opt-in async SM8650 Iris VPU v3.3 Phase 1 MVS0C+SMMU+PAS 9+cp_probe safe test (giulia_debug=1 giulia_media_probe=1)
+  platform.vpu.start      opt-in async SM8650 Iris VPU v3.3 MVS0+PAS 9+CP+HFIv2 SYS_INIT/IMAGE_VERSION bring-up (giulia_debug=1 giulia_media_probe=1)
   platform.cam.probe      opt-in SM8650 Titan 880 CamCC/CPAS/ICP/CCI0 read-only HW version probe (giulia_debug=1 giulia_media_probe=1)
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
@@ -419,7 +424,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.start','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

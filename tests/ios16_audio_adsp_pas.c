@@ -2096,6 +2096,432 @@ static void test_wave12a_tone_end_to_end_with_apps_smmu_and_pin_safety(void)
     hw_destroy(&hw);
 }
 
+/* ---------------- Wave 13C Chime, Converters, SPSC Ring, UABI & Bridge Tests ---------------- */
+struct mock_uc_backend {
+    void *ring_shm;
+    uint32_t gain_pct;
+    uint32_t ch_mask;
+    unsigned started;
+    unsigned stops;
+    unsigned pushes;
+};
+
+static int muc_get_info(void *c, struct gast_uc_info_rsp *out)
+{
+    struct mock_uc_backend *u = (struct mock_uc_backend *)c;
+    out->abi_version = GAST_ABI_VERSION;
+    out->sample_rate = GAST_RING_SAMPLE_RATE;
+    out->channels = GAST_RING_CHANNELS;
+    out->bits_per_sample = GAST_RING_BITS;
+    out->period_frames = GAST_RING_PERIOD_FRAMES;
+    out->ring_frames = GAST_RING_FRAMES;
+    out->ring_shm_bytes = GAST_RING_SHM_BYTES;
+    out->max_gain_pct = GAST_MAX_GAIN_PCT;
+    out->active_flags = GAST_FLAG_ADSP_RUNNING | GAST_FLAG_SPF_READY |
+                        (u->started ? GAST_FLAG_STREAM_OPEN : 0u);
+    out->gain_pct = u->gain_pct;
+    out->channel_mask = u->ch_mask;
+    return GAST_OK;
+}
+
+static int muc_start(void *c, uint32_t gain_pct, uint32_t ch_mask)
+{
+    struct mock_uc_backend *u = (struct mock_uc_backend *)c;
+    u->started = 1u;
+    u->gain_pct = gain_pct;
+    u->ch_mask = ch_mask;
+    return GAST_OK;
+}
+
+static int muc_stop(void *c)
+{
+    struct mock_uc_backend *u = (struct mock_uc_backend *)c;
+    u->started = 0u;
+    u->stops++;
+    return GAST_OK;
+}
+
+static int muc_set_vol(void *c, uint32_t gain_pct, uint32_t ch_mask)
+{
+    struct mock_uc_backend *u = (struct mock_uc_backend *)c;
+    u->gain_pct = gain_pct;
+    u->ch_mask = ch_mask;
+    return GAST_OK;
+}
+
+static int muc_push(void *c, const uint8_t *pcm, uint32_t frames, uint32_t format,
+    struct gast_uc_push_rsp *out)
+{
+    struct mock_uc_backend *u = (struct mock_uc_backend *)c;
+    uint8_t s16_tmp[960];
+    const uint8_t *src = pcm;
+    uint32_t written = 0u;
+    if (format == GAST_PUSH_FMT_S32LE) {
+        assert(frames <= 240u && gast_convert_s32le_to_s16le(pcm, s16_tmp, frames) == GAST_OK);
+        src = s16_tmp;
+    }
+    int rc = gast_ring_write(u->ring_shm, GAST_RING_SHM_BYTES, src, frames, &written);
+    u->pushes++;
+    out->frames_written = written;
+    out->frames_buffered = gast_ring_available(u->ring_shm, GAST_RING_SHM_BYTES);
+    out->ring_free_frames = GAST_RING_FRAMES - out->frames_buffered;
+    return rc;
+}
+
+static int muc_stats(void *c, struct gast_uc_stats_rsp *out)
+{
+    struct mock_uc_backend *u = (struct mock_uc_backend *)c;
+    out->active_flags = u->started ? GAST_FLAG_STREAM_OPEN : 0u;
+    out->gain_pct = u->gain_pct;
+    out->channel_mask = u->ch_mask;
+    out->frames_played = (uint64_t)u->pushes * 240ULL;
+    return GAST_OK;
+}
+
+static void test_wave13c_chime_generator_converters_ring_and_uabi(void)
+{
+    /* 1. Stereo 3-note chime generator: C5(L) -> E5(R) -> C5+E5+G5(L+R), hard-clamped <= 8231 (-12 dBFS). */
+    {
+        struct gast_chime_gen cg;
+        uint8_t period[GAST_RING_PERIOD_BYTES];
+        uint32_t total = 0u;
+        uint32_t seg_pl[3] = { 0u, 0u, 0u };
+        uint32_t seg_pr[3] = { 0u, 0u, 0u };
+        assert(gast_chime_init(&cg, 32767u) == GAST_OK);
+        assert(cg.peak_amp == GAST_MAX_PEAK_ABS); /* Clamped from 32767 -> 8231 (-12 dBFS)! */
+        for (unsigned b = 0u; b < 90u; b++) {
+            uint32_t fw = 0u, pl = 0u, pr = 0u;
+            unsigned seg = b / 30u;
+            assert(gast_chime_render_s16le(&cg, period, sizeof(period), &fw, &pl, &pr) == GAST_OK);
+            assert(fw == GAST_RING_PERIOD_FRAMES);
+            if (b % 30u == 0u) {
+                /* Click-free fade-in starts at exact 0 on frame 0 of each segment! */
+                assert(gast_rd_s16le(period) == 0 && gast_rd_s16le(period + 2u) == 0);
+            }
+            if (pl > seg_pl[seg]) seg_pl[seg] = pl;
+            if (pr > seg_pr[seg]) seg_pr[seg] = pr;
+            total += fw;
+        }
+        assert(total == GAST_CHIME_TOTAL_FRAMES);
+        /* Segment 0 (C5): LEFT ONLY */
+        assert(seg_pl[0] >= 8000u && seg_pl[0] <= GAST_MAX_PEAK_ABS && seg_pr[0] == 0u);
+        /* Segment 1 (E5): RIGHT ONLY */
+        assert(seg_pl[1] == 0u && seg_pr[1] >= 8000u && seg_pr[1] <= GAST_MAX_PEAK_ABS);
+        /* Segment 2 (C5+E5+G5 chord): SYNCHRONIZED STEREO L+R */
+        assert(seg_pl[2] >= 5000u && seg_pl[2] <= GAST_MAX_PEAK_ABS && seg_pl[2] == seg_pr[2]);
+    }
+
+    /* 2. Perceptual Q15 gain curve, S16/S32/deinterleaved converters, and silence detector. */
+    {
+        uint8_t in16[16], out16[16], in32[16], lbuf[8], rbuf[8];
+        uint32_t peak = 0u;
+        assert(gast_volume_q15(0u) == 0u);
+        assert(gast_volume_q15(30u) == GSPF_TONE_SAFE_MAX_PEAK);
+        assert(gast_volume_q15(50u) == GAST_MAX_PEAK_ABS);
+        assert(gast_volume_q15(100u) == GAST_MAX_PEAK_ABS);
+        for (unsigned i = 0u; i < 4u; i++) {
+            gspf_put16(in16 + i * 4u, (uint16_t)(int16_t)32767);
+            gspf_put16(in16 + i * 4u + 2u, (uint16_t)(int16_t)(-32767));
+        }
+        assert(gast_convert_s16le_gain(in16, out16, 4u, 50u, GSPF_CH_MASK_STEREO,
+                                       GAST_MAX_PEAK_ABS, &peak) == GAST_OK);
+        assert(peak >= 8200u && peak <= GAST_MAX_PEAK_ABS && gast_pcm_is_silent(out16, 4u) == 0);
+        assert(gast_convert_s16le_gain(in16, out16, 4u, 50u, GSPF_CH_MASK_LEFT,
+                                       GAST_MAX_PEAK_ABS, &peak) == GAST_OK);
+        assert(gast_rd_s16le(out16) > 8000 && gast_rd_s16le(out16 + 2u) == 0);
+        assert(gast_convert_s16le_gain(in16, out16, 4u, 0u, GSPF_CH_MASK_STEREO,
+                                       GAST_MAX_PEAK_ABS, &peak) == GAST_OK);
+        assert(peak == 0u && gast_pcm_is_silent(out16, 4u) == 1);
+
+        put32(in32 + 0u, 0x7fff0000u);
+        put32(in32 + 4u, 0x80000000u);
+        put32(in32 + 8u, 0x40000000u);
+        put32(in32 + 12u, 0xc0000000u);
+        assert(gast_convert_s32le_to_s16le(in32, out16, 2u) == GAST_OK);
+        assert(gast_rd_s16le(out16 + 0u) == 32767 && gast_rd_s16le(out16 + 2u) == -32768);
+        assert(gast_rd_s16le(out16 + 4u) == 16384 && gast_rd_s16le(out16 + 6u) == -16384);
+        assert(gast_convert_s16le_to_deinterleaved_unpacked(out16, lbuf, rbuf, 2u) == GAST_OK);
+        assert(gast_rd_s16le(lbuf + 0u) == 32767 && gast_rd_s16le(lbuf + 2u) == 16384);
+        assert(gast_rd_s16le(rbuf + 0u) == -32768 && gast_rd_s16le(rbuf + 2u) == -16384);
+    }
+
+    /* 3. Lock-free 64 KiB SPSC ring buffer wrap-around, full overrun, and corrupt cursor guard. */
+    {
+        void *shm = calloc(1u, GAST_RING_SHM_BYTES);
+        uint8_t *src = (uint8_t *)calloc(10000u, 4u);
+        uint8_t *dst = (uint8_t *)calloc(10400u, 4u);
+        uint32_t w = 0u, got = 0u;
+        assert(shm && src && dst);
+        for (uint32_t i = 0u; i < 10000u; i++) {
+            gspf_put16(src + (size_t)i * 4u, (uint16_t)(i & 0xffffu));
+            gspf_put16(src + (size_t)i * 4u + 2u, (uint16_t)((i ^ 0x55aau) & 0xffffu));
+        }
+        assert(gast_ring_init(shm, GAST_RING_SHM_BYTES) == GAST_OK);
+        assert(gast_ring_write(shm, GAST_RING_SHM_BYTES, src, 10000u, &w) == GAST_OK && w == 10000u);
+        assert(gast_ring_available(shm, GAST_RING_SHM_BYTES) == 10000u);
+        /* Read 9600 frames (10 x 960), then write 10000 more (wraps past 14400!). */
+        assert(gast_ring_read_period(shm, GAST_RING_SHM_BYTES, dst, 9600u, &got) == GAST_OK && got == 9600u);
+        assert(memcmp(dst, src, 9600u * 4u) == 0);
+        assert(gast_ring_write(shm, GAST_RING_SHM_BYTES, src, 10000u, &w) == GAST_OK && w == 10000u);
+        assert(gast_ring_available(shm, GAST_RING_SHM_BYTES) == 10400u);
+        assert(gast_ring_read_period(shm, GAST_RING_SHM_BYTES, dst, 10400u, &got) == GAST_OK && got == 10400u);
+        assert(memcmp(dst, src + 9600u * 4u, 400u * 4u) == 0);
+        assert(memcmp(dst + 400u * 4u, src, 10000u * 4u) == 0);
+        /* Fill completely and confirm GAST_E_FULL + overrun count. */
+        assert(gast_ring_write(shm, GAST_RING_SHM_BYTES, src, 10000u, &w) == GAST_OK && w == 10000u);
+        assert(gast_ring_write(shm, GAST_RING_SHM_BYTES, src, 10000u, &w) == GAST_OK && w == 4400u);
+        assert(gast_ring_write(shm, GAST_RING_SHM_BYTES, src, 100u, &w) == GAST_E_FULL && w == 0u);
+        assert(((struct gast_ring_hdr *)shm)->overruns == 2ULL);
+        /* Corrupt producer write_frame -> defensive GAST_E_FAULT + zeroed output! */
+        ((struct gast_ring_hdr *)shm)->write_frame = UINT64_C(0x1000000);
+        assert(gast_ring_read_period(shm, GAST_RING_SHM_BYTES, dst, 960u, &got) == GAST_E_FAULT);
+        assert(got == 0u && gast_pcm_is_silent(dst, 960u) == 1);
+        free(dst);
+        free(src);
+        free(shm);
+    }
+
+    /* 4. GiuliaAudioUserClient UABI dispatcher validation & selector coverage. */
+    {
+        void *shm = calloc(1u, GAST_RING_SHM_BYTES);
+        struct mock_uc_backend ub;
+        struct gast_uc_ops uops;
+        struct gast_uc_info_rsp info;
+        struct gast_uc_start_req sreq;
+        struct gast_uc_volume_req vreq;
+        struct gast_uc_push_req *preq = (struct gast_uc_push_req *)calloc(1u, sizeof(*preq));
+        struct gast_uc_push_rsp prsp;
+        struct gast_uc_stats_rsp stats;
+        size_t out_len = 0u;
+        assert(shm && preq && gast_ring_init(shm, GAST_RING_SHM_BYTES) == GAST_OK);
+        memset(&ub, 0, sizeof(ub));
+        ub.ring_shm = shm;
+        ub.gain_pct = 50u;
+        ub.ch_mask = GSPF_CH_MASK_STEREO;
+        uops.cookie = &ub;
+        uops.get_info = muc_get_info;
+        uops.stream_start = muc_start;
+        uops.stream_stop = muc_stop;
+        uops.set_volume = muc_set_vol;
+        uops.push_pcm = muc_push;
+        uops.get_stats = muc_stats;
+
+        assert(gast_uc_dispatch(&uops, GAST_SEL_GET_INFO, NULL, 0u, &info, sizeof(info), &out_len) == GAST_OK);
+        assert(out_len == sizeof(info) && info.abi_version == GAST_ABI_VERSION &&
+               info.max_gain_pct == GAST_MAX_GAIN_PCT && info.ring_frames == GAST_RING_FRAMES);
+
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.gain_pct = 51u; /* Exceeds 50% hard cap -> rejected! */
+        sreq.channel_mask = GSPF_CH_MASK_STEREO;
+        assert(gast_uc_dispatch(&uops, GAST_SEL_STREAM_START, &sreq, sizeof(sreq), NULL, 0u, &out_len) == GAST_E_GAIN_CAP);
+        sreq.gain_pct = 45u;
+        assert(gast_uc_dispatch(&uops, GAST_SEL_STREAM_START, &sreq, sizeof(sreq), NULL, 0u, &out_len) == GAST_OK);
+        assert(ub.started == 1u && ub.gain_pct == 45u);
+
+        memset(&vreq, 0, sizeof(vreq));
+        vreq.gain_pct = 30u;
+        vreq.channel_mask = GSPF_CH_MASK_LEFT;
+        assert(gast_uc_dispatch(&uops, GAST_SEL_SET_VOLUME, &vreq, sizeof(vreq), NULL, 0u, &out_len) == GAST_OK);
+        assert(ub.gain_pct == 30u && ub.ch_mask == GSPF_CH_MASK_LEFT);
+
+        preq->frames = 240u;
+        preq->format = GAST_PUSH_FMT_S32LE;
+        assert(gast_uc_dispatch(&uops, GAST_SEL_PUSH_PCM, preq, sizeof(*preq), &prsp, sizeof(prsp), &out_len) == GAST_OK);
+        assert(out_len == sizeof(prsp) && prsp.frames_written == 240u && prsp.frames_buffered == 240u);
+        preq->frames = 241u; /* 241 * 8 = 1928 > 1920 -> rejected! */
+        assert(gast_uc_dispatch(&uops, GAST_SEL_PUSH_PCM, preq, sizeof(*preq), &prsp, sizeof(prsp), &out_len) == GAST_E_INVAL);
+
+        assert(gast_uc_dispatch(&uops, GAST_SEL_GET_STATS, NULL, 0u, &stats, sizeof(stats), &out_len) == GAST_OK);
+        assert(out_len == sizeof(stats) && stats.frames_played == 240ULL);
+        assert(gast_uc_dispatch(&uops, GAST_SEL_STREAM_STOP, NULL, 0u, NULL, 0u, &out_len) == GAST_OK);
+        assert(ub.started == 0u && ub.stops == 1u);
+        assert(gast_uc_dispatch(&uops, 99u, NULL, 0u, NULL, 0u, &out_len) == GAST_E_UNSUP);
+
+        free(preq);
+        free(shm);
+    }
+}
+
+static void test_wave13c_live_chime_and_persistent_bridge_automute_and_pin_safety(void)
+{
+    struct mock_adsp_hw hw;
+    struct mock_tone_smmu_bundle *b =
+        (struct mock_tone_smmu_bundle *)calloc(1u, sizeof(*b));
+    struct gaap_stream_session *sess =
+        (struct gaap_stream_session *)calloc(1u, sizeof(*sess));
+    struct gaap_ops ops;
+    struct gaap_tone_ops tops;
+    struct gaap_config cfg;
+    struct gaap_memmap mm = valid_ace5_memmap();
+    struct gaap_tone_report rep;
+    struct gaap_state *st = (struct gaap_state *)calloc(1u, sizeof(*st));
+    char line[384];
+    assert(b && sess && st);
+
+    hw_init(&hw);
+    hw.emulate_glink_spf = 0;
+    hw.peer_mode_ace5_gpr = 1;
+    hw.emulate_smp2p_stop_ack = 1;
+    ops = hw_ops(&hw);
+    gaap_default_config(&cfg);
+    cfg.debug_enabled = 1u;
+    cfg.adsp_opt_in = 1u;
+    cfg.ready_timeout_ms = 50u;
+    cfg.glink_timeout_ms = 200u;
+    assert(gaap_start(&ops, &cfg, &mm, test_pack, sizeof(test_pack), st) == GAAP_OK);
+
+    /* Case 1: Full 1.8 s audible stereo chime (`audio.adsp.chime`) over mock apps_smmu! */
+    td_init(&b->td);
+    msmmu_init_ace5(&b->smmu);
+    b->custom_dma_pa = UINT64_C(0xa0d030000);
+    b->smmu.td_ref = &b->td;
+    b->smmu.hw_ref = &hw;
+    b->saw_unmap_before_smmu = 0;
+    b->saw_smmu_before_dma_free = 0;
+    memset(&tops, 0, sizeof(tops));
+    tops.cookie = b;
+    tops.dma_alloc = bundle_dma_alloc;
+    tops.dma_free = bundle_dma_free;
+    tops.dma_clean = bundle_dma_clean;
+    tops.smmu_map = bundle_smmu_map;
+    tops.smmu_unmap = bundle_smmu_unmap;
+    tops.amp_open = bundle_amp_open;
+    tops.amp_close = bundle_amp_close;
+    tops.i2s_pins_set = bundle_i2s_pins_set;
+    tops.amp_io.cookie = &b->td;
+    tops.amp_io.read_reg16 = td_amp_read16;
+    tops.amp_io.write_reg16 = td_amp_write16;
+    tops.amp_io.set_reset = td_amp_set_reset;
+    tops.amp_io.delay_us = td_amp_delay_us;
+    tops.amp_gain_pct = GAST_CHIME_GAIN_PCT;
+    tops.peak_amp = (uint16_t)GAST_MAX_PEAK_ABS;
+
+    hw.cp_log_len = 0u;
+    hw.peer_wr_bufs_seen = 0u;
+    assert(gaap_play_chime(&ops, &tops, st, sess, &rep) == GAAP_OK);
+    assert(rep.rc == GAAP_OK && rep.teardown_rc == GAAP_OK);
+    assert(rep.frames_rendered == GAST_CHIME_TOTAL_FRAMES &&
+           rep.bufs_submitted == 90u && rep.bufs_completed == 90u &&
+           hw.peer_wr_bufs_seen == 90u);
+    assert(rep.peak_abs >= 8000u && rep.peak_abs <= GAST_MAX_PEAK_ABS);
+    assert(rep.amp_gain_pct == 50u && rep.amp_enabled == 1u && rep.amp_muted == 1u &&
+           rep.amp_hard_reset_mask == 0u && rep.smmu_mapped == 1u && rep.smmu_cb == 68u &&
+           rep.smmu_restored == 1u && rep.dma_pinned == 0u);
+    assert(hw.peer_mapped_pa == UINT64_C(0x110000000));
+    assert(b->saw_unmap_before_smmu == 1 && b->saw_smmu_before_dma_free == 1);
+    assert(b->td.amp_regs[0][GSPF_AMP_REG_BOOST_VOLT] == 0x0020u &&
+           b->td.amp_regs[1][GSPF_AMP_REG_BOOST_VOLT] == 0x0020u);
+    assert((b->td.amp_regs[0][GSPF_AMP_REG_SYS_CTRL] & 1u) == 0u &&
+           (b->td.amp_regs[1][GSPF_AMP_REG_SYS_CTRL] & 1u) == 0u);
+    assert(hw_has_checkpoint(&hw, "stream_amp_l_regs"));
+    assert(hw_has_checkpoint(&hw, "stream_amp_r_regs"));
+    assert(giulia_audio_adsp_format_chime(&rep, line, sizeof(line)) > 60u);
+    assert(strstr(line, "GIULIA AUDIO ADSP CHIME: rc=0 step=0 notes=C5L,E5R,CEG5LR frames=86400 bufs=90/90") != NULL);
+    assert(strstr(line, "gain=50%") != NULL);
+    msmmu_destroy(&b->smmu);
+
+    /* Case 2: Persistent live bridge (`gaap_stream_open/pump/set_volume/close`):
+     *   - Starts safely muted in standby (amp_unmuted == 0).
+     *   - Auto-unmutes when real PCM arrives from SPSC ring.
+     *   - Auto-mutes SIA9177 after exact 500 ms (25 x 20 ms) of continuous silence!
+     *   - Re-unmutes when audio resumes; mutes immediately on gain=0%; clean teardown! */
+    {
+        void *shm = calloc(1u, GAST_RING_SHM_BYTES);
+        uint8_t loud[GAST_RING_PERIOD_BYTES];
+        uint32_t w = 0u, got = 0u;
+        assert(shm && gast_ring_init(shm, GAST_RING_SHM_BYTES) == GAST_OK);
+        for (unsigned i = 0u; i < GAST_RING_PERIOD_FRAMES; i++) {
+            int16_t s = (i & 1u) ? 30000 : -30000;
+            gspf_put16(loud + (size_t)i * 4u, (uint16_t)s);
+            gspf_put16(loud + (size_t)i * 4u + 2u, (uint16_t)s);
+        }
+        td_init(&b->td);
+        msmmu_init_ace5(&b->smmu);
+        b->smmu.hw_ref = &hw;
+        b->saw_unmap_before_smmu = 0;
+        b->saw_smmu_before_dma_free = 0;
+        hw.cp_log_len = 0u;
+        hw.peer_wr_bufs_seen = 0u;
+
+        assert(gaap_stream_open(&ops, &tops, st, 50u, GSPF_CH_MASK_STEREO, sess) == GAAP_OK);
+        assert(sess->open == 1u && sess->amp_unmuted == 0u && sess->silence_ms == 500u);
+        /* Idle silence while parked muted -> 0 frames submitted, stays muted. */
+        for (unsigned k = 0u; k < 3u; k++) {
+            assert(gaap_stream_pump_period(&ops, &tops, st, sess, NULL, 0u, 0, 1, 0) == GAAP_OK);
+        }
+        assert(sess->amp_unmuted == 0u && sess->frames_played == 0ULL);
+
+        /* Push 5 loud periods into SPSC ring -> auto-unmute + scaled <= 8231 (-12 dBFS)!
+         * First 4 fill all 4 DMA slots; ticking delay_ms lets mock ADSP complete them for #5. */
+        for (unsigned k = 0u; k < 5u; k++) {
+            assert(gast_ring_write(shm, GAST_RING_SHM_BYTES, loud, GAST_RING_PERIOD_FRAMES, &w) == GAST_OK);
+            assert(gast_ring_read_period(shm, GAST_RING_SHM_BYTES, sess->stage_pcm,
+                                         GAST_RING_PERIOD_FRAMES, &got) == GAST_OK && got == 960u);
+            if (k == 4u) {
+                /* All 4 slots still in-flight before mock peer ticks -> backpressure GAAP_E_STATE! */
+                assert(gaap_stream_free_slots(sess) == 0u);
+                assert(gaap_stream_pump_period(&ops, &tops, st, sess, sess->stage_pcm,
+                                               got, 1, 1, 0) == GAAP_E_STATE);
+                assert(ops.delay_ms(ops.cookie, 1u) == 0);
+            }
+            assert(gaap_stream_pump_period(&ops, &tops, st, sess, sess->stage_pcm,
+                                           got, 1, 1, 0) == GAAP_OK);
+        }
+        assert(sess->amp_unmuted == 1u && sess->frames_played == 4800ULL &&
+               sess->peak_abs > 7000u && sess->peak_abs <= GAST_MAX_PEAK_ABS);
+        assert(hw_has_checkpoint(&hw, "stream_unmute"));
+
+        /* 24 x 20 ms = 480 ms silence -> still unmuted (grace tail). */
+        for (unsigned k = 0u; k < 24u; k++) {
+            assert(ops.delay_ms(ops.cookie, 1u) == 0);
+            assert(gaap_stream_pump_period(&ops, &tops, st, sess, NULL, 0u, 0, 1, 0) == GAAP_OK);
+        }
+        assert(sess->amp_unmuted == 1u && sess->silence_ms == 480u);
+        /* 25th x 20 ms = 500 ms silence -> AUTO-MUTE BOTH SIA9177 AMPS! */
+        assert(ops.delay_ms(ops.cookie, 1u) == 0);
+        assert(gaap_stream_pump_period(&ops, &tops, st, sess, NULL, 0u, 0, 1, 0) == GAAP_OK);
+        assert(sess->amp_unmuted == 0u && sess->silence_ms == 500u);
+        assert(hw_has_checkpoint(&hw, "stream_automute"));
+        assert((b->td.amp_regs[0][GSPF_AMP_REG_SYS_CTRL] & 1u) == 0u &&
+               (b->td.amp_regs[1][GSPF_AMP_REG_SYS_CTRL] & 1u) == 0u);
+
+        /* Resume audio -> auto-unmutes cleanly; set_volume(0%) -> immediate mute! */
+        assert(ops.delay_ms(ops.cookie, 1u) == 0);
+        assert(gaap_stream_pump_period(&ops, &tops, st, sess, loud, GAST_RING_PERIOD_FRAMES,
+                                       1, 1, 0) == GAAP_OK);
+        assert(sess->amp_unmuted == 1u);
+        assert(gaap_stream_set_volume(&ops, &tops, sess, 0u, GSPF_CH_MASK_STEREO) == GAAP_OK);
+        assert(sess->amp_unmuted == 0u);
+
+        assert(gaap_stream_close(&ops, &tops, st, sess) == GAAP_OK);
+        assert(sess->open == 0u && st->tone_active == 0u && sess->dma_pinned == 0u);
+        assert(b->saw_unmap_before_smmu == 1 && b->saw_smmu_before_dma_free == 1);
+        msmmu_destroy(&b->smmu);
+        free(shm);
+    }
+
+    /* Case 3: Bridge close pin-safety if SHMEM_UNMAP drops response -> BOTH SMMU & DMA stay pinned! */
+    td_init(&b->td);
+    msmmu_init_ace5(&b->smmu);
+    b->smmu.hw_ref = &hw;
+    hw.peer_drop_unmap_rsp = 1;
+    assert(gaap_stream_open(&ops, &tops, st, 40u, GSPF_CH_MASK_STEREO, sess) == GAAP_OK);
+    assert(gaap_stream_close(&ops, &tops, st, sess) == GAAP_E_GPR_TIMEOUT);
+    assert(sess->shmem_unmapped == 0u && sess->smmu_restored == 0u &&
+           sess->dma_pinned == 1u && st->tone_dma_pinned == 1u);
+    assert(b->smmu.unmap_calls == 0u && b->td.dma_frees == 0u);
+    {
+        struct gasm_io io = msmmu_io(&b->smmu);
+        assert(gasm_live(&io, &b->smmu.st) == 1);
+    }
+    msmmu_destroy(&b->smmu);
+
+    free(sess);
+    free(b);
+    free(st);
+    hw_destroy(&hw);
+}
+
 int main(int argc, char **argv)
 {
     build_test_pack();
@@ -2129,6 +2555,8 @@ int main(int argc, char **argv)
     test_wave11d_extended_gpr_evt_accepted_and_unmatched_diag();
     test_wave12a_apps_smmu_mapper_and_fault_injection();
     test_wave12a_tone_end_to_end_with_apps_smmu_and_pin_safety();
-    puts("SM8650 ADSP PAS 36+1, 4096-resume shutdown, SMP2P stop-ack, 20-intent GLINK/SPF, apps_smmu, and 1.5s tone playback checks passed");
+    test_wave13c_chime_generator_converters_ring_and_uabi();
+    test_wave13c_live_chime_and_persistent_bridge_automute_and_pin_safety();
+    puts("SM8650 ADSP PAS 36+1, 4096-resume shutdown, SMP2P stop-ack, 20-intent GLINK/SPF, apps_smmu, tone/chime, and UABI stream bridge checks passed");
     return 0;
 }

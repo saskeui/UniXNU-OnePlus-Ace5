@@ -1606,6 +1606,8 @@ struct gmsp_vpu_power_lease {
     uint32_t ro_mvs0_gdscr;
     uint32_t ro_mvs0_cbcr;
     uint32_t ro_xo_clk_cbcr;
+    uint32_t mvs0_gdscr_on;
+    uint32_t mvs0_cbcr_on;
     uint32_t orig_mvs0_cmd;
     uint32_t orig_mvs0_cfg;
     uint32_t writes_gcc;
@@ -1619,8 +1621,13 @@ struct gmsp_vpu_power_lease {
     uint8_t mvs0c_uncollapsed;
     uint8_t changed_mvs0_rcg;
     uint8_t voted_mvs0c_clk;
+    uint8_t mvs0_active;
+    uint8_t mvs0_uncollapsed;
+    uint8_t voted_mvs0_clk;
+    uint8_t mvs0_gdsc_on;
+    uint8_t mvs0_clk_on;
     uint8_t restore_failed;
-    uint8_t _pad[2];
+    uint8_t _pad;
 };
 
 struct gmsp_vpu_probe_cfg {
@@ -3235,6 +3242,122 @@ static inline int gmsp_rcg2_restore(const struct gmsp_live_io *io,
     return GMSP_OK;
 }
 
+/* Release VideoCC MVS0 (vcodec core) branch clock & GDSC ONLY AFTER the caller
+ * has executed PAS_SHUTDOWN(9) + SM8650 HPG 6.1.1 MNoC LPI quiesce (or on
+ * acquire rollback before PAS/HFI started). */
+static inline void gmsp_vpu_mvs0_release(const struct gmsp_live_io *io,
+    struct gmsp_vpu_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+    if (!io || !lease) {
+        return;
+    }
+    if (lease->voted_mvs0_clk) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR,
+                lease->ro_mvs0_cbcr, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_mvs0_clk = 0u;
+    }
+    lease->mvs0_clk_on = 0u;
+    if (lease->mvs0_uncollapsed) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR,
+                lease->ro_mvs0_gdscr, &lease->writes_videocc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        } else {
+            for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &cur_val) != GMSP_OK ||
+                    (cur_val & GMSP_GDSCR_PWR_ON) == 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+        }
+        lease->mvs0_uncollapsed = 0u;
+    }
+    lease->mvs0_gdsc_on = 0u;
+    lease->mvs0_active = 0u;
+}
+
+/* Optional SM8650 MVS0 (vcodec core) power-on helper layered strictly on top of
+ * an active MVS0C lease (required by both mainline iris_core.c & OnePlus
+ * msm_vidc_iris33.c BEFORE PAS_AUTH_AND_RESET + QCOM_SCM_MP_VIDEO_VAR 0x42000c08). */
+static inline int gmsp_vpu_mvs0_acquire(const struct gmsp_live_io *io,
+    struct gmsp_vpu_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+
+    if (!io || !io->read32 || !io->write32 || !lease || !lease->active) {
+        return GMSP_E_ARG;
+    }
+    if (lease->mvs0_active) {
+        return GMSP_OK;
+    }
+    if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &lease->ro_mvs0_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &lease->ro_mvs0_cbcr) != GMSP_OK ||
+        lease->ro_mvs0_gdscr == 0xffffffffu || lease->ro_mvs0_cbcr == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+
+    if (!gmsp_gdscr_is_on(lease->ro_mvs0_gdscr)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR,
+                lease->ro_mvs0_gdscr & ~GMSP_GDSCR_SW_COLLAPSE, &lease->writes_videocc) != GMSP_OK) {
+            gmsp_vpu_mvs0_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->mvs0_uncollapsed = 1u;
+        cur_val = lease->ro_mvs0_gdscr;
+        for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &cur_val) != GMSP_OK) {
+                gmsp_vpu_mvs0_release(io, lease);
+                return GMSP_E_IO;
+            }
+            if (gmsp_gdscr_is_on(cur_val)) {
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+        lease->mvs0_gdscr_on = cur_val;
+        if (!gmsp_gdscr_is_on(cur_val)) {
+            gmsp_vpu_mvs0_release(io, lease);
+            return GMSP_E_GDSC_OFF;
+        }
+    } else {
+        lease->mvs0_gdscr_on = lease->ro_mvs0_gdscr;
+    }
+    lease->mvs0_gdsc_on = 1u;
+
+    if (!gmsp_cbcr_axi_is_on(lease->ro_mvs0_cbcr)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR,
+                lease->ro_mvs0_cbcr | GMSP_CBCR_CLK_ENABLE, &lease->writes_videocc) != GMSP_OK) {
+            gmsp_vpu_mvs0_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_mvs0_clk = 1u;
+    }
+    cur_val = lease->ro_mvs0_cbcr;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &cur_val) != GMSP_OK) {
+            gmsp_vpu_mvs0_release(io, lease);
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_axi_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    lease->mvs0_cbcr_on = cur_val;
+    if (!gmsp_cbcr_axi_is_on(cur_val)) {
+        gmsp_vpu_mvs0_release(io, lease);
+        return GMSP_E_CLOCK_OFF;
+    }
+    lease->mvs0_clk_on = 1u;
+    lease->mvs0_active = 1u;
+    return GMSP_OK;
+}
+
 /* Hold VideoCC MVS0C power & clocks open for live Iris VPU PAS 9 / HFIv2 bring-up
  * (using the exact sequence proven live on Ace 5 by platform.vpu.probe). */
 static inline void gmsp_vpu_power_release(const struct gmsp_live_io *io,
@@ -3244,6 +3367,9 @@ static inline void gmsp_vpu_power_release(const struct gmsp_live_io *io,
     unsigned i;
     if (!io || !lease) {
         return;
+    }
+    if (lease->mvs0_active || lease->voted_mvs0_clk || lease->mvs0_uncollapsed) {
+        gmsp_vpu_mvs0_release(io, lease);
     }
     if (lease->voted_mvs0c_clk) {
         if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
@@ -3450,11 +3576,12 @@ static inline int gmsp_vpu_power_acquire(const struct gmsp_live_io *io,
         return GMSP_E_CLOCK_OFF;
     }
     /* Read-only diagnostic snapshots of MVS0 GDSC/CBCR and real video_cc_xo_clk
-     * (0x8124 in videocc-pineapple.c). Never uncollapse MVS0 here: MVS0 carries
-     * HW_CTRL_TRIGGER and requires MNoC LPI teardown before collapsing. */
+     * (0x8124 in videocc-pineapple.c). Keep gmsp_vpu_power_acquire strictly
+     * MVS0C-only so platform.vpu.pas never writes MVS0; full HFI callers opt
+     * into gmsp_vpu_mvs0_acquire() + HPG 6.1.1 MNoC LPI teardown explicitly. */
     (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &lease->ro_mvs0_gdscr);
     (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &lease->ro_mvs0_cbcr);
-    (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, 0x8124u, &lease->ro_xo_clk_cbcr);
+    (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR, &lease->ro_xo_clk_cbcr);
     lease->active = 1u;
     return GMSP_OK;
 }

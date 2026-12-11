@@ -97,14 +97,15 @@ class Terminal(unittest.TestCase):
         self.assertEqual(terminal.wire_command('platform.nfc.probe'), b'platform.nfc.probe\n')
         self.assertEqual(terminal.wire_command('platform.vpu.probe'), b'platform.vpu.probe\n')
         self.assertEqual(terminal.wire_command('platform.vpu.status'), b'platform.vpu.status\n')
+        self.assertEqual(terminal.wire_command('platform.vpu.pas'), b'platform.vpu.pas\n')
         self.assertEqual(terminal.wire_command('platform.vpu.start'), b'platform.vpu.start\n')
         self.assertEqual(terminal.wire_command('platform.cam.probe'), b'platform.cam.probe\n')
         for command in ('platform.pas.probe now', 'platform.smem.status now', 'platform.media.status now',
                         'platform.nfc.probe now', 'platform.vpu.probe now',
-                        'platform.vpu.status now', 'platform.vpu.start now', 'platform.cam.probe now',
+                        'platform.vpu.status now', 'platform.vpu.pas now', 'platform.vpu.start now', 'platform.cam.probe now',
                         'platform.pas.probe;ping', 'platform.smem.status\nping', 'platform.media.status;ping',
                         'platform.nfc.probe;ping', 'platform.vpu.probe\nping',
-                        'platform.vpu.start;ping', 'platform.cam.probe\nping',
+                        'platform.vpu.pas;ping', 'platform.vpu.start;ping', 'platform.cam.probe\nping',
                         'platform.media.status\nping', 'platform.media.write',
                         'platform.pas.reset', 'platform.smem.write', 'platform.unknown'):
             with self.assertRaises(ValueError):
@@ -122,7 +123,7 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(len(capture.filtered('platform')), 7)
                 commands = terminal.Commands(capture, 'fake')
                 for no_watch in ('platform.pas.probe', 'platform.nfc.probe', 'platform.vpu.probe',
-                                 'platform.vpu.start', 'platform.cam.probe'):
+                                 'platform.vpu.pas', 'platform.vpu.start', 'platform.cam.probe'):
                     with self.assertRaises(ValueError):
                         commands.accept(f'watch {no_watch} 2')
                 self.assertEqual(commands.accept('watch platform.smem.status 2'), 'Polling enabled.')
@@ -132,7 +133,7 @@ class Terminal(unittest.TestCase):
                 commands.accept('all')
                 for explicit in ('platform.pas.probe', 'platform.smem.status', 'platform.media.status',
                                  'platform.nfc.probe', 'platform.vpu.probe', 'platform.vpu.status',
-                                 'platform.vpu.start', 'platform.cam.probe'):
+                                 'platform.vpu.pas', 'platform.vpu.start', 'platform.cam.probe'):
                     self.assertNotIn(explicit, commands.queue)
             finally:
                 capture.close()

@@ -35,6 +35,7 @@ struct gww_io {
     int (*pump)(void *,unsigned);uint64_t (*now_ms)(void *);
     void (*scan_done)(void *,unsigned,uint32_t);
 };
+struct gww_scan_ev_log { uint32_t event,reason,freq,req_id,scan_id,vdev_id; };
 struct gww_state {
     unsigned error,htc_ready,connecting,endpoint,credits,credit_total,credit_alloc,credit_size,max_endpoints,max_message,ctrl_seq,seq;
     unsigned service_ready,fw_ready,initializing,vdev,chains,bss_count,scanning,scan_started,scan_status;
@@ -59,6 +60,9 @@ struct gww_state {
     int (*mem_alloc)(void *,size_t,uint64_t *,void **);
     void (*mem_clean)(void *,const void *,size_t);
     unsigned scan_events,last_scan_event,last_scan_reason,scan_event_mismatches;
+    unsigned chan_list_generation,chan_list_count,chan_list_active;
+    unsigned scan_ev_log_count;
+    struct gww_scan_ev_log scan_ev_log[8];
     unsigned mgmt_rx_events,mgmt_rx_beacons,mgmt_rx_drops,mgmt_rx_drop_reason;
     unsigned mgmt_rx_last_len,mgmt_rx_last_freq,mgmt_rx_last_chan,mgmt_rx_last_snr,mgmt_rx_last_status,mgmt_rx_last_fc;
     int mgmt_rx_last_rssi;
@@ -259,10 +263,14 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         if(v[24]&1)return gww_fail(s,GWW_FIRMWARE);s->fw_ready=1;
     } else if(event==0x3001) {
         v=gww_field(p,n,36,&z);if(!v || z<28)return gww_fail(s,GWW_FRAME);
-        unsigned kind=gwq_u32(v),reason=gwq_u32(v+4);
+        unsigned kind=gwq_u32(v),reason=gwq_u32(v+4),ev_freq=gwq_u32(v+8),ev_req=gwq_u32(v+12),ev_id=gwq_u32(v+16),ev_vdev=gwq_u32(v+20);
         if(!s->scanning)return 0;
         s->scan_events++;s->last_scan_event=kind;s->last_scan_reason=reason;
-        if(gwq_u32(v+16)!=s->scan_id || gwq_u32(v+12)!=0xa001 || gwq_u32(v+20)!=0){s->scan_event_mismatches++;return 0;}
+        if(s->scan_ev_log_count<8u) {
+            struct gww_scan_ev_log *le=&s->scan_ev_log[s->scan_ev_log_count++];
+            le->event=kind;le->reason=reason;le->freq=ev_freq;le->req_id=ev_req;le->scan_id=ev_id;le->vdev_id=ev_vdev;
+        }
+        if(ev_id!=s->scan_id || ev_req!=0xa001 || ev_vdev!=0){s->scan_event_mismatches++;return 0;}
         /* wmi_scan_event_type is a single enum value, not a received mask.
          * ath12k_scan_event keeps PREEMPTED/RESTARTED alive: firmware still
          * owns that scan and may resume it. A normal COMPLETED before STARTED
@@ -478,11 +486,59 @@ static inline int gww_initialize(struct gww_state *s,const struct gww_io *io,con
     }
     gwq_copy(s->mac,mac,6);s->vdev=1;return 0;
 }
+/* Populate firmware's scanner channel table via WMI_SCAN_CHAN_LIST_CMDID
+ * (0x3003) from the validated CN regulatory rules. Verified against Ace 5
+ * WCN7850 kiwi_v2 amss20.bin (0x0198effc -> 0x0198f01c) and SM8650
+ * wmi_unified_tlv.c: without this command firmware's support_chan count
+ * stays 0 and WMI_START_SCAN_CMDID completes immediately with reason=7. */
+static inline int gww_send_scan_chan_list(struct gww_state *s,const struct gww_io *io) {
+    if(!s || !io || !s->fw_ready || !s->hw_valid || !s->regulatory.valid)return GWW_STATE;
+    if(s->error)return (int)s->error;
+    unsigned count=GWW_SCAN_CHANNELS;
+    uint8_t cmd[4+16+4+GWW_SCAN_CHANNELS*28];
+    for(size_t i=0;i<sizeof(cmd);i++)cmd[i]=0;
+    gwq_w32(cmd,0x3003);
+    gww_tlv(cmd+4,79,12); /* WMITLV_TAG_STRUC_wmi_scan_chan_list_cmd_fixed_param */
+    gwq_w32(cmd+8,count);
+    gwq_w32(cmd+12,0); /* flags: replace existing list; keep firmware default max_bw */
+    gwq_w32(cmd+16,s->pdev);
+    gww_tlv(cmd+20,18,count*28u); /* WMITLV_TAG_ARRAY_STRUC */
+    unsigned active_count=0;
+    for(unsigned i=0;i<count;i++) {
+        unsigned freq=gww_scan_frequencies[i],power=0,gain=0;
+        int tx_ok=gwreg_channel(&s->regulatory,freq,&power,&gain);
+        unsigned info=(freq<3000u?1u:0u)|(1u<<11)|(1u<<17); /* MODE_11G/11A + HT + HE */
+        if(freq>=3000u)info|=1u<<12; /* ALLOW_VHT on 5 GHz */
+        unsigned reg_pwr=0,ant_max=0;
+        if(tx_ok) {
+            active_count++;
+            reg_pwr=power/2u;if(reg_pwr>30u)reg_pwr=30u;
+            ant_max=gain/2u;if(ant_max>255u)ant_max=255u;
+        } else {
+            info|=1u<<7; /* WMI_CHAN_FLAG_PASSIVE */
+            for(unsigned r=0;r<s->regulatory.count && r<GWREG_RULES;r++) {
+                const struct gwreg_rule *rule=&s->regulatory.rules[r];
+                if(freq-10u>=rule->start && freq+10u<=rule->end && (rule->flags&8u)){info|=1u<<10;break;}
+            }
+        }
+        uint8_t *ch=cmd+24+i*28u;
+        gww_tlv(ch,80,24); /* WMITLV_TAG_STRUC_wmi_channel */
+        gwq_w32(ch+4,freq);
+        gwq_w32(ch+8,freq);
+        gwq_w32(ch+12,0);
+        gwq_w32(ch+16,info);
+        gwq_w32(ch+20,((reg_pwr&0xffu)<<8)|((reg_pwr&0xffu)<<16));
+        gwq_w32(ch+24,(ant_max&0xffu)|((reg_pwr&0xffu)<<8));
+    }
+    int error=gww_send(s,io,s->endpoint,cmd,sizeof(cmd));
+    if(!error){s->chan_list_generation=s->regulatory.generation;s->chan_list_count=count;s->chan_list_active=active_count;}
+    return error;
+}
 /* Request the configured country from firmware's OEM regulatory DB. A valid
  * legacy CN event is already sufficient; never invent fallback TX limits. */
 static inline int gww_set_country_cn(struct gww_state *s,const struct gww_io *io) {
     if(!s || !io || !io->pump || !io->now_ms || !s->fw_ready || !s->hw_valid)return GWW_STATE;
-    if(s->regulatory.valid)return GWW_OK;
+    if(s->regulatory.valid)return s->chan_list_generation==s->regulatory.generation?GWW_OK:gww_send_scan_chan_list(s,io);
     if(!gww_service(s,117))return GWW_STATE;
     unsigned generation=s->regulatory.generation;
     /* A submitted country command grants no transmit permission. Wait for
@@ -494,14 +550,14 @@ static inline int gww_set_country_cn(struct gww_state *s,const struct gww_io *io
     uint64_t deadline=io->now_ms(io->context)+5000;
     for(unsigned i=0;i<5000 && !s->error;i++) {
         if(s->regulatory.generation!=generation) {
-            if(s->regulatory.valid)return GWW_OK;
+            if(s->regulatory.valid)return gww_send_scan_chan_list(s,io);
             if(s->regulatory.error)return gww_fail(s,GWW_FIRMWARE);
         }
         if(io->now_ms(io->context)>=deadline)break;
         if(io->pump(io->context,1000))return gww_fail(s,GWW_TRANSPORT);
     }
     if(s->error)return (int)s->error;
-    return s->regulatory.valid && s->regulatory.generation!=generation?GWW_OK:gww_fail(s,GWW_TIMEOUT);
+    return s->regulatory.valid && s->regulatory.generation!=generation?gww_send_scan_chan_list(s,io):gww_fail(s,GWW_TIMEOUT);
 }
 static inline int gww_scan_begin(struct gww_state *s,const struct gww_io *io,const struct gww_scan_request *request) {
     if(!s || !io || !request)return GWW_ARGUMENT;
@@ -556,6 +612,7 @@ static inline int gww_scan_begin(struct gww_state *s,const struct gww_io *io,con
     gww_tlv(cmd+off,17,0);off+=4;
     s->scan_request=q;s->scan_id=id;s->scan_reg_generation=s->regulatory.generation;s->scan_failure=0;s->scan_cancel_pending=0;
     s->scan_events=s->last_scan_event=s->last_scan_reason=s->scan_event_mismatches=0;
+    s->scan_ev_log_count=0;
     s->mgmt_rx_events=s->mgmt_rx_beacons=s->mgmt_rx_drops=s->mgmt_rx_drop_reason=0;
     s->mgmt_rx_last_len=s->mgmt_rx_last_freq=s->mgmt_rx_last_chan=s->mgmt_rx_last_snr=s->mgmt_rx_last_status=s->mgmt_rx_last_fc=0;
     s->mgmt_rx_last_rssi=0;
@@ -580,7 +637,12 @@ static inline int gww_scan_cancel(struct gww_state *s,const struct gww_io *io) {
     if(e){(void)gww_fail(s,(unsigned)e);gww_complete(s,io,(unsigned)e);}return e;
 }
 static inline void gww_tick(struct gww_state *s,const struct gww_io *io) {
-    if(!s || !io || !io->now_ms || !s->scanning)return;
+    if(!s || !io || !io->now_ms)return;
+    if(!s->scanning) {
+        if(!s->error && s->fw_ready && s->hw_valid && s->regulatory.valid &&
+           s->chan_list_generation!=s->regulatory.generation)(void)gww_send_scan_chan_list(s,io);
+        return;
+    }
     if(s->error){gww_complete(s,io,s->error);return;}
     if(!s->scan_cancel_pending && s->scan_reg_generation!=s->regulatory.generation) {
         unsigned power=0,gain=0;s->scan_reg_generation=s->regulatory.generation;

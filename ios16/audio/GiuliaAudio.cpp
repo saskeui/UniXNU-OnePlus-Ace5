@@ -12,7 +12,11 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #if defined(KERNEL)
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOUserClient.h>
 #include <mach/mach_time.h>
+#ifndef kIOUserClientClassKey
+#define kIOUserClientClassKey "IOUserClientClass"
+#endif
 #endif
 #include <mach-o/loader.h>
 #include <pexpert/pexpert.h>
@@ -82,7 +86,9 @@ extern "C" int giulia_audio_runtime_command(const char *command)
         !strcmp(command,"audio.start")?3u:!strcmp(command,"audio.stop")?4u:
         !strcmp(command,"audio.test")?5u:!strcmp(command,"audio.adsp.status")?6u:
         !strcmp(command,"audio.adsp.start")?7u:!strcmp(command,"audio.adsp.stop")?8u:
-        !strcmp(command,"audio.adsp.spf")?9u:!strcmp(command,"audio.adsp.tone")?10u:0u;
+        !strcmp(command,"audio.adsp.spf")?9u:!strcmp(command,"audio.adsp.tone")?10u:
+        !strcmp(command,"audio.adsp.chime")?11u:!strcmp(command,"audio.adsp.bridge")?12u:
+        !strcmp(command,"audio.adsp.bridge_stop")?13u:0u;
     if(!request)return 0;
     int debug=0;PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
     int adspOpt=0;PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
@@ -99,7 +105,7 @@ extern "C" int giulia_audio_runtime_command(const char *command)
             IOLog("GIULIA AUDIO ADSP: command=%s busy=1 writes=0\n",command);
         return 1;
     }
-    if(request>=7u && request<=10u) {
+    if(request>=7u && request<=13u) {
         unsigned expected=0u;
         if(!online || closing || debug!=1 || adspOpt!=1 ||
            !__atomic_compare_exchange_n(&audioRequest,&expected,request,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
@@ -624,6 +630,11 @@ class GiuliaAudio : public IOService {
 #if defined(KERNEL)
     IOBufferMemoryDescriptor *adspMetaMem[GAB_IMAGES];
     IOBufferMemoryDescriptor *adspToneDmaMem;
+    IOBufferMemoryDescriptor *adspBridgeRingMem;
+    struct gaap_stream_session *adspStream;
+    void *adspBridgeOwner;
+    bool adspBridgeActive;
+    bool adspBridgeSilentHalfTick;
     IOMemoryDescriptor *adspSmemDesc;
     IOMemoryMap *adspSmemMap;
     IOMemoryDescriptor *adspIpccDesc;
@@ -653,7 +664,22 @@ class GiuliaAudio : public IOService {
     void runAdspStop();
     void runAdspSpf();
     void runAdspTone();
+    void runAdspChime();
+    void runAdspBridgeStart();
+    void runAdspBridgeStop();
 #if defined(KERNEL)
+    bool ensureBridgeRingAllocatedLocked();
+    uint32_t bridgeFlagsLocked() const;
+    void syncBridgeRingHeaderLocked();
+    int bridgeStartLocked(void *owner,uint32_t gainPct,uint32_t channelMask);
+    int bridgeStopLocked();
+    void pumpAdspBridgeLocked();
+    static int ucGetInfoCb(void *,struct gast_uc_info_rsp *);
+    static int ucStreamStartCb(void *,uint32_t,uint32_t);
+    static int ucStreamStopCb(void *);
+    static int ucSetVolumeCb(void *,uint32_t,uint32_t);
+    static int ucPushPcmCb(void *,const uint8_t *,uint32_t,uint32_t,struct gast_uc_push_rsp *);
+    static int ucGetStatsCb(void *,struct gast_uc_stats_rsp *);
     void fillAdspMemmap(struct gaap_memmap *);
     bool ensureAdspMmioMapped();
     void releaseAdspMmio();
@@ -691,6 +717,15 @@ public:
     bool start(IOService *) override;
     void stop(IOService *) override;
     void free() override;
+#if defined(KERNEL)
+    using IOService::newUserClient;
+    IOReturn newUserClient(task_t owningTask,void *securityID,UInt32 type,
+                           IOUserClient **handler) override;
+    IOReturn ucCopyRingMemory(IOMemoryDescriptor **memoryOut);
+    int ucDispatch(void *clientOwner,uint32_t selector,const void *inBuf,size_t inLen,
+                   void *outBuf,size_t outCap,size_t *outLen);
+    void ucDetach(void *clientOwner);
+#endif
 };
 OSDefineMetaClassAndStructors(GiuliaAudio,IOService)
 
@@ -700,6 +735,8 @@ bool GiuliaAudio::init(OSDictionary *d)
     firmwarePhysical=0ULL;pack=NULL;packBytes=0u;
 #if defined(KERNEL)
     adspMetaMem[0]=NULL;adspMetaMem[1]=NULL;adspToneDmaMem=NULL;
+    adspBridgeRingMem=NULL;adspStream=NULL;adspBridgeOwner=NULL;
+    adspBridgeActive=false;adspBridgeSilentHalfTick=false;
     adspSmemDesc=NULL;adspSmemMap=NULL;
     adspIpccDesc=NULL;adspIpccMap=NULL;
     adspHwlDesc=NULL;adspHwlMap=NULL;
@@ -1612,6 +1649,9 @@ void GiuliaAudio::runAdspStop()
         return;
     }
 #if defined(KERNEL)
+    if(adspBridgeActive) {
+        (void)bridgeStopLocked();
+    }
     struct gaap_ops ops=adspOps();
     int rc=gaap_stop(&ops,adspPas);
     if(rc==GAAP_OK) {
@@ -1676,6 +1716,464 @@ void GiuliaAudio::runAdspTone()
 #endif
 }
 
+void GiuliaAudio::runAdspChime()
+{
+    int debug=0,adspOpt=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    if(debug!=1 || adspOpt!=1 || !firmwareVerified || !pack) {
+        IOLog("GIULIA AUDIO ADSP: chime rejected debug=%d opt_in=%d fw_ok=%u writes=0\n",
+            debug,adspOpt,(unsigned)firmwareVerified);
+        return;
+    }
+#if defined(KERNEL)
+    if(adspBridgeActive) {
+        IOLog("GIULIA AUDIO ADSP CHIME: rejected=bridge-active\n");
+        return;
+    }
+    if(!adspStream) {
+        adspStream=(struct gaap_stream_session *)IOMalloc(sizeof(*adspStream));
+        if(!adspStream) {
+            IOLog("GIULIA AUDIO ADSP CHIME: rejected=no-memory\n");
+            return;
+        }
+        bzero(adspStream,sizeof(*adspStream));
+    }
+    if(!pinned){retain();pinned=true;}
+    struct gaap_ops ops=adspOps();
+    struct gaap_tone_ops tops=adspToneOps();
+    tops.amp_gain_pct=GAST_CHIME_GAIN_PCT;
+    tops.peak_amp=(uint16_t)GAST_MAX_PEAK_ABS;
+    struct gaap_tone_report rep;
+    char line[384];
+    (void)gaap_play_chime(&ops,&tops,adspPas,adspStream,&rep);
+    if(giulia_audio_adsp_format_chime(&rep,line,sizeof(line))>0u)
+        IOLog("%s\n",line);
+    if(giulia_audio_adsp_format_tone_diag(&rep,line,sizeof(line))>0u)
+        IOLog("%s\n",line);
+    reportAdspStatus();
+#else
+    IOLog("GIULIA AUDIO ADSP: chime unavailable in host shim writes=0\n");
+#endif
+}
+
+#if defined(KERNEL)
+struct gaap_uc_call_ctx {
+    GiuliaAudio *self;
+    void *owner;
+};
+
+bool GiuliaAudio::ensureBridgeRingAllocatedLocked()
+{
+    if(adspBridgeRingMem) {
+        return true;
+    }
+    IOBufferMemoryDescriptor *mem=IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMapCopybackCache,
+        GAST_RING_SHM_BYTES, 0x4000u);
+    if(!mem) {
+        return false;
+    }
+    void *va=mem->getBytesNoCopy();
+    if(!va || gast_ring_init(va,GAST_RING_SHM_BYTES)!=GAST_OK) {
+        OSSafeReleaseNULL(mem);
+        return false;
+    }
+    adspBridgeRingMem=mem;
+    return true;
+}
+
+uint32_t GiuliaAudio::bridgeFlagsLocked() const
+{
+    uint32_t fl=0u;
+    if(adspPas && adspPas->running && !adspPas->quarantined) {
+        fl|=GAST_FLAG_ADSP_RUNNING;
+    }
+    if(adspPas && adspPas->spf_ready && !adspPas->quarantined) {
+        fl|=GAST_FLAG_SPF_READY;
+    }
+    if(adspBridgeActive && adspStream && adspStream->open) {
+        fl|=GAST_FLAG_STREAM_OPEN;
+        if(adspStream->amp_unmuted) {
+            fl|=GAST_FLAG_AMP_UNMUTED;
+        }
+        if(adspStream->faulted) {
+            fl|=GAST_FLAG_FAULTED;
+        }
+    }
+    if((adspPas && adspPas->tone_dma_pinned) || (adspStream && adspStream->dma_pinned)) {
+        fl|=GAST_FLAG_DMA_PINNED;
+    }
+    return fl;
+}
+
+void GiuliaAudio::syncBridgeRingHeaderLocked()
+{
+    if(!adspBridgeRingMem) {
+        return;
+    }
+    struct gast_ring_hdr *h=(struct gast_ring_hdr *)adspBridgeRingMem->getBytesNoCopy();
+    if(!h || !gast_ring_hdr_valid(h,GAST_RING_SHM_BYTES)) {
+        return;
+    }
+    uint32_t fl=bridgeFlagsLocked();
+    __atomic_store_n(&h->active_flags,fl,__ATOMIC_RELEASE);
+    if(adspStream) {
+        __atomic_store_n(&h->frames_played,adspStream->frames_played,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->underruns,adspStream->underruns,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->silence_ms,adspStream->silence_ms,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->gain_pct,adspStream->gain_pct,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->channel_mask,adspStream->channel_mask,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->smmu_cb,adspStream->smmu_cb,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->smmu_fsr,adspStream->smmu_fsr,__ATOMIC_RELEASE);
+        __atomic_store_n(&h->last_error,adspStream->last_error,__ATOMIC_RELEASE);
+    }
+}
+
+int GiuliaAudio::bridgeStartLocked(void *owner,uint32_t gainPct,uint32_t channelMask)
+{
+    int debug=0,adspOpt=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    if(debug!=1 || adspOpt!=1 || !firmwareVerified || !pack ||
+       !adspPas || !adspPas->running || adspPas->quarantined) {
+        return GAST_E_NOT_READY;
+    }
+    if(adspPas->tone_dma_pinned) {
+        return GAST_E_FAULT;
+    }
+    if(adspBridgeActive) {
+        return (owner && adspBridgeOwner==owner) ? GAST_OK : GAST_E_BUSY;
+    }
+    if(gainPct>GAST_MAX_GAIN_PCT) {
+        return GAST_E_GAIN_CAP;
+    }
+    if(channelMask==0u || (channelMask & ~GSPF_CH_MASK_STEREO)!=0u) {
+        return GAST_E_INVAL;
+    }
+    if(!ensureBridgeRingAllocatedLocked()) {
+        return GAST_E_IO;
+    }
+    if(!adspStream) {
+        adspStream=(struct gaap_stream_session *)IOMalloc(sizeof(*adspStream));
+        if(!adspStream) {
+            return GAST_E_IO;
+        }
+        bzero(adspStream,sizeof(*adspStream));
+    }
+    if(!pinned){retain();pinned=true;}
+    /* Reset ring cursors cleanly on stream start so stale audio never plays. */
+    void *ringVa=adspBridgeRingMem->getBytesNoCopy();
+    if(ringVa) {
+        (void)gast_ring_init(ringVa,GAST_RING_SHM_BYTES);
+    }
+    struct gaap_ops ops=adspOps();
+    struct gaap_tone_ops tops=adspToneOps();
+    int rc=gaap_stream_open(&ops,&tops,adspPas,gainPct,channelMask,adspStream);
+    if(rc!=GAAP_OK) {
+        syncBridgeRingHeaderLocked();
+        return GAST_E_FAULT;
+    }
+    adspBridgeActive=true;
+    adspBridgeOwner=owner;
+    adspBridgeSilentHalfTick=false;
+    syncBridgeRingHeaderLocked();
+    IOLog("GIULIA AUDIO ADSP BRIDGE: state=open gain=%u%% ch_mask=%u cb=%u ring_frames=%u automute_ms=%u\n",
+        (unsigned)adspStream->gain_pct,(unsigned)adspStream->channel_mask,
+        (unsigned)adspStream->smmu_cb,(unsigned)GAST_RING_FRAMES,
+        (unsigned)GAST_SILENCE_AUTOMUTE_MS);
+    return GAST_OK;
+}
+
+int GiuliaAudio::bridgeStopLocked()
+{
+    if(!adspBridgeActive || !adspStream) {
+        adspBridgeActive=false;
+        adspBridgeOwner=NULL;
+        syncBridgeRingHeaderLocked();
+        return GAST_OK;
+    }
+    struct gaap_ops ops=adspOps();
+    struct gaap_tone_ops tops=adspToneOps();
+    int rc=gaap_stream_close(&ops,&tops,adspPas,adspStream);
+    adspBridgeActive=false;
+    adspBridgeOwner=NULL;
+    adspBridgeSilentHalfTick=false;
+    syncBridgeRingHeaderLocked();
+    IOLog("GIULIA AUDIO ADSP BRIDGE: state=closed rc=%d frames=%llu underruns=%llu mute=%u fsr=%#x pin=%u\n",
+        rc,(unsigned long long)adspStream->frames_played,
+        (unsigned long long)adspStream->underruns,
+        (unsigned)adspStream->amp_muted_ok,
+        (unsigned)adspStream->smmu_fsr,(unsigned)adspStream->dma_pinned);
+    return (rc==GAAP_OK) ? GAST_OK : GAST_E_FAULT;
+}
+
+void GiuliaAudio::pumpAdspBridgeLocked()
+{
+    if(!adspBridgeActive || !adspStream || !adspStream->open || !adspBridgeRingMem) {
+        return;
+    }
+    void *ringVa=adspBridgeRingMem->getBytesNoCopy();
+    if(!ringVa) {
+        return;
+    }
+    struct gaap_ops ops=adspOps();
+    struct gaap_tone_ops tops=adspToneOps();
+    uint32_t avail=gast_ring_available(ringVa,GAST_RING_SHM_BYTES);
+    int pumped=0;
+
+    while(gaap_stream_free_slots(adspStream)>0u &&
+          (avail>=GAST_RING_PERIOD_FRAMES ||
+           (avail>0u && adspStream->fsm.bufs_in_flight==0u))) {
+        uint32_t got=0u;
+        int rrc=gast_ring_read_period(ringVa,GAST_RING_SHM_BYTES,
+                                      adspStream->stage_pcm,GAST_RING_PERIOD_FRAMES,&got);
+        if(rrc!=GAST_OK || got==0u) {
+            break;
+        }
+        int prc=gaap_stream_pump_period(&ops,&tops,adspPas,adspStream,
+                                        adspStream->stage_pcm,got,1,1,0);
+        if(prc!=GAAP_OK) {
+            IOLog("GIULIA AUDIO ADSP BRIDGE: fault during pump rc=%d -> closing\n",prc);
+            (void)bridgeStopLocked();
+            return;
+        }
+        pumped=1;
+        adspBridgeSilentHalfTick=false;
+        avail=gast_ring_available(ringVa,GAST_RING_SHM_BYTES);
+    }
+
+    if(!pumped) {
+        /* Worker wakes every 10 ms; emit one 20 ms silence/poll step every 2nd tick. */
+        adspBridgeSilentHalfTick=!adspBridgeSilentHalfTick;
+        if(!adspBridgeSilentHalfTick) {
+            int prc=gaap_stream_pump_period(&ops,&tops,adspPas,adspStream,
+                                            NULL,0u,0,1,0);
+            if(prc!=GAAP_OK && prc!=GAAP_E_STATE) {
+                IOLog("GIULIA AUDIO ADSP BRIDGE: fault during idle poll rc=%d -> closing\n",prc);
+                (void)bridgeStopLocked();
+                return;
+            }
+        }
+    }
+    syncBridgeRingHeaderLocked();
+}
+
+int GiuliaAudio::ucGetInfoCb(void *cookie,struct gast_uc_info_rsp *out)
+{
+    struct gaap_uc_call_ctx *ctx=(struct gaap_uc_call_ctx *)cookie;
+    GiuliaAudio *s=ctx->self;
+    out->abi_version=GAST_ABI_VERSION;
+    out->sample_rate=GAST_RING_SAMPLE_RATE;
+    out->channels=GAST_RING_CHANNELS;
+    out->bits_per_sample=GAST_RING_BITS;
+    out->period_frames=GAST_RING_PERIOD_FRAMES;
+    out->ring_frames=GAST_RING_FRAMES;
+    out->ring_shm_bytes=GAST_RING_SHM_BYTES;
+    out->max_gain_pct=GAST_MAX_GAIN_PCT;
+    out->active_flags=s->bridgeFlagsLocked();
+    out->silence_automute_ms=GAST_SILENCE_AUTOMUTE_MS;
+    if(s->adspStream) {
+        out->gain_pct=s->adspStream->gain_pct;
+        out->channel_mask=s->adspStream->channel_mask;
+        out->smmu_cb=s->adspStream->smmu_cb;
+        out->smmu_fsr=s->adspStream->smmu_fsr;
+        out->frames_played=s->adspStream->frames_played;
+        out->underruns=s->adspStream->underruns;
+        out->last_error=s->adspStream->last_error;
+    } else {
+        out->gain_pct=GAST_CHIME_GAIN_PCT;
+        out->channel_mask=GSPF_CH_MASK_STEREO;
+    }
+    return GAST_OK;
+}
+
+int GiuliaAudio::ucStreamStartCb(void *cookie,uint32_t gainPct,uint32_t channelMask)
+{
+    struct gaap_uc_call_ctx *ctx=(struct gaap_uc_call_ctx *)cookie;
+    return ctx->self->bridgeStartLocked(ctx->owner,gainPct,channelMask);
+}
+
+int GiuliaAudio::ucStreamStopCb(void *cookie)
+{
+    struct gaap_uc_call_ctx *ctx=(struct gaap_uc_call_ctx *)cookie;
+    GiuliaAudio *s=ctx->self;
+    if(s->adspBridgeActive && s->adspBridgeOwner!=NULL && s->adspBridgeOwner!=ctx->owner) {
+        return GAST_E_BUSY;
+    }
+    return s->bridgeStopLocked();
+}
+
+int GiuliaAudio::ucSetVolumeCb(void *cookie,uint32_t gainPct,uint32_t channelMask)
+{
+    struct gaap_uc_call_ctx *ctx=(struct gaap_uc_call_ctx *)cookie;
+    GiuliaAudio *s=ctx->self;
+    if(!s->adspBridgeActive || !s->adspStream || !s->adspStream->open) {
+        return GAST_E_NOT_READY;
+    }
+    if(s->adspBridgeOwner!=NULL && s->adspBridgeOwner!=ctx->owner) {
+        return GAST_E_BUSY;
+    }
+    struct gaap_ops ops=s->adspOps();
+    struct gaap_tone_ops tops=s->adspToneOps();
+    int rc=gaap_stream_set_volume(&ops,&tops,s->adspStream,gainPct,channelMask);
+    s->syncBridgeRingHeaderLocked();
+    return (rc==GAAP_OK) ? GAST_OK : GAST_E_INVAL;
+}
+
+int GiuliaAudio::ucPushPcmCb(void *cookie,const uint8_t *pcm,uint32_t frames,uint32_t format,
+                             struct gast_uc_push_rsp *out)
+{
+    struct gaap_uc_call_ctx *ctx=(struct gaap_uc_call_ctx *)cookie;
+    GiuliaAudio *s=ctx->self;
+    if(!s->adspBridgeActive || !s->adspBridgeRingMem) {
+        return GAST_E_NOT_READY;
+    }
+    if(s->adspBridgeOwner!=NULL && s->adspBridgeOwner!=ctx->owner) {
+        return GAST_E_BUSY;
+    }
+    void *ringVa=s->adspBridgeRingMem->getBytesNoCopy();
+    if(!ringVa) {
+        return GAST_E_IO;
+    }
+    const uint8_t *src=pcm;
+    uint8_t s16Tmp[960]; /* max 240 S32LE stereo frames (1920 B in) -> 960 B S16LE out */
+    if(format==GAST_PUSH_FMT_S32LE) {
+        if(frames>240u || gast_convert_s32le_to_s16le(pcm,s16Tmp,frames)!=GAST_OK) {
+            return GAST_E_INVAL;
+        }
+        src=s16Tmp;
+    }
+    uint32_t written=0u;
+    int rc=gast_ring_write(ringVa,GAST_RING_SHM_BYTES,src,frames,&written);
+    uint32_t avail=gast_ring_available(ringVa,GAST_RING_SHM_BYTES);
+    out->frames_written=written;
+    out->frames_buffered=avail;
+    out->ring_free_frames=(avail<=GAST_RING_FRAMES) ? (GAST_RING_FRAMES-avail) : 0u;
+    return rc;
+}
+
+int GiuliaAudio::ucGetStatsCb(void *cookie,struct gast_uc_stats_rsp *out)
+{
+    struct gaap_uc_call_ctx *ctx=(struct gaap_uc_call_ctx *)cookie;
+    GiuliaAudio *s=ctx->self;
+    out->active_flags=s->bridgeFlagsLocked();
+    if(s->adspBridgeRingMem) {
+        const struct gast_ring_hdr *h=(const struct gast_ring_hdr *)s->adspBridgeRingMem->getBytesNoCopy();
+        if(h && gast_ring_hdr_valid(h,GAST_RING_SHM_BYTES)) {
+            out->overruns=__atomic_load_n(&h->overruns,__ATOMIC_ACQUIRE);
+        }
+    }
+    if(s->adspStream) {
+        out->frames_played=s->adspStream->frames_played;
+        out->bufs_completed=(uint64_t)s->adspStream->fsm.bufs_completed;
+        out->underruns=s->adspStream->underruns;
+        out->silence_ms=s->adspStream->silence_ms;
+        out->gain_pct=s->adspStream->gain_pct;
+        out->channel_mask=s->adspStream->channel_mask;
+        out->smmu_cb=s->adspStream->smmu_cb;
+        out->smmu_fsr=s->adspStream->smmu_fsr;
+        out->last_error=s->adspStream->last_error;
+    }
+    return GAST_OK;
+}
+
+IOReturn GiuliaAudio::ucCopyRingMemory(IOMemoryDescriptor **memoryOut)
+{
+    if(!memoryOut) {
+        return kIOReturnBadArgument;
+    }
+    *memoryOut=NULL;
+    if(!lock) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(lock);
+    bool ok=ensureBridgeRingAllocatedLocked();
+    if(ok && adspBridgeRingMem) {
+        syncBridgeRingHeaderLocked();
+        adspBridgeRingMem->retain();
+        *memoryOut=adspBridgeRingMem;
+    }
+    IOLockUnlock(lock);
+    return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+int GiuliaAudio::ucDispatch(void *clientOwner,uint32_t selector,const void *inBuf,size_t inLen,
+                            void *outBuf,size_t outCap,size_t *outLen)
+{
+    if(!lock) {
+        if(outLen)*outLen=0u;
+        return GAST_E_NOT_READY;
+    }
+    IOLockLock(lock);
+    struct gaap_uc_call_ctx ctx={this,clientOwner};
+    struct gast_uc_ops uops={
+        &ctx,
+        GiuliaAudio::ucGetInfoCb,
+        GiuliaAudio::ucStreamStartCb,
+        GiuliaAudio::ucStreamStopCb,
+        GiuliaAudio::ucSetVolumeCb,
+        GiuliaAudio::ucPushPcmCb,
+        GiuliaAudio::ucGetStatsCb
+    };
+    int rc=gast_uc_dispatch(&uops,selector,inBuf,inLen,outBuf,outCap,outLen);
+    IOLockUnlock(lock);
+    return rc;
+}
+
+void GiuliaAudio::ucDetach(void *clientOwner)
+{
+    if(!lock) {
+        return;
+    }
+    IOLockLock(lock);
+    if(adspBridgeActive && adspBridgeOwner==clientOwner) {
+        (void)bridgeStopLocked();
+    }
+    IOLockUnlock(lock);
+}
+#endif /* KERNEL */
+
+void GiuliaAudio::runAdspBridgeStart()
+{
+    int debug=0,adspOpt=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    if(debug!=1 || adspOpt!=1 || !firmwareVerified || !pack) {
+        IOLog("GIULIA AUDIO ADSP BRIDGE: rejected debug=%d opt_in=%d fw_ok=%u writes=0\n",
+            debug,adspOpt,(unsigned)firmwareVerified);
+        return;
+    }
+#if defined(KERNEL)
+    int rc=bridgeStartLocked(NULL,GAST_CHIME_GAIN_PCT,GSPF_CH_MASK_STEREO);
+    if(rc!=GAST_OK) {
+        IOLog("GIULIA AUDIO ADSP BRIDGE: start failed rc=%d adsp_running=%u\n",
+            rc,(unsigned)(adspPas && adspPas->running));
+    }
+    reportAdspStatus();
+#else
+    IOLog("GIULIA AUDIO ADSP BRIDGE: unavailable in host shim writes=0\n");
+#endif
+}
+
+void GiuliaAudio::runAdspBridgeStop()
+{
+    int debug=0,adspOpt=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    if(debug!=1 || adspOpt!=1) {
+        IOLog("GIULIA AUDIO ADSP BRIDGE: stop rejected debug=%d opt_in=%d writes=0\n",debug,adspOpt);
+        return;
+    }
+#if defined(KERNEL)
+    (void)bridgeStopLocked();
+    reportAdspStatus();
+#else
+    IOLog("GIULIA AUDIO ADSP BRIDGE: unavailable in host shim writes=0\n");
+#endif
+}
+
 void GiuliaAudio::report()
 {
     const struct ga_platform *p=__atomic_load_n(&audioPlatform,__ATOMIC_ACQUIRE);
@@ -1693,6 +2191,9 @@ void GiuliaAudio::run(unsigned command)
     if(command==8u) {runAdspStop();return;}
     if(command==9u) {runAdspSpf();return;}
     if(command==10u) {runAdspTone();return;}
+    if(command==11u) {runAdspChime();return;}
+    if(command==12u) {runAdspBridgeStart();return;}
+    if(command==13u) {runAdspBridgeStop();return;}
     const struct ga_platform *p=__atomic_load_n(&audioPlatform,__ATOMIC_ACQUIRE);
     if(command<=2u) {
         if(command==2u && p)IOLog("GIULIA AUDIO: boot_prerequisites=%d pcm_provider_ready=%d checks_only=1\n",
@@ -1738,8 +2239,14 @@ void GiuliaAudio::worker(void *cookie,wait_result_t)
         }
         unsigned command=__atomic_exchange_n(&audioRequest,0u,__ATOMIC_ACQ_REL);
         if(command)s->run(command);
+#if defined(KERNEL)
+        if(s->adspBridgeActive)s->pumpAdspBridgeLocked();
+#endif
         IOLockUnlock(s->lock);IOSleep(10);IOLockLock(s->lock);
     }
+#if defined(KERNEL)
+    if(s->adspBridgeActive)(void)s->bridgeStopLocked();
+#endif
     s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
     s->release();thread_terminate(current_thread());
 }
@@ -1755,6 +2262,9 @@ bool GiuliaAudio::start(IOService *provider)
     thread_t thread;workerRunning=true;retain();
     if(kernel_thread_start(worker,this,&thread)!=KERN_SUCCESS) {workerRunning=false;release();return false;}
     thread_deallocate(thread);__atomic_store_n(&audioOnline,1u,__ATOMIC_RELEASE);
+#if defined(KERNEL)
+    setProperty(kIOUserClientClassKey,"GiuliaAudioUserClient");
+#endif
     registerService();report();return true;
 }
 void GiuliaAudio::stop(IOService *provider)
@@ -1770,6 +2280,9 @@ void GiuliaAudio::free()
 {
 #if defined(KERNEL)
     if(!pinned) {
+        (void)bridgeStopLocked();
+        if(adspStream){IOFree(adspStream,sizeof(*adspStream));adspStream=NULL;}
+        OSSafeReleaseNULL(adspBridgeRingMem);
         (void)adspToneI2sPinsSet(this,0u);
         (void)adspToneSmmuUnmap(this,NULL,NULL);
         OSSafeReleaseNULL(adspToneDmaMem);
@@ -1787,4 +2300,231 @@ void GiuliaAudio::free()
     if(lock)IOLockFree(lock);
     IOService::free();
 }
+
+#if defined(KERNEL)
+static IOReturn gastStatusToIOReturn(int rc)
+{
+    switch(rc) {
+    case GAST_OK:          return kIOReturnSuccess;
+    case GAST_E_INVAL:     return kIOReturnBadArgument;
+    case GAST_E_NOT_READY: return kIOReturnNotReady;
+    case GAST_E_BUSY:      return kIOReturnBusy;
+    case GAST_E_GAIN_CAP:  return kIOReturnBadArgument;
+    case GAST_E_FULL:      return kIOReturnNoSpace;
+    case GAST_E_IO:        return kIOReturnIOError;
+    case GAST_E_FAULT:     return kIOReturnDeviceError;
+    case GAST_E_UNSUP:     return kIOReturnUnsupported;
+    default:               return kIOReturnError;
+    }
+}
+
+class GiuliaAudioUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(GiuliaAudioUserClient)
+    GiuliaAudio *audioProvider;
+    IOLock *clientLock;
+    uint8_t *scratchIn;
+    bool clientReady;
+    void teardownClient();
+    IOReturn dispatchLocked(uint32_t selector,IOExternalMethodArguments *args);
+public:
+    using IOUserClient::initWithTask;
+    bool initWithTask(task_t owningTask,void *securityID,UInt32 type) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn clientClose() override;
+    void free() override;
+    using IOUserClient::clientMemoryForType;
+    IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,
+                                 IOMemoryDescriptor **memory) override;
+    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch,OSObject *target,
+                            void *reference) override;
+};
+static_assert(sizeof(GiuliaAudioUserClient)<=4096u,"GiuliaAudioUserClient exceeds 4 KiB");
+OSDefineMetaClassAndStructors(GiuliaAudioUserClient,IOUserClient)
+
+bool GiuliaAudioUserClient::initWithTask(task_t owningTask,void *securityID,UInt32 type)
+{
+    audioProvider=NULL;
+    clientLock=NULL;
+    scratchIn=NULL;
+    clientReady=false;
+    return type==0 && IOUserClient::initWithTask(owningTask,securityID,type);
+}
+
+bool GiuliaAudioUserClient::start(IOService *provider)
+{
+    if(!IOUserClient::start(provider))
+        return false;
+    audioProvider=OSDynamicCast(GiuliaAudio,provider);
+    if(!audioProvider)
+        return false;
+    clientLock=IOLockAlloc();
+    scratchIn=(uint8_t *)IOMalloc(2048u);
+    if(!clientLock || !scratchIn) {
+        if(scratchIn){IOFree(scratchIn,2048u);scratchIn=NULL;}
+        if(clientLock){IOLockFree(clientLock);clientLock=NULL;}
+        audioProvider=NULL;
+        return false;
+    }
+    clientReady=true;
+    IOLog("GIULIA AUDIO UC: open abi=%u ring_bytes=%u max_gain=%u%%\n",
+        (unsigned)GAST_ABI_VERSION,(unsigned)GAST_RING_SHM_BYTES,(unsigned)GAST_MAX_GAIN_PCT);
+    return true;
+}
+
+void GiuliaAudioUserClient::teardownClient()
+{
+    if(!clientLock)
+        return;
+    IOLockLock(clientLock);
+    if(clientReady && audioProvider) {
+        audioProvider->ucDetach(this);
+    }
+    clientReady=false;
+    IOLockUnlock(clientLock);
+}
+
+IOReturn GiuliaAudioUserClient::clientClose()
+{
+    teardownClient();
+    terminate();
+    return kIOReturnSuccess;
+}
+
+void GiuliaAudioUserClient::stop(IOService *provider)
+{
+    teardownClient();
+    audioProvider=NULL;
+    IOUserClient::stop(provider);
+}
+
+void GiuliaAudioUserClient::free()
+{
+    teardownClient();
+    if(scratchIn){IOFree(scratchIn,2048u);scratchIn=NULL;}
+    if(clientLock){IOLockFree(clientLock);clientLock=NULL;}
+    audioProvider=NULL;
+    IOUserClient::free();
+}
+
+IOReturn GiuliaAudioUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,
+                                                    IOMemoryDescriptor **memory)
+{
+    if(!memory)
+        return kIOReturnBadArgument;
+    *memory=NULL;
+    if(type!=0u)
+        return kIOReturnNotFound;
+    if(!clientLock)
+        return kIOReturnNotReady;
+    IOLockLock(clientLock);
+    IOReturn ret=kIOReturnNotReady;
+    if(clientReady && audioProvider) {
+        ret=audioProvider->ucCopyRingMemory(memory);
+        if(ret==kIOReturnSuccess && options) {
+            *options=0u;
+        }
+    }
+    IOLockUnlock(clientLock);
+    return ret;
+}
+
+IOReturn GiuliaAudioUserClient::dispatchLocked(uint32_t selector,IOExternalMethodArguments *args)
+{
+    if(!args)
+        return kIOReturnBadArgument;
+    size_t directOutCap=args->structureOutputSize;
+    args->structureOutputSize=0;
+    if(!clientReady || !audioProvider || !scratchIn)
+        return kIOReturnNotReady;
+    if(!gast_uc_selector_valid(selector))
+        return kIOReturnUnsupported;
+    if(args->scalarInputCount || args->scalarOutputCount)
+        return kIOReturnBadArgument;
+
+    uint8_t outBuf[sizeof(struct gast_uc_info_rsp)];
+    static_assert(sizeof(outBuf)>=sizeof(struct gast_uc_push_rsp) &&
+                  sizeof(outBuf)>=sizeof(struct gast_uc_stats_rsp),
+                  "outBuf must hold every Audio UABI response");
+
+    size_t inLen=args->structureInputDescriptor ?
+                 (size_t)args->structureInputDescriptor->getLength() :
+                 (size_t)args->structureInputSize;
+    size_t outCap=args->structureOutputDescriptor ?
+                  (size_t)args->structureOutputDescriptor->getLength() :
+                  directOutCap;
+    if(inLen>2048u || outCap>sizeof(outBuf))
+        return kIOReturnBadArgument;
+    if(inLen>0u) {
+        if(args->structureInputDescriptor) {
+            if(args->structureInputDescriptor->readBytes(0,scratchIn,inLen)!=inLen)
+                return kIOReturnBadArgument;
+        } else {
+            if(!args->structureInput)
+                return kIOReturnBadArgument;
+            memcpy(scratchIn,args->structureInput,inLen);
+        }
+    }
+    if(outCap>0u && !args->structureOutputDescriptor && !args->structureOutput)
+        return kIOReturnBadArgument;
+
+    size_t outUsed=0u;
+    int rc=audioProvider->ucDispatch(this,selector,
+                                     inLen?scratchIn:NULL,inLen,
+                                     outCap?outBuf:NULL,outCap,&outUsed);
+    if(outUsed>0u) {
+        if(outUsed>outCap)
+            return kIOReturnBadArgument;
+        if(args->structureOutputDescriptor) {
+            if(args->structureOutputDescriptor->writeBytes(0,outBuf,outUsed)!=outUsed)
+                return kIOReturnBadArgument;
+        } else {
+            memcpy(args->structureOutput,outBuf,outUsed);
+        }
+        args->structureOutputSize=(uint32_t)outUsed;
+    }
+    return gastStatusToIOReturn(rc);
+}
+
+IOReturn GiuliaAudioUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *args,
+                                               IOExternalMethodDispatch *dispatch,OSObject *target,
+                                               void *reference)
+{
+    (void)dispatch;(void)target;(void)reference;
+    if(!clientLock) {
+        if(args)args->structureOutputSize=0;
+        return kIOReturnNotReady;
+    }
+    IOLockLock(clientLock);
+    IOReturn ret=dispatchLocked(selector,args);
+    IOLockUnlock(clientLock);
+    return ret;
+}
+
+IOReturn GiuliaAudio::newUserClient(task_t owningTask,void *securityID,UInt32 type,
+                                    IOUserClient **handler)
+{
+    if(type!=0 || !handler)
+        return kIOReturnBadArgument;
+    GiuliaAudioUserClient *client=OSTypeAlloc(GiuliaAudioUserClient);
+    if(!client)
+        return kIOReturnNoMemory;
+    if(!client->initWithTask(owningTask,securityID,type)) {
+        client->release();
+        return kIOReturnBadArgument;
+    }
+    if(!client->attach(this)) {
+        client->release();
+        return kIOReturnUnsupported;
+    }
+    if(!client->start(this)) {
+        client->detach(this);
+        client->release();
+        return kIOReturnUnsupported;
+    }
+    *handler=client;
+    return kIOReturnSuccess;
+}
+#endif /* KERNEL */
 #endif

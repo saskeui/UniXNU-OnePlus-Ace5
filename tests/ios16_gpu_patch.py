@@ -18,7 +18,7 @@ for flags in product((False, True), repeat=3):
             assert 'giulia_sha256.h' in (arm / 'giulia_gpu_pack.h').read_text()
             assert 'giulia_platform_power_report.h' in (arm / 'giulia_platform_power.h').read_text()
             gpu_cpp = (arm / 'GiuliaGPU.cpp').read_text()
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_a750_draw3d.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 assert (arm / header).is_file(), header
                 assert f'#include "{header}"' in gpu_cpp, header
                 body = (arm / header).read_text()

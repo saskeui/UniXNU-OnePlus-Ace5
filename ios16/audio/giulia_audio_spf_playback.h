@@ -169,6 +169,7 @@
 #define GSPF_TONE_MIN_FREQ_HZ           100u  /* Ace 5 speaker DT sipa_min_freq */
 #define GSPF_TONE_MAX_FREQ_HZ           2000u /* Ace 5 speaker DT sipa_max_freq */
 #define GSPF_TONE_SAFE_MAX_PEAK         2067u   /* <= -24.00 dBFS (2067 / 32767) */
+#define GSPF_TONE_CHIME_MAX_PEAK        8231u   /* <= -12.00 dBFS (8231 / 32767) */
 #define GSPF_TONE_DEFAULT_FADE_FRAMES   240u    /* 5 ms linear ramp at 48 kHz */
 #define GSPF_TONE_PERIOD_FRAMES         960u    /* 20 ms = 3840 B stereo 16-bit LE */
 #define GSPF_TONE_1500MS_FRAMES         72000u  /* 1.5 s @ 48 kHz (75 x 20 ms) */
@@ -220,7 +221,8 @@
                                          GSPF_AMP_FAULT_UVPI | \
                                          GSPF_AMP_FAULT_OCPI)
 
-#define GSPF_AMP_SAFE_GAIN_CAP_PCT      30u     /* hard ceiling: -24 dBFS */
+#define GSPF_AMP_SAFE_GAIN_CAP_PCT      30u     /* default tone ceiling: -24 dBFS */
+#define GSPF_AMP_AUDIBLE_GAIN_CAP_PCT   50u     /* audible chime/stream ceiling: -12 dBFS */
 #define GSPF_AMP_SAFE_BOOST_MAX         0x0040u /* OPLUS 7.0V tier 0 (never 8.0V 0x80) */
 #define GSPF_AMP_MAX_PROG_STEPS         32u
 #define GSPF_AMP_MUTE_RETRIES           3u
@@ -1741,8 +1743,10 @@ static inline int gspf_amp_enable_safe(const struct gspf_amp_io *io,
 
     /* 2. Hard safe_gain_cap & low-boost rail ceiling check BEFORE any I2C write. */
     cap_pct = cfg->safe_gain_cap_pct;
-    if (cap_pct == 0u || cap_pct > GSPF_AMP_SAFE_GAIN_CAP_PCT) {
+    if (cap_pct == 0u) {
         cap_pct = GSPF_AMP_SAFE_GAIN_CAP_PCT;
+    } else if (cap_pct > GSPF_AMP_AUDIBLE_GAIN_CAP_PCT) {
+        cap_pct = GSPF_AMP_AUDIBLE_GAIN_CAP_PCT;
     }
     if (cfg->requested_gain_pct > cap_pct) {
         st->last_error = (uint32_t)GSPF_EGAIN_CAP;
