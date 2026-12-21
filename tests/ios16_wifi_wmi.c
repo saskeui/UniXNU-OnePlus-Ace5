@@ -358,9 +358,14 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         b[124]=0xaa;b[125]=0xbb; /* 2-byte non-TLV trailing padding */
         assert(!rx(f,1,b,126) && !f->s.error && f->s.bss_count==3);
         assert(f->s.mgmt_rx_log_count==4 && f->s.mgmt_rx_log[3].bss==3);
-        /* Duplicate tag 44 on 0x7001 keeps the first occurrence and stays non-fatal; mgmt_rx_log caps at 4. */
+        /* Duplicate tag 44 on 0x7001 keeps the first occurrence and stays non-fatal;
+         * scan_ev_log and mgmt_rx_log both cap at 12 entries. */
         gww_tlv(b+124,44,4);
-        assert(!rx(f,1,b,132) && !f->s.error && f->s.mgmt_rx_log_count==4);
+        assert(!rx(f,1,b,132) && !f->s.error && f->s.mgmt_rx_log_count==5);
+        for(unsigned i=0;i<10;i++)assert(!rx(f,1,b,132) && !f->s.error);
+        assert(f->s.mgmt_rx_log_count==GWW_MGMT_RX_LOG_MAX && GWW_MGMT_RX_LOG_MAX==12u);
+        for(unsigned i=0;i<15;i++)scan_event(f,8,7,f->s.scan_id);
+        assert(f->s.scan_ev_log_count==GWW_SCAN_EV_LOG_MAX && GWW_SCAN_EV_LOG_MAX==12u);
         /* Short/missing tag 44 on 0x7001 drops non-fatally (reason 8) and records diagnostics. */
         uint8_t bad44[24]={0};gwq_w32(bad44,0x7001);gww_tlv(bad44+4,44,16);
         assert(!rx(f,1,bad44,24) && !f->s.error && f->s.mgmt_rx_drops==2 && f->s.mgmt_rx_drop_reason==8 && f->s.fail_event==0x7001 && f->s.fail_tag==44 && f->s.fail_tlv_len==16);

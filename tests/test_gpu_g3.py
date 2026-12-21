@@ -165,6 +165,8 @@ static uint32_t g_sim_cs_uche_vals[512];
 static uint32_t g_sim_cs_uche_cnt = 0;
 static uint32_t g_sim_vis_override = 0;
 static uint32_t g_sim_draw_states_dis = 0;
+static uint64_t g_sim_tex_samp_iova = 0;
+static uint64_t g_sim_tex_const_iova = 0;
 
 static float sim_u32_f32(uint32_t u) { float f; memcpy(&f, &u, 4u); return f; }
 static uint32_t sim_f32_u32(float f) { uint32_t u; memcpy(&u, &f, 4u); return u; }
@@ -173,6 +175,58 @@ static uint32_t sim_clamp_u8(float x) {
     if (x >= 1.0f) return 255u;
     float s = std::floor(x * 255.0f + 0.5f);
     return s <= 0.0f ? 0u : (s >= 255.0f ? 255u : (uint32_t)s);
+}
+static void sim_sample_tex2d(uint32_t samp_idx, uint32_t tex_idx, float u, float v, float out_rgba[4])
+{
+    assert(samp_idx == 0u && tex_idx == 0u && g_sim_tex_samp_iova != 0u && g_sim_tex_const_iova != 0u);
+    uint32_t desc[16]{}, samp[4]{};
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        uint8_t *dp = sim_cb0_walk(g_sim_tex_const_iova + (uint64_t)i * 4u, 4u);
+        assert(dp != nullptr);
+        memcpy(&desc[i], dp, 4u);
+    }
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint8_t *sp = sim_cb0_walk(g_sim_tex_samp_iova + (uint64_t)i * 4u, 4u);
+        assert(sp != nullptr);
+        memcpy(&samp[i], sp, 4u);
+    }
+    assert((desc[0] & 3u) == 0u && (desc[0] & 0xfff0u) == 0x6880u && ((desc[0] >> 22) & 0xffu) == 0x30u);
+    uint32_t w = desc[1] & 0x7fffu, h = (desc[1] >> 15) & 0x7fffu;
+    uint32_t pitch = (desc[2] >> 7) & 0x3fffffu, type = (desc[2] >> 29) & 7u;
+    uint64_t base = (uint64_t)(desc[4] & 0xffffffe0u) | ((uint64_t)(desc[5] & 0x1ffffu) << 32);
+    assert(w == 32u && h == 32u && pitch == 128u && type == 1u && ((desc[5] >> 17) & 0x1fffu) == 1u);
+    assert(((samp[0] >> 1) & 3u) == 0u && ((samp[0] >> 5) & 7u) == 1u && ((samp[0] >> 8) & 7u) == 1u);
+    assert(((samp[1] >> 5) & 1u) == 0u);
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    int ix = (int)std::floor(u * (float)w);
+    int iy = (int)std::floor(v * (float)h);
+    if (ix >= (int)w) ix = (int)w - 1;
+    if (iy >= (int)h) iy = (int)h - 1;
+    uint8_t *tp = sim_cb0_walk(base + (uint64_t)iy * pitch + (uint64_t)ix * 4u, 4u);
+    assert(tp != nullptr);
+    uint32_t texel = 0u;
+    memcpy(&texel, tp, 4u);
+    out_rgba[0] = (float)(texel & 0xffu) / 255.0f;
+    out_rgba[1] = (float)((texel >> 8) & 0xffu) / 255.0f;
+    out_rgba[2] = (float)((texel >> 16) & 0xffu) / 255.0f;
+    out_rgba[3] = (float)((texel >> 24) & 0xffu) / 255.0f;
+}
+static int sim_edge_top_left(float ax, float ay, float bx, float by)
+{
+    float dx = bx - ax, dy = by - ay;
+    return (dy < 0.0f) || (dy == 0.0f && dx > 0.0f);
+}
+static float sim_blend_factor(uint32_t factor, float src_a)
+{
+    if (factor == 0u) return 0.0f;
+    if (factor == 1u) return 1.0f;
+    if (factor == 6u) return src_a;
+    if (factor == 7u) return 1.0f - src_a;
+    assert(0);
+    return 0.0f;
 }
 static void sim_run_ir3_3d_stage(uint64_t sh_base, uint32_t instrlen, uint32_t *gpr,
                                  const float *v0, const float *v1, const float *v2)
@@ -203,6 +257,14 @@ static void sim_run_ir3_3d_stage(uint64_t sh_base, uint32_t instrlen, uint32_t *
             assert(opc == 0x39u && inloc < 16u && v0 && v1 && v2);
             float iw = sim_u32_f32(gpr[ij]), jw = sim_u32_f32(gpr[ij + 1u]);
             gpr[dst] = sim_f32_u32((1.0f - iw - jw) * v0[inloc] + iw * v1[inloc] + jw * v2[inloc]);
+        } else if (cat == 5u) {
+            uint32_t src1 = (uint32_t)((insn >> 1) & 0xffu);
+            uint32_t samp = (uint32_t)((insn >> 21) & 0xfu);
+            uint32_t tex = (uint32_t)((insn >> 25) & 0x7fu);
+            uint32_t dst = (uint32_t)((insn >> 32) & 0xffu);
+            float rgba[4]{};
+            sim_sample_tex2d(samp, tex, sim_u32_f32(gpr[src1]), sim_u32_f32(gpr[src1 + 1u]), rgba);
+            for (uint32_t c = 0u; c < 4u; ++c) gpr[dst + c] = sim_f32_u32(rgba[c]);
         } else {
             assert(0);
         }
@@ -284,6 +346,119 @@ static void sim_exec_a750_draw3d(uint32_t ninst, uint32_t nverts)
                 uint32_t b8 = sim_clamp_u8(sim_u32_f32(gpr[fs_out_reg + 2u]));
                 uint32_t a8 = sim_clamp_u8(sim_u32_f32(gpr[fs_out_reg + 3u]));
                 g_sim_ccu_buf[py * 64u + px] = (a8 << 24) | (b8 << 16) | (g8 << 8) | r8;
+            }
+        }
+    }
+    g_sim_ccu_dirty = true;
+}
+
+static void sim_exec_a750_tex(uint32_t ninst, uint32_t nverts)
+{
+    assert(ninst == 1u && nverts == 6u && g_sim_marker == 1u);
+    assert(g_sim_vis_override == 1u && g_sim_draw_states_dis == 1u);
+    assert(g_sim_2d_regs[0x8812u] == 0x3ffu && g_sim_2d_regs[0x9308u] == 0x20000u &&
+           g_sim_2d_regs[0x9309u] == 0x1e0000u && g_sim_2d_regs[0x9b09u] == 0x20000u);
+    assert(g_sim_2d_regs[0xb608u] == 0u && g_sim_2d_regs[0xb609u] == 0x3fe05ff4u &&
+           g_sim_2d_regs[0xb60cu] == 0x3f0243f0u);
+    assert(g_sim_2d_regs[0xab04u] == 0x00020300u && g_sim_2d_regs[0xa9a7u] == 1u);
+    uint64_t samp_base = (uint64_t)g_sim_2d_regs[0xa9e0u] | ((uint64_t)g_sim_2d_regs[0xa9e1u] << 32);
+    uint64_t tex_base = (uint64_t)g_sim_2d_regs[0xa9e4u] | ((uint64_t)g_sim_2d_regs[0xa9e5u] << 32);
+    assert(samp_base == g_sim_tex_samp_iova && tex_base == g_sim_tex_const_iova);
+    uint64_t vs_base = (uint64_t)g_sim_2d_regs[0xa81cu] | ((uint64_t)g_sim_2d_regs[0xa81du] << 32);
+    uint64_t fs_base = (uint64_t)g_sim_2d_regs[0xa983u] | ((uint64_t)g_sim_2d_regs[0xa984u] << 32);
+    uint64_t vb_base = (uint64_t)g_sim_2d_regs[0xa010u] | ((uint64_t)g_sim_2d_regs[0xa011u] << 32);
+    uint64_t rt_base = (uint64_t)g_sim_2d_regs[0x8825u] | ((uint64_t)g_sim_2d_regs[0x8826u] << 32);
+    uint32_t vs_len = g_sim_2d_regs[0xa824u], fs_len = g_sim_2d_regs[0xab05u];
+    uint32_t vb_stride = g_sim_2d_regs[0xa013u];
+    uint32_t mrt_ctrl = g_sim_2d_regs[0x8820u], blend_ctrl = g_sim_2d_regs[0x8821u];
+    if (mrt_ctrl & 1u) {
+        assert((g_sim_2d_regs[0xa989u] & 0x101u) == 0x101u);
+        assert((g_sim_2d_regs[0x8865u] & 0xffff0101u) == 0xffff0101u);
+    }
+    uint32_t out_cnt = g_sim_2d_regs[0xa802u] & 0x3fu;
+    uint32_t out0 = g_sim_2d_regs[0xa803u], vpc0 = g_sim_2d_regs[0xa813u];
+    uint32_t pos_loc = (g_sim_2d_regs[0x9301u] >> 8) & 0xffu;
+    uint32_t fs_out_reg = g_sim_2d_regs[0xa98eu] & 0xffu;
+    uint32_t ij_reg = g_sim_2d_regs[0xa9c9u] & 0xffu;
+    for (uint32_t k = 0u; k < 4096u; ++k) {
+        uint8_t *rp = sim_cb0_walk(rt_base + (uint64_t)k * 4u, 4u);
+        assert(rp != nullptr);
+        memcpy(&g_sim_ccu_buf[k], rp, 4u);
+    }
+    g_sim_ccu_dst_iova = rt_base;
+    float xoff = sim_u32_f32(g_sim_2d_regs[0x8010u]), xsc = sim_u32_f32(g_sim_2d_regs[0x8011u]);
+    float yoff = sim_u32_f32(g_sim_2d_regs[0x8012u]), ysc = sim_u32_f32(g_sim_2d_regs[0x8013u]);
+    for (uint32_t tri = 0u; tri < 2u; ++tri) {
+        float vpc_out[3][16]{};
+        for (uint32_t v = 0u; v < 3u; ++v) {
+            uint32_t vi = tri * 3u + v;
+            uint32_t gpr[256]{};
+            for (uint32_t a = 0u; a < 2u; ++a) {
+                uint32_t off = (g_sim_2d_regs[0xa090u + a * 2u] >> 5) & 0xfffu;
+                uint32_t reg = (g_sim_2d_regs[0xa0d0u + a] >> 4) & 0xffu;
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    uint8_t *vp = sim_cb0_walk(vb_base + (uint64_t)(vi * vb_stride + off + c * 4u), 4u);
+                    assert(vp != nullptr);
+                    memcpy(&gpr[reg + c], vp, 4u);
+                }
+            }
+            sim_run_ir3_3d_stage(vs_base, vs_len, gpr, nullptr, nullptr, nullptr);
+            for (uint32_t a = 0u; a < out_cnt; ++a) {
+                uint32_t entry = (out0 >> (a * 16u)) & 0xffffu;
+                uint32_t reg = entry & 0xffu, mask = (entry >> 8) & 0xfu;
+                uint32_t loc = (vpc0 >> (a * 8u)) & 0xffu;
+                for (uint32_t c = 0u; c < 4u; ++c)
+                    if (mask & (1u << c)) vpc_out[v][loc + c] = sim_u32_f32(gpr[reg + c]);
+            }
+        }
+        float sx[3], sy[3];
+        for (uint32_t v = 0u; v < 3u; ++v) {
+            float w = vpc_out[v][pos_loc + 3u];
+            sx[v] = xsc * (vpc_out[v][pos_loc + 0u] / w) + xoff;
+            sy[v] = ysc * (vpc_out[v][pos_loc + 1u] / w) + yoff;
+        }
+        float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
+        assert(area > 0.0f);
+        int tl0 = sim_edge_top_left(sx[0], sy[0], sx[1], sy[1]);
+        int tl1 = sim_edge_top_left(sx[1], sy[1], sx[2], sy[2]);
+        int tl2 = sim_edge_top_left(sx[2], sy[2], sx[0], sy[0]);
+        for (uint32_t py = 0u; py < 64u; ++py) {
+            for (uint32_t px = 0u; px < 64u; ++px) {
+                float cx = (float)px + 0.5f, cy = (float)py + 0.5f;
+                float e0 = (sx[1] - sx[0]) * (cy - sy[0]) - (sy[1] - sy[0]) * (cx - sx[0]);
+                float e1 = (sx[2] - sx[1]) * (cy - sy[1]) - (sy[2] - sy[1]) * (cx - sx[1]);
+                float e2 = (sx[0] - sx[2]) * (cy - sy[2]) - (sy[0] - sy[2]) * (cx - sx[2]);
+                if (((e0 > 0.0f) || (e0 == 0.0f && tl0)) &&
+                    ((e1 > 0.0f) || (e1 == 0.0f && tl1)) &&
+                    ((e2 > 0.0f) || (e2 == 0.0f && tl2))) {
+                    uint32_t gpr[256]{};
+                    gpr[ij_reg + 0u] = sim_f32_u32(e2 / area);
+                    gpr[ij_reg + 1u] = sim_f32_u32(e0 / area);
+                    sim_run_ir3_3d_stage(fs_base, fs_len, gpr, vpc_out[0], vpc_out[1], vpc_out[2]);
+                    float sr = sim_u32_f32(gpr[fs_out_reg + 0u]);
+                    float sg = sim_u32_f32(gpr[fs_out_reg + 1u]);
+                    float sb = sim_u32_f32(gpr[fs_out_reg + 2u]);
+                    float sa = sim_u32_f32(gpr[fs_out_reg + 3u]);
+                    float rr = sr, rg = sg, rb = sb, ra = sa;
+                    if (mrt_ctrl & 1u) {
+                        uint32_t dpx = g_sim_ccu_buf[py * 64u + px];
+                        float dr = (float)(dpx & 0xffu) / 255.0f;
+                        float dg = (float)((dpx >> 8) & 0xffu) / 255.0f;
+                        float db = (float)((dpx >> 16) & 0xffu) / 255.0f;
+                        float da = (float)((dpx >> 24) & 0xffu) / 255.0f;
+                        float fsr = sim_blend_factor(blend_ctrl & 0x1fu, sa);
+                        float fdr = sim_blend_factor((blend_ctrl >> 8) & 0x1fu, sa);
+                        float fsa = sim_blend_factor((blend_ctrl >> 16) & 0x1fu, sa);
+                        float fda = sim_blend_factor((blend_ctrl >> 24) & 0x1fu, sa);
+                        rr = sr * fsr + dr * fdr;
+                        rg = sg * fsr + dg * fdr;
+                        rb = sb * fsr + db * fdr;
+                        ra = sa * fsa + da * fda;
+                    }
+                    uint32_t r8 = sim_clamp_u8(rr), g8 = sim_clamp_u8(rg);
+                    uint32_t b8 = sim_clamp_u8(rb), a8 = sim_clamp_u8(ra);
+                    g_sim_ccu_buf[py * 64u + px] = (a8 << 24) | (b8 << 16) | (g8 << 8) | r8;
+                }
             }
         }
     }
@@ -450,7 +625,8 @@ static void sim_exec_live_rb0()
                     memcpy(&ni, sim_cb0_walk(ib + (uint64_t)(pos + 2u) * 4u, 4u), 4u);
                     memcpy(&nv, sim_cb0_walk(ib + (uint64_t)(pos + 3u) * 4u, 4u), 4u);
                     assert(di == 0x84u);
-                    sim_exec_a750_draw3d(ni, nv);
+                    if (nv == 3u) sim_exec_a750_draw3d(ni, nv);
+                    else sim_exec_a750_tex(ni, nv);
                 } else if (iop == 0x2cu && icnt == 1u) {
                     /* Adreno 750v2 CP_BLIT(BLIT_OP_SCALE) via CB0 LPAE into simulated CCU */
                     uint32_t blit_op = 0u;
@@ -488,11 +664,21 @@ static void sim_exec_live_rb0()
                     uint32_t dst_off = w0 & 0x3fffu;
                     uint32_t st = (w0 >> 14) & 3u, ssrc = (w0 >> 16) & 3u, sb = (w0 >> 18) & 0xfu;
                     uint32_t nu = (w0 >> 22) & 0x3ffu;
-                    assert(st == 1u && ssrc == 0u && sb == 0xdu && icnt == 3u + nu * 4u);
-                    for (uint32_t k = 0u; k < nu * 4u; ++k) {
-                        uint32_t cv = 0u;
-                        memcpy(&cv, sim_cb0_walk(ib + (uint64_t)(pos + 4u + k) * 4u, 4u), 4u);
-                        g_sim_cs_consts[dst_off * 4u + k] = cv;
+                    if (sb == 0x4u && ssrc == 2u) {
+                        uint32_t lo = 0u, hi = 0u;
+                        assert(nu == 1u && icnt == 3u);
+                        memcpy(&lo, sim_cb0_walk(ib + (uint64_t)(pos + 2u) * 4u, 4u), 4u);
+                        memcpy(&hi, sim_cb0_walk(ib + (uint64_t)(pos + 3u) * 4u, 4u), 4u);
+                        uint64_t addr = (uint64_t)lo | ((uint64_t)hi << 32);
+                        if (st == 0u) g_sim_tex_samp_iova = addr;
+                        else { assert(st == 1u); g_sim_tex_const_iova = addr; }
+                    } else {
+                        assert(st == 1u && ssrc == 0u && sb == 0xdu && icnt == 3u + nu * 4u);
+                        for (uint32_t k = 0u; k < nu * 4u; ++k) {
+                            uint32_t cv = 0u;
+                            memcpy(&cv, sim_cb0_walk(ib + (uint64_t)(pos + 4u + k) * 4u, 4u), 4u);
+                            g_sim_cs_consts[dst_off * 4u + k] = cv;
+                        }
                     }
                 } else if (iop == 0x33u && icnt == 4u) { /* CP_EXEC_CS */
                     uint32_t gx = 0u, gy = 0u, gz = 0u;
@@ -814,6 +1000,7 @@ static bool gpuHostRangeValid(const void *cpu, uint64_t pa, uint64_t span, size_
 #include "giulia_gpu_a750_blit.h"
 #include "giulia_gpu_a750_compute.h"
 #include "giulia_gpu_a750_draw3d.h"
+#include "giulia_gpu_a750_tex.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_fence_provider.h"
 #include "giulia_gpu_platform.h"
@@ -865,6 +1052,7 @@ struct GiuliaGPU : public IOService {
     int a750UabiSmokeCommand();
     int a750ComputeCommand();
     int a750Draw3dCommand();
+    int a750TexCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     using IOService::newUserClient;
@@ -1652,6 +1840,51 @@ int main()
         assert(gpu.a750OfflineCommand() == 0);
         assert(!gpu.isLiveOnline());
 
+        /* 20. Milestone G8 gpu.a750.tex: strict gate + standalone (offline->online->offline)
+         *     + already-online (kept_online=1) running Pass A (opaque) & Pass B (OVER blend) */
+        g_debug_bootarg = 0;
+        g_logs.clear();
+        assert(gpu.a750TexCommand() == 1);
+        assert(has_log("GIULIA GPU A750 TEX: rejected reason=debug-bootarg-required"));
+        g_debug_bootarg = 1;
+
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_sim_tex_samp_iova = 0u;
+        g_sim_tex_const_iova = 0u;
+        g_logs.clear();
+        assert(gpu.a750TexCommand() == 0);
+        assert(!gpu.isLiveOnline());
+        assert(has_log("GIULIA GPU A750 TEX: bo ib=0x43a00000 sh=0x43a04000 vb=0x43a08000 tex=0x43a0c000 rt=0x43a10000"));
+        assert(has_log("GIULIA GPU A750 TEX: opaque ok=1 verified=1 lit=1024 in_mis=0 bg_mis=0 bg=0xff101820"));
+        assert(has_log("crc=0xd0d7eb36"));
+        assert(has_log("GIULIA GPU A750 TEX: blend ok=1 verified=1 lit=1024 mis=0 bg_mis=0 bg=0xff101820"));
+        assert(has_log("crc=0xeef18b7b"));
+        assert(has_log("kept_online=0"));
+        assert(has_log("GIULIA GPU A750 TEX: result=ok err=0 opaque_ok=1 blend_ok=1 acceleration=0"));
+        assert(g_live_bufs == 0 && g_live_descs == 0 && g_live_maps == 0 &&
+               g_live_allocs == 0 && g_live_bytes == 0);
+
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_sim_tex_samp_iova = 0u;
+        g_sim_tex_const_iova = 0u;
+        assert(gpu.a750OnlineCommand() == 0);
+        assert(gpu.isLiveOnline());
+        g_logs.clear();
+        assert(gpu.a750TexCommand() == 0);
+        assert(gpu.isLiveOnline());
+        assert(has_log("kept_online=1"));
+        assert(has_log("GIULIA GPU A750 TEX: result=ok err=0 opaque_ok=1 blend_ok=1 acceleration=0"));
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(!gpu.isLiveOnline());
+
         g_smoke_gpu = nullptr;
         IOLockFree(gpu.liveLock);
         gpu.liveLock = nullptr;
@@ -1686,6 +1919,7 @@ SIZEOF_HARNESS = r'''
 #include "giulia_gpu_a750_blit.h"
 #include "giulia_gpu_a750_compute.h"
 #include "giulia_gpu_a750_draw3d.h"
+#include "giulia_gpu_a750_tex.h"
 #include "giulia_gpu_userclient.h"
 #include "giulia_gpu_terminal.h"
 #include "giulia_platform_power.h"
@@ -1854,7 +2088,7 @@ class GpuG3Hooks(unittest.TestCase):
             out = Path(folder)
             gpu_patch(out, ROOT)
             patch = (out / '0077-giulia-gpu-runtime.patch').read_text(encoding='utf-8')
-            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_a750_draw3d.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
+            for header in ('giulia_gpu_cmd_db.h', 'giulia_gpu_a750_legacy_hfi.h', 'giulia_gpu_g3_probe.h', 'giulia_gpu_a750_start.h', 'giulia_gpu_a750_ring.h', 'giulia_gpu_a750_live.h', 'giulia_gpu_a750_blit.h', 'giulia_gpu_a750_compute.h', 'giulia_gpu_a750_draw3d.h', 'giulia_gpu_a750_tex.h', 'giulia_gpu_uabi.h', 'giulia_gpu_submit.h', 'giulia_gpu_userclient.h', 'giulia_gpu_userclient_impl.h'):
                 self.assertIn(f'+++ b/iokit/Kernel/arm/{header}', patch)
                 self.assertIn(f'+#include "{header}"', patch)
 
@@ -1881,6 +2115,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750UabiSmokeCommand', start_body)
         self.assertNotIn('a750ComputeCommand', start_body)
         self.assertNotIn('a750Draw3dCommand', start_body)
+        self.assertNotIn('a750TexCommand', start_body)
 
 
 if __name__ == '__main__':

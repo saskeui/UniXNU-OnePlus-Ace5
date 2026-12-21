@@ -582,12 +582,25 @@ static void terminal_scan_and_bss() {
     // Passive scan queued cleanly after clearing pending.
     r.scan_pending=0;assert(gw_terminal_queue_scan(&r,0)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0);
-    // 2.4 GHz-only passive scan (wifi.scan_24) locks frequency list to {2412, 2437, 2462}.
-    r.scan_pending=0;assert(gw_terminal_queue_scan_ex(&r,0,2)==1);
-    assert(gw_terminal_queue_scan_ex(&r,0,1)==0);
+    // Band-isolated passive scans partition the 22-channel list exactly (3/13/4/5).
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,5)==1);
+    assert(gw_terminal_queue_scan_band(&r,0,1)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==3 &&
            r.scan_request.frequencies[0]==2412 && r.scan_request.frequencies[1]==2437 &&
            r.scan_request.frequencies[2]==2462);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,2)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==13 &&
+           r.scan_request.frequencies[0]==2412 && r.scan_request.frequencies[12]==2472);
+    for(unsigned i=0;i<13;i++)assert(r.scan_request.frequencies[i]==(uint16_t)(2412u+i*5u));
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,3)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==4 &&
+           r.scan_request.frequencies[0]==5180 && r.scan_request.frequencies[1]==5200 &&
+           r.scan_request.frequencies[2]==5220 && r.scan_request.frequencies[3]==5240);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,4)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==5 &&
+           r.scan_request.frequencies[0]==5745 && r.scan_request.frequencies[1]==5765 &&
+           r.scan_request.frequencies[2]==5785 && r.scan_request.frequencies[3]==5805 &&
+           r.scan_request.frequencies[4]==5825);
     assert(!f.lock.locked);
     // BSS snapshot handles empty, hidden, non-printable and >16 entries without holding lock or overflowing.
     gw_log_bss_snapshot(&r,"empty");assert(!f.lock.locked);
@@ -600,9 +613,8 @@ static void terminal_scan_and_bss() {
         else if(i==1){b.ssid_len=4;b.ssid[0]='A';b.ssid[1]=0x01;b.ssid[2]=0x7f;b.ssid[3]='Z';}
         else {b.ssid_len=3;b.ssid[0]='A';b.ssid[1]='P';b.ssid[2]=(uint8_t)('0'+(i%10));}
     }
-    r.wmi.scan_ev_log_count=2;
-    r.wmi.scan_ev_log[0]={1,0,2412,0xa001,0xa005,0};
-    r.wmi.scan_ev_log[1]={2,0,0,0xa001,0xa005,0};
+    r.wmi.scan_ev_log_count=GWW_SCAN_EV_LOG_MAX+2u;
+    for(unsigned i=0;i<GWW_SCAN_EV_LOG_MAX;i++)r.wmi.scan_ev_log[i]={i==0?1u:8u,7,2412u+i*5u,0xa001,0xa005,0};
     gw_log_bss_snapshot(&r,"terminal");assert(!f.lock.locked);
     // When r->lock is held by a stalled worker, bounded IOLockTryLock returns lock-busy (3) without deadlocking.
     IOLockLock(&f.lock);

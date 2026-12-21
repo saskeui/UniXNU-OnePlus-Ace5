@@ -150,8 +150,8 @@ static bool gw_lock_try(IOLock *lock,unsigned timeout_ms) {
     }
     return false;
 }
-static __attribute__((noinline)) int gw_terminal_queue_scan_ex(giulia_wifi_runtime *r,unsigned active,unsigned band24_only) {
-    if(!r || !r->lock || active>1 || band24_only>1)return 1;
+static __attribute__((noinline)) int gw_terminal_queue_scan_band(giulia_wifi_runtime *r,unsigned active,unsigned band) {
+    if(!r || !r->lock || active>1 || band>4u)return 1;
     int result=1;
     if(!gw_lock_try(r->lock,200u))return 3;
     if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
@@ -160,11 +160,20 @@ static __attribute__((noinline)) int gw_terminal_queue_scan_ex(giulia_wifi_runti
         else {
             gwn_clear(&r->scan_request,sizeof(r->scan_request));
             r->scan_request.active=active;
-            if(band24_only) {
+            if(band==1u) {
                 r->scan_request.frequency_count=3u;
                 r->scan_request.frequencies[0]=2412u;
                 r->scan_request.frequencies[1]=2437u;
                 r->scan_request.frequencies[2]=2462u;
+            } else if(band==2u) {
+                r->scan_request.frequency_count=13u;
+                for(unsigned i=0;i<13u;i++)r->scan_request.frequencies[i]=(uint16_t)(2412u+i*5u);
+            } else if(band==3u) {
+                r->scan_request.frequency_count=4u;
+                for(unsigned i=0;i<4u;i++)r->scan_request.frequencies[i]=(uint16_t)(5180u+i*20u);
+            } else if(band==4u) {
+                r->scan_request.frequency_count=5u;
+                for(unsigned i=0;i<5u;i++)r->scan_request.frequencies[i]=(uint16_t)(5745u+i*20u);
             }
             r->scan_pending=1;result=0;
         }
@@ -173,7 +182,7 @@ static __attribute__((noinline)) int gw_terminal_queue_scan_ex(giulia_wifi_runti
     return result;
 }
 static __attribute__((noinline)) int gw_terminal_queue_scan(giulia_wifi_runtime *r,unsigned active) {
-    return gw_terminal_queue_scan_ex(r,active,0u);
+    return gw_terminal_queue_scan_band(r,active,0u);
 }
 static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r,const char *source) {
     if(!r || !r->lock)return;
@@ -181,7 +190,7 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
         uint8_t bssid[6];char ssid[33];uint8_t ssid_len;
         uint16_t frequency,beacon,capability;int16_t rssi,noise;
     } snap[16];
-    struct gww_scan_ev_log ev_log[8];
+    struct gww_scan_ev_log ev_log[GWW_SCAN_EV_LOG_MAX];
     unsigned ev_log_count=0;
     unsigned count=0,copied=0,scan_status=0,scan_ev=0,last_ev=0,last_rsn=0,ev_mis=0;
     unsigned mgmt_ev=0,mgmt_bcn=0,mgmt_drop=0,mgmt_dr=0,last_len=0,last_freq=0,last_ch=0,last_snr=0,last_st=0,last_fc=0;
@@ -194,7 +203,7 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
     copied=count>16u?16u:count;
     scan_id=r->wmi.scan_id;scan_status=r->wmi.scan_status;
     scan_ev=r->wmi.scan_events;last_ev=r->wmi.last_scan_event;last_rsn=r->wmi.last_scan_reason;ev_mis=r->wmi.scan_event_mismatches;
-    ev_log_count=r->wmi.scan_ev_log_count>8u?8u:r->wmi.scan_ev_log_count;
+    ev_log_count=r->wmi.scan_ev_log_count>GWW_SCAN_EV_LOG_MAX?GWW_SCAN_EV_LOG_MAX:r->wmi.scan_ev_log_count;
     for(unsigned i=0;i<ev_log_count;i++)ev_log[i]=r->wmi.scan_ev_log[i];
     mgmt_ev=r->wmi.mgmt_rx_events;mgmt_bcn=r->wmi.mgmt_rx_beacons;mgmt_drop=r->wmi.mgmt_rx_drops;mgmt_dr=r->wmi.mgmt_rx_drop_reason;
     last_len=r->wmi.mgmt_rx_last_len;last_freq=r->wmi.mgmt_rx_last_freq;last_ch=r->wmi.mgmt_rx_last_chan;
@@ -229,7 +238,9 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
 extern "C" int giulia_wifi_terminal(const char *command) {
     if(strcmp(command,"wifi.start") && strcmp(command,"wifi.status") &&
        strcmp(command,"wifi.scan") && strcmp(command,"wifi.scan_passive") &&
-       strcmp(command,"wifi.scan_24") && strcmp(command,"wifi.bss"))return 0;
+       strcmp(command,"wifi.scan_24") && strcmp(command,"wifi.scan_24_all") &&
+       strcmp(command,"wifi.scan_5g_uni1") && strcmp(command,"wifi.scan_5g_uni3") &&
+       strcmp(command,"wifi.bss"))return 0;
     int enabled=0;PE_parse_boot_argn("giulia_debug",&enabled,sizeof(enabled));
     if(enabled!=1){IOLog("GIULIA WIFI: terminal control requires giulia_debug=1\n");return 1;}
     if(!strcmp(command,"wifi.start")) {
@@ -272,15 +283,29 @@ extern "C" int giulia_wifi_terminal(const char *command) {
     if(!r){IOLog("GIULIA WIFI: terminal command=%s unavailable (no active runtime)\n",command);return 1;}
     if(!strcmp(command,"wifi.bss")) {
         gw_log_bss_snapshot(r,"terminal");
-    } else if(!strcmp(command,"wifi.scan_24")) {
-        int qres=gw_terminal_queue_scan_ex(r,0u,1u);
-        IOLog("GIULIA WIFI: terminal command=%s active=0 band=2.4 result=%d (%s)\n",
-            command,qres,qres==0?"queued":qres==2?"busy":qres==3?"lock-busy":"not-ready");
     } else {
-        unsigned active=!strcmp(command,"wifi.scan")?1u:0u;
-        int qres=gw_terminal_queue_scan(r,active);
-        IOLog("GIULIA WIFI: terminal command=%s active=%u result=%d (%s)\n",
-            command,active,qres,qres==0?"queued":qres==2?"busy":qres==3?"lock-busy":"not-ready");
+        static const struct { const char *cmd; unsigned active,band; const char *label; } scan_cmds[]={
+            {"wifi.scan_24",0u,1u,"2.4"},
+            {"wifi.scan_24_all",0u,2u,"2.4-all"},
+            {"wifi.scan_5g_uni1",0u,3u,"5g-uni1"},
+            {"wifi.scan_5g_uni3",0u,4u,"5g-uni3"},
+        };
+        int handled=0;
+        for(unsigned i=0;i<sizeof(scan_cmds)/sizeof(scan_cmds[0]);i++) {
+            if(!strcmp(command,scan_cmds[i].cmd)) {
+                int qres=gw_terminal_queue_scan_band(r,scan_cmds[i].active,scan_cmds[i].band);
+                IOLog("GIULIA WIFI: terminal command=%s active=%u band=%s result=%d (%s)\n",
+                    command,scan_cmds[i].active,scan_cmds[i].label,qres,
+                    qres==0?"queued":qres==2?"busy":qres==3?"lock-busy":"not-ready");
+                handled=1;break;
+            }
+        }
+        if(!handled) {
+            unsigned active=!strcmp(command,"wifi.scan")?1u:0u;
+            int qres=gw_terminal_queue_scan(r,active);
+            IOLog("GIULIA WIFI: terminal command=%s active=%u result=%d (%s)\n",
+                command,active,qres,qres==0?"queued":qres==2?"busy":qres==3?"lock-busy":"not-ready");
+        }
     }
     gw_terminal_release();
     return 1;
@@ -1005,8 +1030,8 @@ static void gw_worker(void *v,wait_result_t) {
         if(!r->post_en0_stage){r->post_en0_stage=1;IOLog("GIULIA WIFI: post-en0 loop enter\n");}
         unsigned ev_snap_start=0,ev_snap_n=0,mgmt_snap_start=0,mgmt_snap_n=0;
         unsigned log_first_drop=0,do_hb=0;
-        struct gww_scan_ev_log ev_snap[4];
-        struct gww_mgmt_rx_log mgmt_snap[4];
+        struct gww_scan_ev_log ev_snap[GWW_SCAN_EV_LOG_MAX];
+        struct gww_mgmt_rx_log mgmt_snap[GWW_MGMT_RX_LOG_MAX];
         unsigned dr_rsn=0,dr_cnt=0,dr_ev=0,dr_len=0,dr_tag=0,dr_tlen=0;
         uint64_t hb_t=0;
         unsigned hb_iter=0,hb_ev=0,hb_mgmt=0,hb_bcn=0,hb_bss=0,hb_drop=0,hb_st=0,hb_ee=0,hb_err=0,hb_step=0;
@@ -1031,7 +1056,7 @@ static void gw_worker(void *v,wait_result_t) {
             r->scan_ev_logged_id=r->wmi.scan_id;r->scan_ev_logged_count=0;
         }
         if(r->wmi.scan_ev_log_count>r->scan_ev_logged_count) {
-            unsigned max_ev=r->wmi.scan_ev_log_count<4u?r->wmi.scan_ev_log_count:4u;
+            unsigned max_ev=r->wmi.scan_ev_log_count<GWW_SCAN_EV_LOG_MAX?r->wmi.scan_ev_log_count:GWW_SCAN_EV_LOG_MAX;
             if(max_ev>r->scan_ev_logged_count) {
                 ev_snap_start=r->scan_ev_logged_count;
                 ev_snap_n=max_ev-r->scan_ev_logged_count;
@@ -1043,7 +1068,7 @@ static void gw_worker(void *v,wait_result_t) {
             r->mgmt_rx_logged_id=r->wmi.scan_id;r->mgmt_rx_logged_count=0;
         }
         if(r->wmi.mgmt_rx_log_count>r->mgmt_rx_logged_count) {
-            unsigned max_m=r->wmi.mgmt_rx_log_count<4u?r->wmi.mgmt_rx_log_count:4u;
+            unsigned max_m=r->wmi.mgmt_rx_log_count<GWW_MGMT_RX_LOG_MAX?r->wmi.mgmt_rx_log_count:GWW_MGMT_RX_LOG_MAX;
             if(max_m>r->mgmt_rx_logged_count) {
                 mgmt_snap_start=r->mgmt_rx_logged_count;
                 mgmt_snap_n=max_m-r->mgmt_rx_logged_count;

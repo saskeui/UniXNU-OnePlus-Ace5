@@ -10,6 +10,8 @@
 #include "giulia_wifi_regulatory.h"
 #define GWW_BSS_MAX 64u
 #define GWW_IE_MAX 1024u
+#define GWW_SCAN_EV_LOG_MAX 12u
+#define GWW_MGMT_RX_LOG_MAX 12u
 static const uint16_t gww_scan_frequencies[]={2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,2467,2472,
     5180,5200,5220,5240,5745,5765,5785,5805,5825};
 #define GWW_SCAN_CHANNELS (sizeof(gww_scan_frequencies)/sizeof(gww_scan_frequencies[0]))
@@ -63,9 +65,9 @@ struct gww_state {
     unsigned scan_events,last_scan_event,last_scan_reason,scan_event_mismatches;
     unsigned chan_list_generation,chan_list_count,chan_list_active;
     unsigned scan_ev_log_count;
-    struct gww_scan_ev_log scan_ev_log[8];
+    struct gww_scan_ev_log scan_ev_log[GWW_SCAN_EV_LOG_MAX];
     unsigned mgmt_rx_log_count;
-    struct gww_mgmt_rx_log mgmt_rx_log[4];
+    struct gww_mgmt_rx_log mgmt_rx_log[GWW_MGMT_RX_LOG_MAX];
     unsigned mgmt_rx_events,mgmt_rx_beacons,mgmt_rx_drops,mgmt_rx_drop_reason;
     unsigned mgmt_rx_last_len,mgmt_rx_last_freq,mgmt_rx_last_chan,mgmt_rx_last_snr,mgmt_rx_last_status,mgmt_rx_last_fc;
     int mgmt_rx_last_rssi;
@@ -306,7 +308,7 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             s->first_scan_ev.freq=ev_freq;s->first_scan_ev.req_id=ev_req;
             s->first_scan_ev.scan_id=ev_id;s->first_scan_ev.vdev_id=ev_vdev;
         }
-        if(s->scan_ev_log_count<8u) {
+        if(s->scan_ev_log_count<GWW_SCAN_EV_LOG_MAX) {
             struct gww_scan_ev_log *le=&s->scan_ev_log[s->scan_ev_log_count++];
             le->event=kind;le->reason=reason;le->freq=ev_freq;le->req_id=ev_req;le->scan_id=ev_id;le->vdev_id=ev_vdev;
         }
@@ -359,7 +361,7 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             s->first_mgmt_rx_freq=freq;s->first_mgmt_rx_chan=chan;s->first_mgmt_rx_snr=snr;
             s->first_mgmt_rx_rssi=rssi;s->first_mgmt_rx_fc=len?bytes[0]:0;s->first_mgmt_rx_bss=s->bss_count;
         }
-        if(s->scanning && s->mgmt_rx_log_count<4u) {
+        if(s->scanning && s->mgmt_rx_log_count<GWW_MGMT_RX_LOG_MAX) {
             struct gww_mgmt_rx_log *ml=&s->mgmt_rx_log[s->mgmt_rx_log_count++];
             ml->len=len;ml->status=status;ml->freq=freq;ml->chan=chan;ml->snr=snr;
             ml->rssi=rssi;ml->fc=len?bytes[0]:0;ml->bss=s->bss_count;

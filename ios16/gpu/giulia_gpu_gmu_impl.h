@@ -2024,9 +2024,11 @@ struct gg_a750_kbo_slot {
     uint32_t mappedEpoch;
 };
 
+#define GG_A750_KBO_SLOTS 8u
+
 struct gg_a750_kbo_table {
     GiuliaGPU *gpu;
-    struct gg_a750_kbo_slot slots[4];
+    struct gg_a750_kbo_slot slots[GG_A750_KBO_SLOTS];
 };
 
 static int a750KboAlloc(void *cookie, uint64_t aligned_size, uint64_t iova,
@@ -2035,11 +2037,11 @@ static int a750KboAlloc(void *cookie, uint64_t aligned_size, uint64_t iova,
     struct gg_a750_kbo_table *tbl = static_cast<struct gg_a750_kbo_table *>(cookie);
     if(!tbl || !tbl->gpu || !backing_id_out || aligned_size == 0u || aligned_size > 0x100000u)
         return GGU_ERR_INVAL;
-    uint32_t slot = 4u;
-    for(uint32_t i = 0u; i < 4u; ++i) {
+    uint32_t slot = GG_A750_KBO_SLOTS;
+    for(uint32_t i = 0u; i < GG_A750_KBO_SLOTS; ++i) {
         if(!tbl->slots[i].mem) { slot = i; break; }
     }
-    if(slot >= 4u)
+    if(slot >= GG_A750_KBO_SLOTS)
         return GGU_ERR_NOSPC;
 
     IOBufferMemoryDescriptor *mem = gpuAllocateHostMemory((size_t)aligned_size, (flags & GGU_BO_CACHED) == 0u);
@@ -2076,7 +2078,7 @@ static void a750KboFree(void *cookie, uint64_t backing_id, uint64_t iova, uint64
     struct gg_a750_kbo_table *tbl = static_cast<struct gg_a750_kbo_table *>(cookie);
     (void)iova;
     (void)aligned_size;
-    if(!tbl || !tbl->gpu || backing_id < 1u || backing_id > 4u)
+    if(!tbl || !tbl->gpu || backing_id < 1u || backing_id > GG_A750_KBO_SLOTS)
         return;
     uint32_t slot = (uint32_t)(backing_id - 1u);
     if(tbl->slots[slot].mappedEpoch != 0u)
@@ -2091,7 +2093,7 @@ static IOBufferMemoryDescriptor *a750KboGetMem(struct gg_a750_kbo_table *tbl,
                                               uint32_t handle)
 {
     const struct ggu_bo *bo = ggu_ctx_find_bo_const(ctx, handle);
-    if(!bo || bo->backing_id < 1u || bo->backing_id > 4u)
+    if(!bo || bo->backing_id < 1u || bo->backing_id > GG_A750_KBO_SLOTS)
         return NULL;
     return tbl->slots[(uint32_t)(bo->backing_id - 1u)].mem;
 }
@@ -2883,5 +2885,269 @@ int GiuliaGPU::a750Draw3dCommand()
           (rc == GGU_OK && flatOk && gradOk) ? "ok" : "fail", rc,
           (unsigned)flatOk, (unsigned)gradOk);
     return (rc == GGU_OK && flatOk && gradOk) ? 0 : 1;
+}
+
+/* Explicit opt-in COM7 command `gpu.a750.tex`: Milestone G8 hardware textured
+ * quad + Porter-Duff OVER alpha blending proof on Adreno 750v2 (0x43051401):
+ *   Pass A ("opaque"): 64x64 2D clear (0xff101820) + 32x32 RGBA8 checkerboard
+ *                      textured quad (ALPHA=255, TPL1 sam, 1024 lit px,
+ *                      expected CRC=0xd0d7eb36).
+ *   Pass B ("blend"):  64x64 2D clear (0xff101820) + translucent ALPHA=128 quad
+ *                      Porter-Duff OVER blend via RB_MRT0_BLEND_CONTROL
+ *                      (1024 lit px, expected CRC=0xeef18b7b). */
+int GiuliaGPU::a750TexCommand()
+{
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 TEX: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!hostPrepared || !firmwareVerified || !firmwareMap || !gpuTableMemory || !gpuRoot ||
+       mode < 3 || firmwarePowerState != GGPH_PREPARED) {
+        IOLog("GIULIA GPU A750 TEX: rejected reason=power-or-host-not-prepared mode=%u prep=%u\n",
+              mode, (unsigned)(firmwarePowerState == GGPH_PREPARED));
+        return 1;
+    }
+    if(gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750 TEX: rejected reason=faulted-or-poisoned flt=%u psn=%u\n",
+              (unsigned)gmuFaulted, (unsigned)platformPoisoned);
+        return 1;
+    }
+
+    bool wasOnline = isLiveOnline();
+    if(!wasOnline) {
+        if(a750OnlineCommand() != 0 || !isLiveOnline()) {
+            IOLog("GIULIA GPU A750 TEX: result=fail err=-8 opaque_ok=0 blend_ok=0 acceleration=0\n");
+            return 1;
+        }
+    }
+
+    struct ggu_context *ctx = (struct ggu_context *)IOMalloc(sizeof(*ctx));
+    struct gg_a750_kbo_table kbo;
+    memset(&kbo, 0, sizeof(kbo));
+    kbo.gpu = this;
+    struct ggu_bo_ops boOps = { &kbo, a750KboAlloc, a750KboFree };
+
+    int rc = GGU_ERR_NOMEM;
+    uint32_t opaqueOk = 0u, opaqueVerified = 0u, opaqueLit = 0u, opaqueInMis = 0u, opaqueBgMis = 0u;
+    uint32_t opaqueBg = 0u, opaqueCen = 0u, opaqueCrc = 0u;
+    uint32_t blendOk = 0u, blendVerified = 0u, blendLit = 0u, blendMis = 0u, blendBgMis = 0u;
+    uint32_t blendBg = 0u, blendCen = 0u, blendCrc = 0u;
+    uint32_t smmuGfsr = 0u, cb0Fsr = 0u, rbbmIrq = 0u, tlbAfter = 0u;
+    uint64_t cb0Far = 0u;
+    struct ggu_gem_new_rsp ibBo, shBo, vbBo, texBo, rtBo;
+    struct ggu_submit_ib_rsp opaqueSub, blendSub;
+    struct ggu_wait_fence_rsp opaqueWait, blendWait;
+    memset(&ibBo, 0, sizeof(ibBo));
+    memset(&shBo, 0, sizeof(shBo));
+    memset(&vbBo, 0, sizeof(vbBo));
+    memset(&texBo, 0, sizeof(texBo));
+    memset(&rtBo, 0, sizeof(rtBo));
+    memset(&opaqueSub, 0, sizeof(opaqueSub));
+    memset(&blendSub, 0, sizeof(blendSub));
+    memset(&opaqueWait, 0, sizeof(opaqueWait));
+    memset(&blendWait, 0, sizeof(blendWait));
+
+    if(ctx) {
+        rc = ggu_ctx_init(ctx, 0x5500u, GG_A750_BLIT_VA_START, GG_A750_BLIT_VA_SIZE, GGU_PAGE_SIZE);
+        if(rc == GGU_OK) {
+            struct ggu_gem_new_req nreq;
+            memset(&nreq, 0, sizeof(nreq));
+            nreq.size = GG_A750_TEX_BO_BYTES;
+            nreq.flags = GGU_BO_WC;
+            rc = ggu_gem_new(ctx, &boOps, &nreq, &ibBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &shBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &vbBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &texBo);
+            if(rc == GGU_OK)
+                rc = ggu_gem_new(ctx, &boOps, &nreq, &rtBo);
+        }
+        if(rc == GGU_OK) {
+            IOBufferMemoryDescriptor *ibMem = a750KboGetMem(&kbo, ctx, ibBo.handle);
+            IOBufferMemoryDescriptor *shMem = a750KboGetMem(&kbo, ctx, shBo.handle);
+            IOBufferMemoryDescriptor *vbMem = a750KboGetMem(&kbo, ctx, vbBo.handle);
+            IOBufferMemoryDescriptor *texMem = a750KboGetMem(&kbo, ctx, texBo.handle);
+            IOBufferMemoryDescriptor *rtMem = a750KboGetMem(&kbo, ctx, rtBo.handle);
+            uint32_t *ibWords = ibMem ? (uint32_t *)ibMem->getBytesNoCopy() : NULL;
+            uint32_t *shWords = shMem ? (uint32_t *)shMem->getBytesNoCopy() : NULL;
+            uint32_t *vbWords = vbMem ? (uint32_t *)vbMem->getBytesNoCopy() : NULL;
+            uint32_t *texWords = texMem ? (uint32_t *)texMem->getBytesNoCopy() : NULL;
+            volatile uint32_t *rtWords = rtMem ? (volatile uint32_t *)rtMem->getBytesNoCopy() : NULL;
+            if(!ibWords || !shWords || !vbWords || !texWords || !rtWords) {
+                rc = GGU_ERR_NOMEM;
+            } else {
+                /* Populate VS/FS ir3 shaders, 6-vertex quad VB, opaque/blend 32x32
+                 * checkerboards, and TPL1 TEX_MEMOBJ / TEX_SAMP descriptors. */
+                rc = gg_a750_tex_build_vs(shWords + (GG_A750_TEX_OFF_VS / 4u),
+                                          GG_A750_TEX_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_fs(shWords + (GG_A750_TEX_OFF_FS / 4u),
+                                              GG_A750_TEX_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_populate_vb(vbWords, GG_A750_TEX_BO_BYTES / 4u);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_populate_checkerboard(
+                        texWords + (GG_A750_TEX_OFF_SRC_OPAQUE / 4u),
+                        GG_A750_TEX_SRC_BYTES / 4u, GG_A750_TEX_ALPHA_OPAQUE);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_populate_checkerboard(
+                        texWords + (GG_A750_TEX_OFF_SRC_BLEND / 4u),
+                        GG_A750_TEX_SRC_BYTES / 4u, GG_A750_TEX_ALPHA_HALF);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_const_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_CONST_OPAQUE / 4u),
+                        GG_A750_TEX_CONST_DWORDS,
+                        texBo.iova + GG_A750_TEX_OFF_SRC_OPAQUE,
+                        GG_A750_TEX_SRC_WIDTH, GG_A750_TEX_SRC_HEIGHT,
+                        GG_A750_TEX_SRC_PITCH_BYTES, GG_A750_FMT_8_8_8_8_UNORM);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_samp_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_SAMP_OPAQUE / 4u),
+                        GG_A750_TEX_SAMP_DWORDS,
+                        GG_A750_TEX_FILTER_NEAREST,
+                        GG_A750_TEX_WRAP_CLAMP_TO_EDGE, 0);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_const_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_CONST_BLEND / 4u),
+                        GG_A750_TEX_CONST_DWORDS,
+                        texBo.iova + GG_A750_TEX_OFF_SRC_BLEND,
+                        GG_A750_TEX_SRC_WIDTH, GG_A750_TEX_SRC_HEIGHT,
+                        GG_A750_TEX_SRC_PITCH_BYTES, GG_A750_FMT_8_8_8_8_UNORM);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_samp_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_SAMP_BLEND / 4u),
+                        GG_A750_TEX_SAMP_DWORDS,
+                        GG_A750_TEX_FILTER_NEAREST,
+                        GG_A750_TEX_WRAP_CLAMP_TO_EDGE, 0);
+                for(uint32_t i = 0u; i < GG_A750_TEX_RT_PIXELS; ++i)
+                    rtWords[i] = GG_A750_D3D_SENTINEL;
+                if(rc == GGU_OK &&
+                   (!giulia_gpu_cache_publish(shWords, GG_A750_TEX_BO_BYTES) ||
+                    !giulia_gpu_cache_publish(vbWords, GG_A750_TEX_BO_BYTES) ||
+                    !giulia_gpu_cache_publish(texWords, GG_A750_TEX_BO_BYTES) ||
+                    !giulia_gpu_cache_publish((const void *)rtWords, GG_A750_TEX_BO_BYTES))) {
+                    rc = GGU_ERR_IO;
+                }
+
+                /* Pass A ("opaque"): 64x64 2D clear + opaque ALPHA=255 textured quad */
+                if(rc == GGU_OK) {
+                    uint32_t pos = 0u;
+                    rc = gg_a750_tex_build_ib1(ibWords, GG_A750_TEX_BO_BYTES / 4u, &pos,
+                                               shBo.iova + GG_A750_TEX_OFF_VS,
+                                               shBo.iova + GG_A750_TEX_OFF_FS,
+                                               vbBo.iova,
+                                               texBo.iova + GG_A750_TEX_OFF_DESC_CONST_OPAQUE,
+                                               texBo.iova + GG_A750_TEX_OFF_DESC_SAMP_OPAQUE,
+                                               rtBo.iova, 0, 1);
+                    if(rc == GGU_OK && !giulia_gpu_cache_publish(ibWords, GG_A750_TEX_BO_BYTES))
+                        rc = GGU_ERR_IO;
+                    if(rc == GGU_OK) {
+                        gmuProbeBarrier();
+                        a750RingCheckpoint(NULL, "tex_opaque_submit", pos, (uint32_t)rtBo.iova);
+                        rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
+                                                   &opaqueSub, &opaqueWait);
+                    }
+                    gmuProbeBarrier();
+                    opaqueBg = rtWords[0];
+                    opaqueCen = rtWords[32u * GG_A750_TEX_RT_WIDTH + 32u];
+                    if(rc == GGU_OK) {
+                        opaqueVerified = 1u;
+                        opaqueOk = (uint32_t)gg_a750_tex_verify_opaque_vol(
+                            rtWords, &opaqueLit, &opaqueInMis, &opaqueBgMis, &opaqueCrc);
+                        a750RingCheckpoint(NULL, "tex_opaque_done", opaqueOk, opaqueLit);
+                    }
+                }
+
+                /* Pass B ("blend"): 64x64 2D clear + ALPHA=128 Porter-Duff OVER blend */
+                if(rc == GGU_OK) {
+                    uint32_t pos = 0u;
+                    rc = gg_a750_tex_build_ib1(ibWords, GG_A750_TEX_BO_BYTES / 4u, &pos,
+                                               shBo.iova + GG_A750_TEX_OFF_VS,
+                                               shBo.iova + GG_A750_TEX_OFF_FS,
+                                               vbBo.iova,
+                                               texBo.iova + GG_A750_TEX_OFF_DESC_CONST_BLEND,
+                                               texBo.iova + GG_A750_TEX_OFF_DESC_SAMP_BLEND,
+                                               rtBo.iova, 1, 0);
+                    if(rc == GGU_OK && !giulia_gpu_cache_publish(ibWords, GG_A750_TEX_BO_BYTES))
+                        rc = GGU_ERR_IO;
+                    if(rc == GGU_OK) {
+                        gmuProbeBarrier();
+                        a750RingCheckpoint(NULL, "tex_blend_submit", pos, (uint32_t)texBo.iova);
+                        rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
+                                                   &blendSub, &blendWait);
+                    }
+                    gmuProbeBarrier();
+                    blendBg = rtWords[0];
+                    blendCen = rtWords[32u * GG_A750_TEX_RT_WIDTH + 32u];
+                    if(rc == GGU_OK) {
+                        blendVerified = 1u;
+                        blendOk = (uint32_t)gg_a750_tex_verify_blend_vol(
+                            rtWords, &blendLit, &blendMis, &blendBgMis, &blendCrc);
+                        a750RingCheckpoint(NULL, "tex_blend_done", blendOk, blendLit);
+                    }
+                }
+
+                if(rc == GGU_OK && (!opaqueOk || !blendOk))
+                    rc = GGU_ERR_FAULT;
+            }
+        }
+
+        if(liveLock) {
+            IOLockLock(liveLock);
+            if(liveState && liveState->online) {
+                (void)gg_a750_ring_capture_ao(&liveState->ringOps, &liveState->lastDiag);
+                smmuGfsr = liveState->lastDiag.smmu_gfsr;
+                cb0Fsr = liveState->lastDiag.cb0_fsr;
+                cb0Far = liveState->lastDiag.cb0_far;
+                rbbmIrq = liveState->lastDiag.rbbm_int_0_status;
+                tlbAfter = liveState->cb0.tlb_flushes;
+                if(rc != GGU_OK)
+                    a750LogGxHangDiag(&liveState->ringOps, &liveState->lastDiag, "tex");
+            }
+            IOLockUnlock(liveLock);
+        }
+
+        (void)ggu_ctx_teardown(ctx, &boOps, NULL);
+        IOFree(ctx, sizeof(*ctx));
+    }
+
+    if(!wasOnline && isLiveOnline())
+        (void)a750OfflineCommand();
+
+    IOLog("GIULIA GPU A750 TEX: bo ib=0x%llx sh=0x%llx vb=0x%llx tex=0x%llx rt=0x%llx tlb=%u\n",
+          (unsigned long long)ibBo.iova, (unsigned long long)shBo.iova,
+          (unsigned long long)vbBo.iova, (unsigned long long)texBo.iova,
+          (unsigned long long)rtBo.iova, (unsigned)tlbAfter);
+    if(opaqueVerified) {
+        IOLog("GIULIA GPU A750 TEX: opaque ok=%u verified=1 lit=%u in_mis=%u bg_mis=%u bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)opaqueOk, (unsigned)opaqueLit, (unsigned)opaqueInMis, (unsigned)opaqueBgMis,
+              (unsigned)opaqueBg, (unsigned)opaqueCen, (unsigned)opaqueCrc,
+              (unsigned long long)opaqueSub.fence_seq64, (unsigned)opaqueWait.elapsed_us);
+    } else {
+        IOLog("GIULIA GPU A750 TEX: opaque ok=0 verified=0 lit=n/a in_mis=n/a bg_mis=n/a bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)opaqueBg, (unsigned)opaqueCen, (unsigned)opaqueCrc,
+              (unsigned long long)opaqueSub.fence_seq64, (unsigned)opaqueWait.elapsed_us);
+    }
+    if(blendVerified) {
+        IOLog("GIULIA GPU A750 TEX: blend ok=%u verified=1 lit=%u mis=%u bg_mis=%u bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)blendOk, (unsigned)blendLit, (unsigned)blendMis, (unsigned)blendBgMis,
+              (unsigned)blendBg, (unsigned)blendCen, (unsigned)blendCrc,
+              (unsigned long long)blendSub.fence_seq64, (unsigned)blendWait.elapsed_us);
+    } else {
+        IOLog("GIULIA GPU A750 TEX: blend ok=0 verified=0 lit=n/a mis=n/a bg_mis=n/a bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)blendBg, (unsigned)blendCen, (unsigned)blendCrc,
+              (unsigned long long)blendSub.fence_seq64, (unsigned)blendWait.elapsed_us);
+    }
+    IOLog("GIULIA GPU A750 TEX: status smmu=%#x cb0=%#x far=%#llx irq=%#x kept_online=%u\n",
+          (unsigned)smmuGfsr, (unsigned)cb0Fsr, (unsigned long long)cb0Far,
+          (unsigned)rbbmIrq, (unsigned)(wasOnline && isLiveOnline()));
+    IOLog("GIULIA GPU A750 TEX: result=%s err=%d opaque_ok=%u blend_ok=%u acceleration=0\n",
+          (rc == GGU_OK && opaqueOk && blendOk) ? "ok" : "fail", rc,
+          (unsigned)opaqueOk, (unsigned)blendOk);
+    return (rc == GGU_OK && opaqueOk && blendOk) ? 0 : 1;
 }
 #endif

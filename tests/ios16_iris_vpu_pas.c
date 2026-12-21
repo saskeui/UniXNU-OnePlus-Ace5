@@ -263,6 +263,11 @@ struct mock_hw {
     uint32_t reg_cpu_lpi_stat;
     uint32_t reg_dbg_lpi_ctrl;
     uint32_t reg_dbg_lpi_stat;
+    uint32_t reg_noc_erl_mainctl;
+    uint32_t reg_noc_sbm_faultinen0;
+    uint32_t reg_noc_errlog[8];
+    uint32_t ctrl_init_mutate_to;
+    uint32_t ctrl_init_mutate_at;
     uint32_t reg_tz_axi_clk;
     uint32_t reg_tz_qns_reset;
     uint32_t qns_reset_seq[4];
@@ -596,6 +601,21 @@ static uint32_t mock_mmio_read32(void *cookie, uint32_t offset)
     if (offset == GIVP_REG_CPU_CS_PRESET_A013C) {
         return hw->reg_preset_a013c;
     }
+    if (offset == GIVP_REG_CPU_CS_H2XSOFTINTEN) {
+        return hw->reg_h2x_en;
+    }
+    if (offset == GIVP_REG_CPU_CS_X2RPMH) {
+        return hw->reg_x2rpmh;
+    }
+    if (offset == GIVP_REG_NOC_ERL_MAINCTL_LOW) {
+        return hw->reg_noc_erl_mainctl;
+    }
+    if (offset == GIVP_REG_NOC_SBM_FAULTINEN0_LOW) {
+        return hw->reg_noc_sbm_faultinen0;
+    }
+    if (offset >= GIVP_REG_NOC_ERL_ERRLOG0_LOW && offset <= GIVP_REG_NOC_ERL_ERRLOG3_HIGH) {
+        return hw->reg_noc_errlog[(offset - GIVP_REG_NOC_ERL_ERRLOG0_LOW) / 4u];
+    }
     if (offset == GIVP_REG_WRAPPER_CPU_LPI_CTRL) {
         return hw->reg_cpu_lpi_ctrl;
     }
@@ -634,8 +654,12 @@ static uint32_t mock_mmio_read32(void *cookie, uint32_t offset)
         return hw->reg_ctrl_init;
     }
     if (offset == GIVP_REG_CTRL_STATUS) {
-        if (hw->reg_ctrl_init == GIVP_CTRL_INIT_START) {
+        if (hw->reg_ctrl_init == GIVP_CTRL_INIT_START || hw->ctrl_init_mutate_to != 0u) {
             ++hw->ctrl_polls;
+            if (hw->ctrl_init_mutate_to != 0u
+                && (uint32_t)hw->ctrl_polls == hw->ctrl_init_mutate_at) {
+                hw->reg_ctrl_init = hw->ctrl_init_mutate_to;
+            }
             if (hw->ctrl_polls >= 2) {
                 if (hw->fail_hfi_boot_fatal) {
                     hw->reg_ctrl_status = GIVP_CTRL_STATUS_ERROR_FATAL;
@@ -1562,6 +1586,16 @@ static void test_iris33_presets_controller_quiesce_and_diag(void)
     hw.reg_mmap_addr   = GIVP_SMMU_HFI_MMAP_IOVA;
     hw.reg_uc_addr     = GIVP_SMMU_HFI_QTBL_IOVA;
     hw.reg_uc_size     = UINT32_C(0x00100000);
+    hw.reg_h2x_en      = UINT32_C(0x00000001);
+    hw.reg_x2rpmh      = UINT32_C(0x00000003);
+    hw.reg_aon_lpi_stat = UINT32_C(0x00000001);
+    hw.reg_vcodec_idle0 = GIVP_VCODEC_IDLE_BIT;
+    hw.reg_noc_erl_mainctl = UINT32_C(0x00000003);
+    hw.reg_noc_sbm_faultinen0 = UINT32_C(0x00000001);
+    hw.reg_noc_errlog[0] = UINT32_C(0x11110000);
+    hw.reg_noc_errlog[1] = UINT32_C(0x22220001);
+    hw.reg_noc_errlog[6] = UINT32_C(0x33330006);
+    hw.reg_noc_errlog[7] = UINT32_C(0x44440007);
     givp_hfi_capture_boot_diag(&ops, &diag);
     CHECK(diag.ctrl_status == UINT32_C(0x4)
           && diag.ctrl_init_rb == UINT32_C(0x1)
@@ -1576,8 +1610,55 @@ static void test_iris33_presets_controller_quiesce_and_diag(void)
           && diag.mmap_addr_rb == GIVP_SMMU_HFI_MMAP_IOVA
           && diag.preset_a013c_rb == GIVP_PRESET_A013C_VALUE
           && diag.uc_addr_rb == GIVP_SMMU_HFI_QTBL_IOVA
-          && diag.uc_size_rb == UINT32_C(0x00100000),
+          && diag.uc_size_rb == UINT32_C(0x00100000)
+          && diag.h2xsoftinten_rb == UINT32_C(0x1)
+          && diag.x2rpmh_rb == UINT32_C(0x3)
+          && diag.aon_lpi_stat == UINT32_C(0x1)
+          && diag.vcodec_idle0 == GIVP_VCODEC_IDLE_BIT
+          && diag.noc_erl_mainctl == UINT32_C(0x3)
+          && diag.noc_sbm_faultinen0 == UINT32_C(0x1)
+          && diag.noc_errlog0_lo == UINT32_C(0x11110000)
+          && diag.noc_errlog0_hi == UINT32_C(0x22220001)
+          && diag.noc_errlog3_lo == UINT32_C(0x33330006)
+          && diag.noc_errlog3_hi == UINT32_C(0x44440007),
           "boot diag captures all Iris v3.3 registers accurately");
+
+    /* 2b. Boot firmware does not write SCIACMDARG3 and traces CTRL_INIT mutations. */
+    {
+        struct givp_state st;
+        struct givp_hfi_ring ring;
+        memset(&st, 0, sizeof(st));
+        memset(&ring, 0, sizeof(ring));
+        mock_hw_init(&hw, NULL, NULL);
+        hw.reg_ctrl_init = UINT32_C(0x00000555);
+        hw.reg_sciacmdarg3 = UINT32_C(0xdead0058);
+        hw.fail_hfi_boot_tmo = 1;
+        hw.ctrl_init_mutate_to = UINT32_C(0x00000677);
+        hw.ctrl_init_mutate_at = 250u;
+        st.vpu_running = 1u;
+        ring.qtbl_iova = GIVP_SMMU_HFI_QTBL_IOVA;
+        ring.sfr_iova = GIVP_SMMU_HFI_SFR_IOVA;
+        ring.mmap_iova = GIVP_SMMU_HFI_MMAP_IOVA;
+        ring.uc_region_size = UINT32_C(0x00100000);
+        ring.initialized = 1u;
+        ops = make_mock_ops(&hw);
+        rc = givp_hfi_boot_firmware(&ops, &ring, &st, 1300u);
+        CHECK(rc == GIVP_ERR_HFI_BOOT_TMO,
+              "boot firmware times out cleanly when CTRL_STATUS stays 0");
+        CHECK(hw.reg_sciacmdarg3 == UINT32_C(0xdead0058),
+              "boot firmware does not write SCIACMDARG3 (OnePlusOSS msm_vidc_iris33.c parity)");
+        CHECK(st.ctrl_init_pre == UINT32_C(0x00000555)
+              && st.ctrl_init_t0 == GIVP_CTRL_INIT_START
+              && st.ctrl_init_rb == UINT32_C(0x00000677)
+              && st.ctrl_init_changes == 1u
+              && st.ctrl_init_samples[0] == GIVP_CTRL_INIT_START
+              && st.ctrl_init_samples[1] == UINT32_C(0x00000677)
+              && st.ctrl_init_samples[2] == UINT32_C(0x00000677)
+              && st.ctrl_init_samples[3] == UINT32_C(0x00000677)
+              && st.boot_polls == 1300u
+              && st.boot_elapsed_us == UINT32_C(1110000),
+              "boot firmware captures CTRL_INIT pre/t0/timeline/changes/elapsed accurately");
+    }
 
     /* 3. Controller quiesce follows HPG 6.1.2 sequence cleanly. */
     mock_hw_init(&hw, NULL, NULL);

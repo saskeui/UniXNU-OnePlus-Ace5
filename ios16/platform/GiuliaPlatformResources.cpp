@@ -1572,7 +1572,10 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                 IOSleep(40);
                 hfiRc = givp_hfi_init_queues(&vpuOps, &pol, &ring, &platformVpuLastState);
                 if (hfiRc == GIVP_OK) {
-                    hfiRc = givp_hfi_boot_firmware(&vpuOps, &ring, &platformVpuLastState, 4000u);
+                    /* 200 x 50us fast poll (10ms) + 2000 x 1ms yielding poll (2.0s)
+                     * to accommodate 19.2 MHz XO clock (~28x slower than 533 MHz stock)
+                     * without starving USB or watchdog. */
+                    hfiRc = givp_hfi_boot_firmware(&vpuOps, &ring, &platformVpuLastState, 2200u);
                 }
                 IOLog("GIULIA VPU: step=hfi_boot_done rc=%d pre=0x%x ctrl=0x%x uc=0x%x/0x%x\n",
                     hfiRc, (unsigned)platformVpuLastState.ctrl_before_init,
@@ -1612,6 +1615,62 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                     (unsigned)ctx->smmu.fault_fsynr1,
                     sfrMsg);
                 IOSleep(40);
+                IOLog("GIULIA VPU: step=hfi_trace pre=0x%x t0=0x%x s=0x%x/0x%x/0x%x/0x%x end=0x%x chg=%u/%u p=%u ms=%u\n",
+                    (unsigned)platformVpuLastState.ctrl_init_pre,
+                    (unsigned)platformVpuLastState.ctrl_init_t0,
+                    (unsigned)platformVpuLastState.ctrl_init_samples[0],
+                    (unsigned)platformVpuLastState.ctrl_init_samples[1],
+                    (unsigned)platformVpuLastState.ctrl_init_samples[2],
+                    (unsigned)platformVpuLastState.ctrl_init_samples[3],
+                    (unsigned)platformVpuLastState.ctrl_init_rb,
+                    (unsigned)platformVpuLastState.ctrl_init_changes,
+                    (unsigned)platformVpuLastState.ctrl_status_changes,
+                    (unsigned)platformVpuLastState.boot_polls,
+                    (unsigned)(platformVpuLastState.boot_elapsed_us / 1000u));
+                IOSleep(40);
+                IOLog("GIULIA VPU: step=hfi_noc aon=0x%x idle=0x%x h2x=0x%x x2r=0x%x mctl=0x%x fin=0x%x e0=0x%x/%x e1=0x%x/%x e2=0x%x/%x e3=0x%x/%x\n",
+                    (unsigned)bootDiag.aon_lpi_stat,
+                    (unsigned)bootDiag.vcodec_idle0,
+                    (unsigned)bootDiag.h2xsoftinten_rb,
+                    (unsigned)bootDiag.x2rpmh_rb,
+                    (unsigned)bootDiag.noc_erl_mainctl,
+                    (unsigned)bootDiag.noc_sbm_faultinen0,
+                    (unsigned)bootDiag.noc_errlog0_lo, (unsigned)bootDiag.noc_errlog0_hi,
+                    (unsigned)bootDiag.noc_errlog1_lo, (unsigned)bootDiag.noc_errlog1_hi,
+                    (unsigned)bootDiag.noc_errlog2_lo, (unsigned)bootDiag.noc_errlog2_hi,
+                    (unsigned)bootDiag.noc_errlog3_lo, (unsigned)bootDiag.noc_errlog3_hi);
+                IOSleep(40);
+                {
+                    uint32_t cRd = 0u, cWr = 0u, mRd = 0u, mWr = 0u, dRd = 0u, dWr = 0u;
+                    uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u, mm0 = 0u;
+                    if (hfiVa) {
+                        cRd = givp_dma_rd32(hfiVa + 288u + 0u * 56u + 48u);
+                        cWr = givp_dma_rd32(hfiVa + 288u + 0u * 56u + 52u);
+                        mRd = givp_dma_rd32(hfiVa + 288u + 1u * 56u + 48u);
+                        mWr = givp_dma_rd32(hfiVa + 288u + 1u * 56u + 52u);
+                        dRd = givp_dma_rd32(hfiVa + 288u + 2u * 56u + 48u);
+                        dWr = givp_dma_rd32(hfiVa + 288u + 2u * 56u + 52u);
+                    }
+                    if (sfrVa) {
+                        s0 = givp_dma_rd32(sfrVa + 0u);
+                        s1 = givp_dma_rd32(sfrVa + 4u);
+                        s2 = givp_dma_rd32(sfrVa + 8u);
+                        s3 = givp_dma_rd32(sfrVa + 12u);
+                    }
+                    if (ring.mmap_va) {
+                        mm0 = givp_dma_rd32(ring.mmap_va + 0u);
+                    }
+                    IOLog("GIULIA VPU: step=hfi_q cmd=%u/%u msg=%u/%u dbg=%u/%u sfr=0x%x/%x/%x/%x mmap0=0x%x rcg=0x%x/0x%x/%u\n",
+                        (unsigned)cRd, (unsigned)cWr,
+                        (unsigned)mRd, (unsigned)mWr,
+                        (unsigned)dRd, (unsigned)dWr,
+                        (unsigned)s0, (unsigned)s1, (unsigned)s2, (unsigned)s3,
+                        (unsigned)mm0,
+                        (unsigned)ctx->pwr.orig_mvs0_cmd,
+                        (unsigned)ctx->pwr.orig_mvs0_cfg,
+                        (unsigned)ctx->pwr.changed_mvs0_rcg);
+                    IOSleep(40);
+                }
                 if (hfiRc == GIVP_OK) {
                     IOLog("GIULIA VPU: step=sys_init\n");
                     IOSleep(40);

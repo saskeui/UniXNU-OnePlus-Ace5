@@ -61,7 +61,7 @@ mapping = "".join(function(signature) for signature in [
     "static errno_t gn_ioctl(",
     "static void gw_notice(",
     "static bool gw_lock_try(",
-    "static __attribute__((noinline)) int gw_terminal_queue_scan_ex(",
+    "static __attribute__((noinline)) int gw_terminal_queue_scan_band(",
     "static __attribute__((noinline)) int gw_terminal_queue_scan(",
     "static void gw_post_rx_trace(",
     "static __attribute__((noinline)) void gw_log_bss_snapshot(",

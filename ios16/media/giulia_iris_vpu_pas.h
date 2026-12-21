@@ -175,6 +175,18 @@ extern "C" {
 #define GIVP_REG_NOC_QOS_4_40           UINT32_C(0x013440)
 #define GIVP_REG_NOC_QOS_4_48           UINT32_C(0x013448)
 
+#define GIVP_REG_NOC_SBM_FAULTINEN0_LOW UINT32_C(0x017040)
+#define GIVP_REG_NOC_ERL_MAINCTL_LOW    UINT32_C(0x01a008)
+#define GIVP_REG_NOC_ERL_ERRCLR_LOW     UINT32_C(0x01a018)
+#define GIVP_REG_NOC_ERL_ERRLOG0_LOW    UINT32_C(0x01a020)
+#define GIVP_REG_NOC_ERL_ERRLOG0_HIGH   UINT32_C(0x01a024)
+#define GIVP_REG_NOC_ERL_ERRLOG1_LOW    UINT32_C(0x01a028)
+#define GIVP_REG_NOC_ERL_ERRLOG1_HIGH   UINT32_C(0x01a02c)
+#define GIVP_REG_NOC_ERL_ERRLOG2_LOW    UINT32_C(0x01a030)
+#define GIVP_REG_NOC_ERL_ERRLOG2_HIGH   UINT32_C(0x01a034)
+#define GIVP_REG_NOC_ERL_ERRLOG3_LOW    UINT32_C(0x01a038)
+#define GIVP_REG_NOC_ERL_ERRLOG3_HIGH   UINT32_C(0x01a03c)
+
 #define GIVP_REG_CPU_CS_A2HSOFTINTCLR   (GIVP_CPU_CS_BASE + UINT32_C(0x01c))
 #define GIVP_REG_DEVICE_REGION_ADDR     (GIVP_CPU_CS_BASE + UINT32_C(0x024))
 #define GIVP_REG_DEVICE_REGION_SIZE     (GIVP_CPU_CS_BASE + UINT32_C(0x028))
@@ -553,6 +565,13 @@ struct givp_state {
     uint32_t uc_addr_rb;
     uint32_t uc_size_rb;
     uint32_t ctrl_init_rb;
+    uint32_t ctrl_init_pre;
+    uint32_t ctrl_init_t0;
+    uint32_t ctrl_init_changes;
+    uint32_t ctrl_status_changes;
+    uint32_t ctrl_init_samples[4]; /* t >= 50 ms, 200 ms, 500 ms, 1000 ms */
+    uint32_t boot_polls;
+    uint32_t boot_elapsed_us;
     char fw_image_version[GIVP_FW_VERSION_STR_MAX];
 };
 
@@ -1417,6 +1436,20 @@ struct givp_boot_diag {
     uint32_t preset_a013c_rb;
     uint32_t uc_addr_rb;
     uint32_t uc_size_rb;
+    uint32_t h2xsoftinten_rb;
+    uint32_t x2rpmh_rb;
+    uint32_t aon_lpi_stat;
+    uint32_t vcodec_idle0;
+    uint32_t noc_erl_mainctl;
+    uint32_t noc_sbm_faultinen0;
+    uint32_t noc_errlog0_lo;
+    uint32_t noc_errlog0_hi;
+    uint32_t noc_errlog1_lo;
+    uint32_t noc_errlog1_hi;
+    uint32_t noc_errlog2_lo;
+    uint32_t noc_errlog2_hi;
+    uint32_t noc_errlog3_lo;
+    uint32_t noc_errlog3_hi;
 };
 
 /* Apply SM8650 Iris v3.3 controller/NoC preset registers from OnePlusOSS
@@ -1476,6 +1509,20 @@ static inline void givp_hfi_capture_boot_diag(const struct givp_ops *ops,
     diag->preset_a013c_rb       = ops->mmio_read32(ops->cookie, GIVP_REG_CPU_CS_PRESET_A013C);
     diag->uc_addr_rb            = ops->mmio_read32(ops->cookie, GIVP_REG_UC_REGION_ADDR);
     diag->uc_size_rb            = ops->mmio_read32(ops->cookie, GIVP_REG_UC_REGION_SIZE);
+    diag->h2xsoftinten_rb       = ops->mmio_read32(ops->cookie, GIVP_REG_CPU_CS_H2XSOFTINTEN);
+    diag->x2rpmh_rb             = ops->mmio_read32(ops->cookie, GIVP_REG_CPU_CS_X2RPMH);
+    diag->aon_lpi_stat          = ops->mmio_read32(ops->cookie, GIVP_REG_AON_MVP_NOC_LPI_STAT);
+    diag->vcodec_idle0          = ops->mmio_read32(ops->cookie, GIVP_REG_VCODEC_SS_IDLE_STATUS0);
+    diag->noc_erl_mainctl       = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_MAINCTL_LOW);
+    diag->noc_sbm_faultinen0    = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_SBM_FAULTINEN0_LOW);
+    diag->noc_errlog0_lo        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG0_LOW);
+    diag->noc_errlog0_hi        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG0_HIGH);
+    diag->noc_errlog1_lo        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG1_LOW);
+    diag->noc_errlog1_hi        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG1_HIGH);
+    diag->noc_errlog2_lo        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG2_LOW);
+    diag->noc_errlog2_hi        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG2_HIGH);
+    diag->noc_errlog3_lo        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG3_LOW);
+    diag->noc_errlog3_hi        = ops->mmio_read32(ops->cookie, GIVP_REG_NOC_ERL_ERRLOG3_HIGH);
 }
 
 /* Pulse SM8650 CPU_CS_AHB_BRIDGE_SYNC_RESET (0x0a0160: 3 -> 2 -> 0) during
@@ -2455,23 +2502,78 @@ static inline int givp_hfi_boot_firmware(const struct givp_ops *ops,
     st->uc_addr_rb = ops->mmio_read32(ops->cookie, GIVP_REG_UC_REGION_ADDR);
     st->uc_size_rb = ops->mmio_read32(ops->cookie, GIVP_REG_UC_REGION_SIZE);
 
-    /* Assert HFI_CTRL_INIT and poll CTRL_STATUS. */
+    /* Assert HFI_CTRL_INIT and poll CTRL_STATUS.
+     * Matches OnePlusOSS msm_vidc_iris33.c:1330-1336 verbatim (writes only
+     * HFI_CTRL_INIT_IRIS33=1; does NOT write CPU_CS_SCIACMDARG3 0x0a0058). */
+    st->ctrl_init_pre = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_INIT);
     ops->mmio_write32(ops->cookie, GIVP_REG_CTRL_INIT, GIVP_CTRL_INIT_START);
-    ops->mmio_write32(ops->cookie, GIVP_REG_SCIACMDARG3, UINT32_C(1));
+    st->ctrl_init_t0 = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_INIT);
 
-    status = 0u;
-    for (i = 0u; i < max_polls; ++i) {
-        status = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_STATUS);
-        st->ctrl_status = status;
-        st->ctrl_init_rb = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_INIT);
-        if ((status & GIVP_CTRL_STATUS_ERROR_MASK) != 0u) {
-            return GIVP_ERR_HFI_BOOT_FATAL;
+    {
+        static const uint32_t k_sample_us[4] = {
+            UINT32_C(50000), UINT32_C(200000), UINT32_C(500000), UINT32_C(1000000)
+        };
+        uint32_t prev_init = st->ctrl_init_t0;
+        uint32_t prev_status = st->ctrl_before_init;
+        uint32_t elapsed_us = 0u;
+        uint32_t sample_mask = 0u;
+        uint32_t k;
+
+        st->ctrl_init_rb = st->ctrl_init_t0;
+        st->ctrl_init_changes = 0u;
+        st->ctrl_status_changes = 0u;
+        st->boot_polls = 0u;
+        st->boot_elapsed_us = 0u;
+        for (k = 0u; k < 4u; ++k) {
+            st->ctrl_init_samples[k] = st->ctrl_init_t0;
         }
-        if ((status & GIVP_CTRL_STATUS_READY) != 0u) {
-            break;
+
+        status = 0u;
+        for (i = 0u; i < max_polls; ++i) {
+            uint32_t init_val;
+            uint32_t step_us;
+
+            status = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_STATUS);
+            init_val = ops->mmio_read32(ops->cookie, GIVP_REG_CTRL_INIT);
+            st->ctrl_status = status;
+            st->ctrl_init_rb = init_val;
+            st->boot_polls = i + 1u;
+            st->boot_elapsed_us = elapsed_us;
+
+            if (init_val != prev_init) {
+                ++st->ctrl_init_changes;
+                prev_init = init_val;
+            }
+            if (status != prev_status) {
+                ++st->ctrl_status_changes;
+                prev_status = status;
+            }
+            for (k = 0u; k < 4u; ++k) {
+                if ((sample_mask & (UINT32_C(1) << k)) == 0u
+                    && elapsed_us >= k_sample_us[k]) {
+                    st->ctrl_init_samples[k] = init_val;
+                    sample_mask |= (UINT32_C(1) << k);
+                }
+            }
+            if ((status & GIVP_CTRL_STATUS_ERROR_MASK) != 0u) {
+                return GIVP_ERR_HFI_BOOT_FATAL;
+            }
+            if ((status & GIVP_CTRL_STATUS_READY) != 0u) {
+                break;
+            }
+            /* Poll fast (50 us) for the first 10 ms, then yield (1 ms) so long
+             * XO-clocked boot waits do not busy-wait and starve USB/watchdog. */
+            step_us = (i < UINT32_C(200)) ? GIVP_POLL_DELAY_US : UINT32_C(1000);
+            if (ops->delay_us(ops->cookie, step_us) != 0) {
+                return GIVP_ERR_HFI_BOOT_TMO;
+            }
+            elapsed_us += step_us;
         }
-        if (ops->delay_us(ops->cookie, GIVP_POLL_DELAY_US) != 0) {
-            return GIVP_ERR_HFI_BOOT_TMO;
+        st->boot_elapsed_us = elapsed_us;
+        for (k = 0u; k < 4u; ++k) {
+            if ((sample_mask & (UINT32_C(1) << k)) == 0u) {
+                st->ctrl_init_samples[k] = st->ctrl_init_rb;
+            }
         }
     }
     if ((status & GIVP_CTRL_STATUS_READY) == 0u) {
