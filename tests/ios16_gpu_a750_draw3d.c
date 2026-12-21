@@ -457,6 +457,14 @@ static void sim_exec_ib1(struct sim_a750_3d *s, const uint32_t *ib, uint32_t len
                     s->ccu_buf[k] = pix;
                 s->ccu_dirty = 1u;
                 s->blits_seen++;
+            } else if (op == GGU_PM4_CP_MEM_WRITE && cnt == 3u) {
+                uint64_t addr = GGU_CAST(uint64_t, ib[pos + 1u]) |
+                                (GGU_CAST(uint64_t, ib[pos + 2u]) << 32);
+                uint64_t bc_base = s->vb_iova + GG_A750_D3D_OFF_BREADCRUMB;
+                assert((addr & 3u) == 0u);
+                assert(addr >= bc_base &&
+                       addr + 4u <= bc_base + GGU_CAST(uint64_t, GG_A750_D3D_BC_COUNT * 4u));
+                s->vb_mem[(addr - s->vb_iova) / 4u] = ib[pos + 3u];
             } else if (op == GG_A750_PM4_CP_DRAW_INDX_OFFSET && cnt == 3u) {
                 assert(ib[pos + 1u] == GG_A750_PM4_DI_TRILIST_AUTO);
                 sim_exec_3d_draw(s, ib[pos + 2u], ib[pos + 3u]);
@@ -485,6 +493,8 @@ int main(void)
     static struct sim_a750_3d sim;
     uint32_t ib[4096];
     uint32_t pos = 0u, i, lit = 0u, mis = 0u, bg_mis = 0u, flat_crc = 0u, grad_crc = 0u;
+    uint32_t bc_last = 0u, bc_val = 0u, bc_mask = 0u;
+    uint32_t vb_snapshot[24];
 
     memset(&sim, 0, sizeof(sim));
     sim.sh_iova = UINT64_C(0x43a04000);
@@ -507,16 +517,26 @@ int main(void)
     audit_3d_ir3_shader(sim.sh_mem + (GG_A750_D3D_OFF_VS_GRAD / 4u), GG_A750_D3D_VS_GRAD_REAL_INSTRS, 16u, 0);
     audit_3d_ir3_shader(sim.sh_mem + (GG_A750_D3D_OFF_FS_GRAD / 4u), GG_A750_D3D_FS_GRAD_REAL_INSTRS, 8u, 1);
 
-    /* 2. Pass A ("flat"): 64x64 2D clear + 3D flat triangle (0xff33aa55) */
+    /* 2. Pass A ("flat"): 64x64 2D clear + 3D flat triangle (0xff33aa55) + 13 CP breadcrumbs */
+    memcpy(vb_snapshot, sim.vb_mem, sizeof(vb_snapshot));
+    for (i = 0u; i < GG_A750_D3D_BC_COUNT; ++i)
+        sim.vb_mem[(GG_A750_D3D_OFF_BREADCRUMB / 4u) + i] = 0u;
     for (i = 0u; i < GG_A750_D3D_PIXELS; ++i)
         sim.rt_mem[i] = GG_A750_D3D_SENTINEL;
     pos = 0u;
-    assert(gg_a750_draw3d_build_ib1(ib, 4096u, &pos,
-                                    sim.sh_iova + GG_A750_D3D_OFF_VS_FLAT,
-                                    sim.sh_iova + GG_A750_D3D_OFF_FS_FLAT,
-                                    sim.vb_iova, sim.rt_iova, 0, 1) == GGU_OK);
+    assert(gg_a750_draw3d_build_ib1_bc(ib, 4096u, &pos,
+                                       sim.sh_iova + GG_A750_D3D_OFF_VS_FLAT,
+                                       sim.sh_iova + GG_A750_D3D_OFF_FS_FLAT,
+                                       sim.vb_iova, sim.rt_iova,
+                                       sim.vb_iova + GG_A750_D3D_OFF_BREADCRUMB,
+                                       0, 1) == GGU_OK);
     assert(pos > 250u && pos < 1024u);
     sim_exec_ib1(&sim, ib, pos);
+    assert(memcmp(vb_snapshot, sim.vb_mem, sizeof(vb_snapshot)) == 0);
+    bc_mask = gg_a750_draw3d_read_bc_mask_vol(sim.vb_mem + (GG_A750_D3D_OFF_BREADCRUMB / 4u),
+                                              &bc_last, &bc_val);
+    assert(bc_last == GG_A750_D3D_BC_COUNT && bc_mask == GG_A750_D3D_BC_ALL_MASK &&
+           bc_val == GG_A750_D3D_BC_TAG(GG_A750_D3D_BC_COUNT));
     assert(sim.blits_seen == 1u && sim.draws_seen == 1u &&
            sim.ccu_cleans == 2u && sim.uche_cleans == 2u &&
            sim.ccu_dirty == 0u && sim.uche_dirty == 0u);
@@ -572,9 +592,20 @@ int main(void)
     assert(gg_a750_draw3d_build_ib1(ib, 64u, &pos, sim.sh_iova, sim.sh_iova + 0x100u,
                                     sim.vb_iova, sim.rt_iova, 0, 1) == GGU_ERR_NOSPC);
     pos = 0u;
+    assert(gg_a750_draw3d_build_ib1_bc(ib, 4096u, &pos, sim.sh_iova, sim.sh_iova + 0x100u,
+                                       sim.vb_iova, sim.rt_iova,
+                                       sim.vb_iova + GG_A750_D3D_OFF_BREADCRUMB + 2u,
+                                       0, 1) == GGU_ERR_INVAL);
+    pos = 0u;
+    assert(gg_a750_draw3d_emit_bc(ib, 4096u, &pos, sim.vb_iova + GG_A750_D3D_OFF_BREADCRUMB, 0u)
+           == GGU_ERR_INVAL);
+    pos = 0u;
+    assert(gg_a750_draw3d_emit_bc(ib, 4096u, &pos, sim.vb_iova + GG_A750_D3D_OFF_BREADCRUMB,
+                                  GG_A750_D3D_BC_COUNT + 1u) == GGU_ERR_INVAL);
+    pos = 0u;
     assert(gg_a750_draw3d_emit_draw(ib, 4096u, &pos, 0u, 3u) == GGU_ERR_INVAL);
 
-    printf("ios16_gpu_a750_draw3d: PASS (lit=%u flat_crc=0x%08x grad_crc=0x%08x ir3_hazards=0 prot_hits=0)\n",
-           lit, flat_crc, grad_crc);
+    printf("ios16_gpu_a750_draw3d: PASS (lit=%u flat_crc=0x%08x grad_crc=0x%08x bc_last=%u bc_mask=0x%x ir3_hazards=0 prot_hits=0)\n",
+           lit, flat_crc, grad_crc, bc_last, bc_mask);
     return 0;
 }

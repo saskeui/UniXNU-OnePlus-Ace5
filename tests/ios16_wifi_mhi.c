@@ -11,8 +11,13 @@ static struct {
     unsigned bad_chdb,bar_dead;
     unsigned producer[2],command_fail,command_timeout,received,rx_head,tx_noauto;
     unsigned long long delays;
+    unsigned state_logs,last_state_ring,last_state_code,last_state_writes_before,last_state_status,m0_seen;
     unsigned char *arena,*image;size_t image_bytes;
 } h;
+static void state_log(void *p,unsigned ring,unsigned code,uint32_t status) {
+    (void)p;h.state_logs++;h.last_state_ring=ring;h.last_state_code=code;
+    h.last_state_writes_before=h.writes;h.last_state_status=status;
+}
 static struct gwm_io io;
 static uint32_t read_reg(void *p,uint32_t reg) {(void)p;assert(reg<4096);return h.bar_dead?0xffffffffu:h.reg[reg/4];}
 static uint64_t mmio64(unsigned reg) {return h.reg[reg/4]|((uint64_t)h.reg[reg/4+1]<<32);}
@@ -39,13 +44,16 @@ static void write_reg(void *p,uint32_t reg,uint32_t value) {
     }
     if(reg==0x38 && !(value&2) && (value&0xff00)==0x200) {
         assert(h.master && h.reg[0x22c/4]==0x80000000u);
-        assert(mmio64(0x58)==io.dma_base && mmio64(0x60)==io.dma_base+GWM_ECA);
-        assert(mmio64(0x68)==io.dma_base+GWM_CRC);
-        assert(mmio64(0x80)==io.dma_base && mmio64(0x88)==io.dma_base+io.dma_bytes-1);
-        unsigned char *event=from_dma(mmio64(0x60),88);
-        assert(gwm_u32(event+4)==1 && gwm_u64(event+20)==32*16);
-        assert(gwm_u64(event+36)==io.dma_base+GWM_CONTROL+31*16);
-        assert(gwm_u64(event+44+36)==io.dma_base+GWM_DATA+255*16);
+        if(!h.m0_seen) {
+            h.m0_seen=1;
+            assert(mmio64(0x58)==io.dma_base && mmio64(0x60)==io.dma_base+GWM_ECA);
+            assert(mmio64(0x68)==io.dma_base+GWM_CRC);
+            assert(mmio64(0x80)==io.dma_base && mmio64(0x88)==io.dma_base+io.dma_bytes-1);
+            unsigned char *event=from_dma(mmio64(0x60),88);
+            assert(gwm_u32(event+4)==1 && gwm_u64(event+20)==32*16);
+            assert(gwm_u64(event+36)==io.dma_base+GWM_CONTROL+31*16);
+            assert(gwm_u64(event+44+36)==io.dma_base+GWM_DATA+255*16);
+        }
         h.reg[0x48/4]=h.m0_timeout?1:0x201;
     }
     if(reg==0x43c) {
@@ -104,7 +112,7 @@ static void init(void) {
     h.reg[0x224/4]=0x12000201;h.reg[0x28/4]=0x200;h.reg[0x2c/4]=0x400;
     h.reg[0x18/4]=0x800;h.reg[0x20/4]=0xc00;h.reg[0x10/4]=128;
     io=(struct gwm_io){0,read_reg,write_reg,delay,dma_ready,master,verify,sync_dma,receive,
-                       h.arena,0x98000000,0x1400000,4096};
+                       h.arena,0x98000000,0x1400000,4096,state_log};
 }
 static int run(struct gwm_state *s) {gwm_zero(s,sizeof(*s));return gwm_boot(&io,s,h.image,h.image_bytes,0x3fffffff);}
 int main(void) {
@@ -259,6 +267,21 @@ int main(void) {
     }
     assert(gwm_poll(&io,&s,32)==GWM_REGISTER && !h.master);
     assert(s.rddm_elf_phnum==0 && s.rddm_bt_count==0 && s.rddm_frame[0]==0x464c457fu);cases++;
+    /* type==0x20 state-change events log BEFORE chdb+127*8 write or gwm_snapshot(), and update mhi_status. */
+    init();assert(run(&s)==GWM_OK && gwm_start_channels(&io,&s)==GWM_OK);
+    h.reg[0x48/4]=0x201;
+    unsigned pre_writes=h.writes;
+    post_event(0,0x20,0,3,0,0);
+    assert(gwm_poll(&io,&s,32)==GWM_OK);
+    assert(s.mhi_status==0x201 && s.state_ev_count==1 && s.last_state_ev_ring==0 && s.last_state_ev_code==3);
+    assert(h.state_logs==1 && h.last_state_code==3 && h.last_state_status==0x201 && h.last_state_writes_before==pre_writes);
+    assert(h.writes>pre_writes);
+    /* SYS_ERR (code==0xff) logs BEFORE gwm_snapshot()/gwm_stop(). */
+    h.reg[0x48/4]=0xff01;pre_writes=h.writes;
+    post_event(0,0x20,0,0xff,0,0);
+    assert(gwm_poll(&io,&s,32)==GWM_STATE_TIMEOUT && !h.master);
+    assert(s.state_ev_count==2 && s.last_state_ev_code==0xff);
+    assert(h.state_logs==2 && h.last_state_code==0xff && h.last_state_status==0xff01 && h.last_state_writes_before==pre_writes);cases++;
     free(h.arena);free(h.image);
     printf("Wi-Fi MHI boot: %u firmware-byte, vector, state, timeout and DMA-lifetime cases passed\n",cases);
 }

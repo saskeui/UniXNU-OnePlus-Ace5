@@ -1802,6 +1802,7 @@ static void a750LogGxHangDiag(const struct gg_a750_ring_ops *ops,
 
     uint32_t rbbm = 0u, rbbm3 = 0u, cpInt = 0u, hwFlt = 0u, prot = 0u;
     uint32_t st1 = 0u, sqeCntl = 0u, sqePc = 0u, ib1Lo = 0u, ib1Hi = 0u, ib1Rem = 0u;
+    uint32_t roqRb = 0u, roqIb1 = 0u, roqSds = 0u, roqAvailIb1 = 0u;
 
     (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS, &rbbm);
     (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS3, &rbbm3);
@@ -1816,6 +1817,10 @@ static void a750LogGxHangDiag(const struct gg_a750_ring_ops *ops,
     (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_IB1_BASE_LO, &ib1Lo);
     (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_IB1_BASE_HI, &ib1Hi);
     (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_IB1_REM_SIZE, &ib1Rem);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_ROQ_RB_STATUS, &roqRb);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_ROQ_IB1_STATUS, &roqIb1);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_ROQ_SDS_STATUS, &roqSds);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_ROQ_AVAIL_IB1, &roqAvailIb1);
 
     diag->rbbm_status_after = rbbm;
     diag->rbbm_status3 = rbbm3;
@@ -1830,6 +1835,9 @@ static void a750LogGxHangDiag(const struct gg_a750_ring_ops *ops,
           (unsigned)rbbm, (unsigned)rbbm3, (unsigned)cpInt, (unsigned)hwFlt,
           (unsigned)prot, (unsigned)st1, (unsigned)sqeCntl, (unsigned)sqePc,
           (unsigned long long)ib1Base, (unsigned)ib1Rem);
+    IOLog("GIULIA GPU A750 HANGDIAG[%s]: roq rb=%#x ib1=%#x sds=%#x avail_ib1=%#x\n",
+          tag ? tag : "?",
+          (unsigned)roqRb, (unsigned)roqIb1, (unsigned)roqSds, (unsigned)roqAvailIb1);
 }
 
 /* Bounded periodic AO-only watchdog tick (ZERO GX reads; ZERO MMIO when offline). */
@@ -2677,9 +2685,10 @@ int GiuliaGPU::a750Draw3dCommand()
     struct ggu_bo_ops boOps = { &kbo, a750KboAlloc, a750KboFree };
 
     int rc = GGU_ERR_NOMEM;
-    uint32_t flatOk = 0u, flatLit = 0u, flatInMis = GG_A750_D3D_EXPECTED_LIT_PX, flatBgMis = GG_A750_D3D_PIXELS;
+    uint32_t flatOk = 0u, flatVerified = 0u, flatLit = 0u, flatInMis = 0u, flatBgMis = 0u;
     uint32_t flatBg = 0u, flatCen = 0u, flatCrc = 0u;
-    uint32_t gradOk = 0u, gradLit = 0u, gradMis = GG_A750_D3D_EXPECTED_LIT_PX, gradBgMis = GG_A750_D3D_PIXELS;
+    uint32_t bcLast = 0u, bcVal = 0u, bcMask = 0u;
+    uint32_t gradOk = 0u, gradVerified = 0u, gradLit = 0u, gradMis = 0u, gradBgMis = 0u;
     uint32_t gradBg = 0u, gradCen = 0u, gradRV = 0u, gradGV = 0u, gradBV = 0u, gradCrc = 0u;
     uint32_t smmuGfsr = 0u, cb0Fsr = 0u, rbbmIrq = 0u, tlbAfter = 0u;
     uint64_t cb0Far = 0u;
@@ -2736,6 +2745,10 @@ int GiuliaGPU::a750Draw3dCommand()
                                                       GG_A750_D3D_SHADER_DWORDS);
                 if(rc == GGU_OK)
                     rc = gg_a750_draw3d_populate_vb(vbWords, GG_A750_D3D_BO_BYTES / 4u);
+                volatile uint32_t *bcWords =
+                    (volatile uint32_t *)vbWords + (GG_A750_D3D_OFF_BREADCRUMB / 4u);
+                for(uint32_t i = 0u; i < GG_A750_D3D_BC_COUNT; ++i)
+                    bcWords[i] = 0u;
                 for(uint32_t i = 0u; i < GG_A750_D3D_PIXELS; ++i)
                     rtWords[i] = GG_A750_D3D_SENTINEL;
                 if(rc == GGU_OK &&
@@ -2745,13 +2758,15 @@ int GiuliaGPU::a750Draw3dCommand()
                     rc = GGU_ERR_IO;
                 }
 
-                /* Pass A ("flat"): 64x64 2D clear + 3D flat triangle (0xff33aa55) */
+                /* Pass A ("flat"): 64x64 2D clear + 3D flat triangle (0xff33aa55) + 13 CP breadcrumbs */
                 if(rc == GGU_OK) {
                     uint32_t pos = 0u;
-                    rc = gg_a750_draw3d_build_ib1(ibWords, GG_A750_D3D_BO_BYTES / 4u, &pos,
-                                                  shBo.iova + GG_A750_D3D_OFF_VS_FLAT,
-                                                  shBo.iova + GG_A750_D3D_OFF_FS_FLAT,
-                                                  vbBo.iova, rtBo.iova, 0, 1);
+                    rc = gg_a750_draw3d_build_ib1_bc(ibWords, GG_A750_D3D_BO_BYTES / 4u, &pos,
+                                                     shBo.iova + GG_A750_D3D_OFF_VS_FLAT,
+                                                     shBo.iova + GG_A750_D3D_OFF_FS_FLAT,
+                                                     vbBo.iova, rtBo.iova,
+                                                     vbBo.iova + GG_A750_D3D_OFF_BREADCRUMB,
+                                                     0, 1);
                     if(rc == GGU_OK && !giulia_gpu_cache_publish(ibWords, GG_A750_D3D_BO_BYTES))
                         rc = GGU_ERR_IO;
                     if(rc == GGU_OK) {
@@ -2761,10 +2776,12 @@ int GiuliaGPU::a750Draw3dCommand()
                                                    &flatSub, &flatWait);
                     }
                     gmuProbeBarrier();
+                    bcMask = gg_a750_draw3d_read_bc_mask_vol(bcWords, &bcLast, &bcVal);
                     flatBg = rtWords[0];
                     flatCen = rtWords[GG_A750_D3D_SAMPLE_CEN_Y * GG_A750_D3D_WIDTH +
                                       GG_A750_D3D_SAMPLE_CEN_X];
                     if(rc == GGU_OK) {
+                        flatVerified = 1u;
                         flatOk = (uint32_t)gg_a750_draw3d_verify_flat_vol(
                             rtWords, &flatLit, &flatInMis, &flatBgMis, &flatCrc);
                         a750RingCheckpoint(NULL, "d3d_flat_done", flatOk, flatLit);
@@ -2791,6 +2808,7 @@ int GiuliaGPU::a750Draw3dCommand()
                     gradCen = rtWords[GG_A750_D3D_SAMPLE_CEN_Y * GG_A750_D3D_WIDTH +
                                       GG_A750_D3D_SAMPLE_CEN_X];
                     if(rc == GGU_OK) {
+                        gradVerified = 1u;
                         gradRV = rtWords[GG_A750_D3D_SAMPLE_RV_Y * GG_A750_D3D_WIDTH +
                                          GG_A750_D3D_SAMPLE_RV_X];
                         gradGV = rtWords[GG_A750_D3D_SAMPLE_GV_Y * GG_A750_D3D_WIDTH +
@@ -2830,16 +2848,32 @@ int GiuliaGPU::a750Draw3dCommand()
     if(!wasOnline && isLiveOnline())
         (void)a750OfflineCommand();
 
-    IOLog("GIULIA GPU A750 DRAW3D: bo ib=0x%llx sh=0x%llx vb=0x%llx rt=0x%llx tlb=%u\n",
+    IOLog("GIULIA GPU A750 DRAW3D: bo ib=0x%llx sh=0x%llx vb=0x%llx rt=0x%llx bc=0x%llx tlb=%u\n",
           (unsigned long long)ibBo.iova, (unsigned long long)shBo.iova,
-          (unsigned long long)vbBo.iova, (unsigned long long)rtBo.iova, (unsigned)tlbAfter);
-    IOLog("GIULIA GPU A750 DRAW3D: flat ok=%u lit=%u in_mis=%u bg_mis=%u bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
-          (unsigned)flatOk, (unsigned)flatLit, (unsigned)flatInMis, (unsigned)flatBgMis,
-          (unsigned)flatBg, (unsigned)flatCen, (unsigned)flatCrc,
-          (unsigned long long)flatSub.fence_seq64, (unsigned)flatWait.elapsed_us);
-    IOLog("GIULIA GPU A750 DRAW3D: grad ok=%u lit=%u mis=%u bg_mis=%u crc=%#x fence=%llu elapsed=%uus\n",
-          (unsigned)gradOk, (unsigned)gradLit, (unsigned)gradMis, (unsigned)gradBgMis,
-          (unsigned)gradCrc, (unsigned long long)gradSub.fence_seq64, (unsigned)gradWait.elapsed_us);
+          (unsigned long long)vbBo.iova, (unsigned long long)rtBo.iova,
+          (unsigned long long)(vbBo.iova ? vbBo.iova + GG_A750_D3D_OFF_BREADCRUMB : 0u),
+          (unsigned)tlbAfter);
+    IOLog("GIULIA GPU A750 DRAW3D: bc last=%u/%u val=%#x mask=%#x\n",
+          (unsigned)bcLast, (unsigned)GG_A750_D3D_BC_COUNT,
+          (unsigned)bcVal, (unsigned)bcMask);
+    if(flatVerified) {
+        IOLog("GIULIA GPU A750 DRAW3D: flat ok=%u verified=1 lit=%u in_mis=%u bg_mis=%u bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)flatOk, (unsigned)flatLit, (unsigned)flatInMis, (unsigned)flatBgMis,
+              (unsigned)flatBg, (unsigned)flatCen, (unsigned)flatCrc,
+              (unsigned long long)flatSub.fence_seq64, (unsigned)flatWait.elapsed_us);
+    } else {
+        IOLog("GIULIA GPU A750 DRAW3D: flat ok=0 verified=0 lit=n/a in_mis=n/a bg_mis=n/a bg=%#x c0=%#x crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)flatBg, (unsigned)flatCen, (unsigned)flatCrc,
+              (unsigned long long)flatSub.fence_seq64, (unsigned)flatWait.elapsed_us);
+    }
+    if(gradVerified) {
+        IOLog("GIULIA GPU A750 DRAW3D: grad ok=%u verified=1 lit=%u mis=%u bg_mis=%u crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)gradOk, (unsigned)gradLit, (unsigned)gradMis, (unsigned)gradBgMis,
+              (unsigned)gradCrc, (unsigned long long)gradSub.fence_seq64, (unsigned)gradWait.elapsed_us);
+    } else {
+        IOLog("GIULIA GPU A750 DRAW3D: grad ok=0 verified=0 lit=n/a mis=n/a bg_mis=n/a crc=%#x fence=%llu elapsed=%uus\n",
+              (unsigned)gradCrc, (unsigned long long)gradSub.fence_seq64, (unsigned)gradWait.elapsed_us);
+    }
     IOLog("GIULIA GPU A750 DRAW3D: grad_px bg=%#x c0=%#x r_vtx=%#x g_vtx=%#x b_vtx=%#x\n",
           (unsigned)gradBg, (unsigned)gradCen, (unsigned)gradRV, (unsigned)gradGV, (unsigned)gradBV);
     IOLog("GIULIA GPU A750 DRAW3D: status smmu=%#x cb0=%#x far=%#llx irq=%#x kept_online=%u\n",

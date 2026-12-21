@@ -99,6 +99,10 @@ struct giulia_wifi_runtime {
     unsigned mhi_last_offset,mhi_last_value,mhi_seen;
     unsigned post_en0_stage,ioctl_log_count,scan_log_count,idle_clean,scan_dump_pending;
     uint32_t scan_ev_first_logged,mgmt_rx_first_logged,mgmt_rx_drop_logged;
+    uint32_t bar_window_cached;unsigned bar_window_valid;
+    volatile unsigned scan_step;volatile uint32_t last_bar_off;
+    unsigned scan_poll_iter,scan_hb_lines;uint64_t scan_hb_next_ms;
+    uint32_t scan_ev_logged_id,scan_ev_logged_count,mgmt_rx_logged_id,mgmt_rx_logged_count;
     struct gwn_packet rx_deliver_scratch;
     struct gns_packet sec_packet_scratch;
     uint8_t sec_frame_scratch[GWT_MGMT_MAX];
@@ -470,6 +474,12 @@ static void gc_sync(void *v,size_t offset,size_t bytes,int) {
 static int gm_verify(void *v,const void *data,size_t n,unsigned major){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;struct gwf_asset a;
     return gwf_main(&r->firmware,major,&a)&&a.bytes==n&&a.data==data;}
 static void gm_receive(void *v,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;(void)gwq_receive(&r->qmi,&r->qio,p,n);}
+static void gm_state_log(void *v,unsigned ring,unsigned code,uint32_t status) {
+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
+    IOLog("GIULIA MHI: state_ev ring=%u code=0x%x status=0x%x ee=0x%x\n",
+        ring,code,status,r?r->mhi.ee:0u);
+    if(code==0xff || code==0)IOSleep(20);
+}
 static int gq_send(void *v,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
     if(r->mapping_error || __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
     /* May run from the RX callback to acknowledge QRTR. Do not reenter MHI
@@ -659,11 +669,22 @@ static unsigned gc_offset(giulia_wifi_runtime *r,uint32_t offset) {
     uint32_t mapped=0,desired=0,window=0;
     if(!gwmap_window(offset,4,r->pci.bar_bytes,0,&mapped,&desired)){r->mapping_error=1;return 0xffffffffu;}
     if(offset<0x80000)return mapped;
-    window=gw_read_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG);
-    if(window==0xffffffffu){r->mapping_error=1;return 0xffffffffu;}
+    __atomic_store_n(&r->last_bar_off,offset,__ATOMIC_RELAXED);
+    if(r->bar_window_valid) {
+        window=r->bar_window_cached;
+    } else {
+        window=gw_read_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG);
+        if(window==0xffffffffu){r->mapping_error=1;return 0xffffffffu;}
+        r->bar_window_cached=window;r->bar_window_valid=1;
+    }
     if(!gwmap_window(offset,4,r->pci.bar_bytes,window,&mapped,&desired)){r->mapping_error=1;return 0xffffffffu;}
-    gw_write_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG,desired);
-    if(gw_read_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG)!=desired){r->mapping_error=1;return 0xffffffffu;}
+    if(desired!=window) {
+        gw_write_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG,desired);
+        if(gw_read_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG)!=desired){
+            r->bar_window_valid=0;r->mapping_error=1;return 0xffffffffu;
+        }
+        r->bar_window_cached=desired;
+    }
     return mapped;
 }
 static uint32_t gc_read(void *v,uint32_t offset){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;unsigned o=gc_offset(r,offset);
@@ -673,8 +694,16 @@ static int gc_receive(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_
 static int gw_send(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;int e=gwc_send(&r->ce,&r->cio,pipe,p,n);return e==GWC_FULL?2:e?1:0;}
 static int gw_pump(void *v,unsigned us){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
     if(r->mapping_error)return 1;
-    int e=gwm_poll(&r->mio,&r->mhi,128);if(!e)e=gwc_poll(&r->ce,&r->cio);
-    if(!e && r->dp.active)e=gwd_poll(&r->dp,&r->dio,64);
+    __atomic_store_n(&r->scan_step,2u,__ATOMIC_RELAXED);
+    int e=gwm_poll(&r->mio,&r->mhi,128);
+    if(!e){__atomic_store_n(&r->scan_step,3u,__ATOMIC_RELAXED);e=gwc_poll(&r->ce,&r->cio);}
+    int idle_scan_dp_skip=r->wmi.scanning && r->station.phase==GWT_IDLE &&
+        !r->dp.authorized && !r->dp.peer_mapped && !r->dp.tx_pending &&
+        !r->dp.reo_pending && !r->reclaim_pending;
+    if(!e && r->dp.active && !idle_scan_dp_skip){
+        __atomic_store_n(&r->scan_step,4u,__ATOMIC_RELAXED);
+        e=gwd_poll(&r->dp,&r->dio,64);
+    }
     gw_delay(v,us);return e||r->qmi.error||r->wmi.error||r->mapping_error;}
 static void gw_notice(void *v,unsigned status,uint32_t id){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
     /* WMI dispatch owns the runtime lock. Defer BSD notification until the
@@ -795,7 +824,7 @@ static __attribute__((noinline)) int gw_bringup(giulia_wifi_runtime *r) {
     if(e)return e;
     r->error_domain="WIFI_SETUP";r->operation="msi-sink";
     if(!gwp_msi_sink(&r->pio,&r->pci,&r->msi,GW_IOVA,GW_ARENA_BYTES,GW_IOVA+GWM_MSI_SINK))return 7;
-    r->mio=(struct gwm_io){r,gm_read,gm_write,gw_delay,gm_ready,gm_master,gm_verify,gm_sync,gm_receive,r->memory,GW_IOVA,GW_ARENA_BYTES,GWMAP_BAR_DIRECT_BYTES};
+    r->mio=(struct gwm_io){r,gm_read,gm_write,gw_delay,gm_ready,gm_master,gm_verify,gm_sync,gm_receive,r->memory,GW_IOVA,GW_ARENA_BYTES,GWMAP_BAR_DIRECT_BYTES,gm_state_log};
     r->qio=(struct gwq_io){r,gq_send,gq_pump,gq_allocate,gq_clean,gq_asset,GW_IOVA+GW_ALLOC_START,GW_ARENA_BYTES-GW_ALLOC_START,gw_now,gq_power};
     r->cio=(struct gwc_io){r,gc_read,gc_write,gm_ready,gc_sync,gc_receive,r->memory+GW_CE_OFFSET,GW_IOVA+GW_CE_OFFSET};
     r->wio=(struct gww_io){r,gw_send,gw_pump,gw_now,gw_notice};
@@ -915,11 +944,14 @@ static void gw_shutdown(giulia_wifi_runtime *r) {
     }
     if(r->mhi.bus_master && !gwm_stop(&r->mio,&r->mhi))r->quarantine=1;
     if(r->pci.ready && !gwp_master(&r->pio,&r->pci,0,0))r->quarantine=1;
-    if(r->quarantine || r->mhi.quarantined || r->translation.quarantined)return; /* Never free/retarget outstanding DMA. */
+    if(r->quarantine || r->mhi.quarantined || r->translation.quarantined){
+        r->bar_window_valid=0;r->bar_window_cached=0;return; /* Never free/retarget outstanding DMA. */
+    }
     if(r->dp.prepared || r->dp.saved_count) {
         if(mhi_was_active && dp_rings_stopped)gwd_mark_reset(&r->dp);
-        else if(!gwd_stop(&r->dp,&r->dio)){r->quarantine=1;return;}
+        else if(!gwd_stop(&r->dp,&r->dio)){r->bar_window_valid=0;r->bar_window_cached=0;r->quarantine=1;return;}
     }
+    r->bar_window_valid=0;r->bar_window_cached=0;
     if(r->station.wmi)gwt_quiesced(&r->station);
     gw_qmp_stop(r);
     if(r->msi.changed&&!gwp_msi_restore(&r->pio,&r->msi))r->quarantine=1;
@@ -946,43 +978,89 @@ static void gw_worker(void *v,wait_result_t) {
     while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
         r->error_domain="TRANSPORT";r->operation="transport-poll";
         if(!r->post_en0_stage){r->post_en0_stage=1;IOLog("GIULIA WIFI: post-en0 loop enter\n");}
-        unsigned log_first_scan=0,log_first_mgmt=0,log_first_drop=0;
-        struct gww_scan_ev_log first_ev={0,0,0,0,0,0};
-        unsigned fm_len=0,fm_st=0,fm_freq=0,fm_ch=0,fm_snr=0,fm_fc=0,fm_bss=0;
-        int fm_rssi=0;
+        unsigned ev_snap_start=0,ev_snap_n=0,mgmt_snap_start=0,mgmt_snap_n=0;
+        unsigned log_first_drop=0,do_hb=0;
+        struct gww_scan_ev_log ev_snap[4];
+        struct gww_mgmt_rx_log mgmt_snap[4];
         unsigned dr_rsn=0,dr_cnt=0,dr_ev=0,dr_len=0,dr_tag=0,dr_tlen=0;
+        uint64_t hb_t=0;
+        unsigned hb_iter=0,hb_ev=0,hb_mgmt=0,hb_bcn=0,hb_bss=0,hb_drop=0,hb_st=0,hb_ee=0,hb_err=0,hb_step=0;
+        uint32_t hb_mhi=0,hb_bar=0;
         IOLockLock(r->lock);
+        r->scan_poll_iter++;
+        __atomic_store_n(&r->scan_step,1u,__ATOMIC_RELAXED);
         gn_work(r);
         if(r->post_en0_stage==1){r->post_en0_stage=2;IOLog("GIULIA WIFI: post-en0 gn_work ok\n");}
-        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);
+        r->error=(unsigned)gw_pump(r,0);
+        __atomic_store_n(&r->scan_step,5u,__ATOMIC_RELAXED);
+        gww_tick(&r->wmi,&r->wio);
         if(r->post_en0_stage==2){r->post_en0_stage=3;IOLog("GIULIA WIFI: post-en0 pump ok err=%u\n",r->error);}
-        if(r->wmi.first_scan_ev_seen && r->scan_ev_first_logged!=r->wmi.scan_id) {
-            r->scan_ev_first_logged=r->wmi.scan_id;log_first_scan=1;first_ev=r->wmi.first_scan_ev;
+        if(r->scan_ev_logged_id!=r->wmi.scan_id) {
+            r->scan_ev_logged_id=r->wmi.scan_id;r->scan_ev_logged_count=0;
         }
-        if(r->wmi.first_mgmt_rx_seen && r->mgmt_rx_first_logged!=r->wmi.scan_id) {
-            r->mgmt_rx_first_logged=r->wmi.scan_id;log_first_mgmt=1;
-            fm_len=r->wmi.first_mgmt_rx_len;fm_st=r->wmi.first_mgmt_rx_status;fm_freq=r->wmi.first_mgmt_rx_freq;
-            fm_ch=r->wmi.first_mgmt_rx_chan;fm_snr=r->wmi.first_mgmt_rx_snr;fm_rssi=r->wmi.first_mgmt_rx_rssi;
-            fm_fc=r->wmi.first_mgmt_rx_fc;fm_bss=r->wmi.first_mgmt_rx_bss;
+        if(r->wmi.scan_ev_log_count>r->scan_ev_logged_count) {
+            unsigned max_ev=r->wmi.scan_ev_log_count<4u?r->wmi.scan_ev_log_count:4u;
+            if(max_ev>r->scan_ev_logged_count) {
+                ev_snap_start=r->scan_ev_logged_count;
+                ev_snap_n=max_ev-r->scan_ev_logged_count;
+                for(unsigned i=0;i<ev_snap_n;i++)ev_snap[i]=r->wmi.scan_ev_log[ev_snap_start+i];
+                r->scan_ev_logged_count=max_ev;
+            }
+        }
+        if(r->mgmt_rx_logged_id!=r->wmi.scan_id) {
+            r->mgmt_rx_logged_id=r->wmi.scan_id;r->mgmt_rx_logged_count=0;
+        }
+        if(r->wmi.mgmt_rx_log_count>r->mgmt_rx_logged_count) {
+            unsigned max_m=r->wmi.mgmt_rx_log_count<4u?r->wmi.mgmt_rx_log_count:4u;
+            if(max_m>r->mgmt_rx_logged_count) {
+                mgmt_snap_start=r->mgmt_rx_logged_count;
+                mgmt_snap_n=max_m-r->mgmt_rx_logged_count;
+                for(unsigned i=0;i<mgmt_snap_n;i++)mgmt_snap[i]=r->wmi.mgmt_rx_log[mgmt_snap_start+i];
+                r->mgmt_rx_logged_count=max_m;
+            }
         }
         if(r->wmi.mgmt_rx_drops && r->mgmt_rx_drop_logged!=r->wmi.scan_id) {
             r->mgmt_rx_drop_logged=r->wmi.scan_id;log_first_drop=1;
             dr_rsn=r->wmi.mgmt_rx_drop_reason;dr_cnt=r->wmi.mgmt_rx_drops;
             dr_ev=r->wmi.fail_event;dr_len=r->wmi.fail_len;dr_tag=r->wmi.fail_tag;dr_tlen=r->wmi.fail_tlv_len;
         }
+        if(r->wmi.scanning) {
+            uint64_t now_ms=gw_now(NULL);
+            if(!r->scan_hb_next_ms){r->scan_hb_lines=0;r->scan_hb_next_ms=now_ms+1000u;}
+            if(r->scan_hb_lines<30u && now_ms>=r->scan_hb_next_ms) {
+                r->scan_hb_lines++;r->scan_hb_next_ms=now_ms+1000u;do_hb=1;
+                hb_t=now_ms;hb_iter=r->scan_poll_iter;
+                hb_ev=r->wmi.scan_events;hb_mgmt=r->wmi.mgmt_rx_events;
+                hb_bcn=r->wmi.mgmt_rx_beacons;hb_bss=r->wmi.bss_count;
+                hb_drop=r->wmi.mgmt_rx_drops;hb_st=r->wmi.last_scan_event;
+                hb_mhi=r->mhi.mhi_status;hb_ee=r->mhi.ee;hb_err=r->error;
+                hb_step=__atomic_load_n(&r->scan_step,__ATOMIC_RELAXED);
+                hb_bar=__atomic_load_n(&r->last_bar_off,__ATOMIC_RELAXED);
+            }
+        } else {
+            r->scan_hb_next_ms=0;r->scan_hb_lines=0;
+        }
         IOLockUnlock(r->lock);
-        if(log_first_scan)
-            IOLog("GIULIA WMI: first scan_ev kind=0x%x reason=%u freq=%u req=0x%x id=0x%x vdev=%u\n",
-                first_ev.event,first_ev.reason,first_ev.freq,first_ev.req_id,first_ev.scan_id,first_ev.vdev_id);
-        if(log_first_mgmt)
-            IOLog("GIULIA WMI: first mgmt_rx len=%u status=0x%x freq=%u chan=%u snr=%u rssi=%d fc=0x%x bss=%u\n",
-                fm_len,fm_st,fm_freq,fm_ch,fm_snr,fm_rssi,fm_fc,fm_bss);
+        for(unsigned i=0;i<ev_snap_n;i++)
+            IOLog("GIULIA WMI: scan_ev[%u] kind=0x%x reason=%u freq=%u req=0x%x id=0x%x vdev=%u\n",
+                ev_snap_start+i,ev_snap[i].event,ev_snap[i].reason,ev_snap[i].freq,
+                ev_snap[i].req_id,ev_snap[i].scan_id,ev_snap[i].vdev_id);
+        for(unsigned i=0;i<mgmt_snap_n;i++)
+            IOLog("GIULIA WMI: mgmt_rx[%u] len=%u status=0x%x freq=%u chan=%u snr=%u rssi=%d fc=0x%x bss=%u\n",
+                mgmt_snap_start+i,mgmt_snap[i].len,mgmt_snap[i].status,mgmt_snap[i].freq,
+                mgmt_snap[i].chan,mgmt_snap[i].snr,mgmt_snap[i].rssi,mgmt_snap[i].fc,mgmt_snap[i].bss);
         if(log_first_drop)
             IOLog("GIULIA WMI: first mgmt_drop reason=%u drops=%u ev=0x%x len=%u tag=%u tlen=%u\n",
                 dr_rsn,dr_cnt,dr_ev,dr_len,dr_tag,dr_tlen);
+        if(do_hb)
+            IOLog("GIULIA WIFI SCAN HB: t=%llu iter=%u ev=%u mgmt=%u bcn=%u bss=%u drop=%u st=%u mhi=0x%x ee=%u err=%u step=%u bar=0x%x\n",
+                (unsigned long long)hb_t,hb_iter,hb_ev,hb_mgmt,hb_bcn,hb_bss,hb_drop,hb_st,
+                hb_mhi,hb_ee,hb_err,hb_step,hb_bar);
+        __atomic_store_n(&r->scan_step,6u,__ATOMIC_RELAXED);
         gn_deliver(r);
         if(__atomic_exchange_n(&r->scan_dump_pending,0u,__ATOMIC_ACQ_REL))gw_log_bss_snapshot(r,"scan-done");
         if(r->post_en0_stage==3){r->post_en0_stage=4;IOLog("GIULIA WIFI: post-en0 deliver ok\n");}
+        __atomic_store_n(&r->scan_step,7u,__ATOMIC_RELAXED);
         IOSleep(5);
     }
     if(r->error)IOLog("GIULIA WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",

@@ -52,11 +52,14 @@ struct gwm_io {
     uint64_t dma_base;
     size_t dma_bytes;
     uint32_t bar_bytes;
+    void (*state_log)(void *,unsigned,unsigned,uint32_t);
 };
 struct gwm_state {
     uint32_t stage,error,soc,major,bhi,bhie,chdb,erdb,ee,bhi_status,bhie_status;
     uint32_t last_register,last_value,sequence;
     uint32_t mhi_status,bhi_ee,bhi_errcode,bhi_errdbg[3],rddm_status,rddm_armed;
+    uint32_t last_state_ev_ring,last_state_ev_code;
+    unsigned state_ev_count;
     uint32_t rddm_bt[6],rddm_frame[4],rddm_err[4];
     uint32_t rddm_sfr_size,rddm_sram_base,rddm_sram_size,rddm_sram_off;
     unsigned rddm_bt_count,rddm_bt_mode,rddm_elf_phnum,rddm_sram_verified;
@@ -561,6 +564,7 @@ static inline int gwm_poll(const struct gwm_io *b,struct gwm_state *s,unsigned b
 {
     if(!s->bus_master || !budget) return GWM_ARGUMENT;
     uint32_t status=gwm_read(b,s,0x48);
+    s->mhi_status=status;
     if(status==0xffffffffu || (status&4)) return gwm_fail(b,s,GWM_REGISTER);
     for(unsigned ring=0;ring<2;ring++) {
         unsigned count=ring?256:32,at=ring?GWM_DATA:GWM_CONTROL;
@@ -614,6 +618,9 @@ static inline int gwm_poll(const struct gwm_io *b,struct gwm_state *s,unsigned b
                 if(ring || code>2) return gwm_fail(b,s,GWM_STATE_TIMEOUT);
                 s->ee=code;
             } else if(type==0x20) {
+                s->last_state_ev_ring=ring;s->last_state_ev_code=code;s->state_ev_count++;
+                if(b->state_log && (code==0xff || code==0 || s->state_ev_count<=8u))
+                    b->state_log(b->context,ring,code,status);
                 if(ring || code==0xff || code==0) return gwm_fail(b,s,GWM_STATE_TIMEOUT);
                 /* Keep the boot/scan transport awake; no unmanaged M2 transition. */
                 if(code==3 || code==4) {

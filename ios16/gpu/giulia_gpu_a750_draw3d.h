@@ -46,6 +46,12 @@
 #define GG_A750_D3D_OFF_FS_FLAT            0x0100u
 #define GG_A750_D3D_OFF_VS_GRAD            0x0200u
 #define GG_A750_D3D_OFF_FS_GRAD            0x0300u
+/* 13-dword CP_MEM_WRITE breadcrumb array inside 16 KiB vb_bo (VB ends at 0x60) */
+#define GG_A750_D3D_OFF_BREADCRUMB         0x1000u
+#define GG_A750_D3D_BC_COUNT               13u
+#define GG_A750_D3D_BC_TAG_BASE            0xbc150000u
+#define GG_A750_D3D_BC_TAG(step)           (GG_A750_D3D_BC_TAG_BASE | ((step) & 0xffu))
+#define GG_A750_D3D_BC_ALL_MASK            ((1u << GG_A750_D3D_BC_COUNT) - 1u)
 #define GG_A750_D3D_VS_FLAT_REAL_INSTRS    6u
 #define GG_A750_D3D_FS_FLAT_REAL_INSTRS    6u
 #define GG_A750_D3D_VS_GRAD_REAL_INSTRS    10u
@@ -439,6 +445,47 @@ static inline int gg_a750_draw3d_populate_vb(uint32_t *vb_dw, uint32_t cap_dw)
 }
 
 /* ---- PM4 3D Packet Helpers ---- */
+/* Emit CP_MEM_WRITE(bc_iova + (step-1)*4, 0xbc150000|step) when bc_iova != 0 */
+static inline int gg_a750_draw3d_emit_bc(uint32_t *out, uint32_t cap, uint32_t *pos,
+                                         uint64_t bc_iova, uint32_t step)
+{
+    uint64_t addr;
+    if (bc_iova == 0u)
+        return GGU_OK;
+    if (step == 0u || step > GG_A750_D3D_BC_COUNT || (bc_iova & 3u) != 0u)
+        return GGU_ERR_INVAL;
+    addr = bc_iova + GGU_CAST(uint64_t, (step - 1u) * 4u);
+    if (ggu_pm4_reserve(out, cap, pos, 4u) != GGU_OK)
+        return GGU_ERR_NOSPC;
+    out[(*pos)++] = ggu_pm4_pkt7(GGU_PM4_CP_MEM_WRITE, 3u);
+    out[(*pos)++] = GGU_CAST(uint32_t, addr & 0xffffffffu);
+    out[(*pos)++] = GGU_CAST(uint32_t, (addr >> 32) & 0xffffffffu);
+    out[(*pos)++] = GG_A750_D3D_BC_TAG(step);
+    return GGU_OK;
+}
+
+static inline uint32_t gg_a750_draw3d_read_bc_mask_vol(const volatile uint32_t *bc_words,
+                                                       uint32_t *last_step_out,
+                                                       uint32_t *last_val_out)
+{
+    uint32_t mask = 0u, last_step = 0u, last_val = 0u, i;
+    if (bc_words) {
+        for (i = 0u; i < GG_A750_D3D_BC_COUNT; ++i) {
+            uint32_t v = bc_words[i];
+            if (v == GG_A750_D3D_BC_TAG(i + 1u)) {
+                mask |= (1u << i);
+                last_step = i + 1u;
+                last_val = v;
+            }
+        }
+    }
+    if (last_step_out)
+        *last_step_out = last_step;
+    if (last_val_out)
+        *last_val_out = last_val;
+    return mask;
+}
+
 static inline int gg_a750_draw3d_emit_draw(uint32_t *out, uint32_t cap, uint32_t *pos,
                                            uint32_t num_instances, uint32_t num_vertices)
 {
@@ -456,8 +503,10 @@ static inline int gg_a750_draw3d_emit_draw(uint32_t *out, uint32_t cap, uint32_t
 /* Cold-start Adreno 750v2 (FD750) 3D direct-render static initialization preamble
  * matching Mesa tu_init_hw + tu6_init_static_regs + tu_init_hw_rp + emit_vpc_attr_buf.
  * Runs invalidations and shared non-ctx/ctx static registers under CP_SET_THREAD_BOTH
- * so BV and BR start coherent, then switches to BR_NO_CB for BR-only RB_UNKNOWN_8E09. */
-static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap, uint32_t *pos)
+ * so BV and BR start coherent, then switches to BR_NO_CB for BR-only RB_UNKNOWN_8E09.
+ * Optional `bc_iova != 0` emits CP_MEM_WRITE breadcrumbs 2..6 at suspect boundaries. */
+static inline int gg_a750_draw3d_build_init_preamble_bc(uint32_t *out, uint32_t cap,
+                                                        uint32_t *pos, uint64_t bc_iova)
 {
     static const uint32_t zeros6[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
     uint32_t i;
@@ -476,6 +525,7 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
         (rc = gg_a750_blit_emit_event7(out, cap, pos, GG_A750_EV_LRZ_CACHE_INVALIDATE)) != GGU_OK ||
         (rc = gg_a750_blit_emit_event7(out, cap, pos, GG_A750_EV_CACHE_INVALIDATE7)) != GGU_OK ||
         (rc = ggu_pm4_emit_wait_for_idle(out, cap, pos)) != GGU_OK ||
+        (rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 2u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_UPDATE_CNTL,
                                     GG_A750_VAL_SP_UPDATE_CNTL)) != GGU_OK ||
         (rc = ggu_pm4_emit_wait_for_idle(out, cap, pos)) != GGU_OK)
@@ -563,27 +613,43 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
                                     GG_A750_VAL_VPC_ATTR_BUF_BASE)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_PC_ATTR_BUF_GMEM_SIZE,
                                     GG_A750_VAL_VPC_ATTR_BUF_SIZE)) != GGU_OK ||
-        (rc = ggu_pm4_emit_wait_for_idle(out, cap, pos)) != GGU_OK)
+        (rc = ggu_pm4_emit_wait_for_idle(out, cap, pos)) != GGU_OK ||
+        (rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 3u)) != GGU_OK)
         return rc;
 
     /* Disable all draw state groups, set BV/BR offset, switch to BR_NO_CB,
      * and program BR-only RB_UNKNOWN_8E09=0x7 (tu_cmd_buffer.cc:2489-2495,2699-2711). */
-    if (ggu_pm4_reserve(out, cap, pos, 9u) != GGU_OK)
+    if (ggu_pm4_reserve(out, cap, pos, 4u) != GGU_OK)
         return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_DRAW_STATE, 3u);
     out[(*pos)++] = GG_A750_PM4_SDS_DISABLE_ALL;
     out[(*pos)++] = 0u;
     out[(*pos)++] = 0u;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 4u)) != GGU_OK)
+        return rc;
+    if (ggu_pm4_reserve(out, cap, pos, 3u) != GGU_OK)
+        return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_BV_BR_COUNT_OPS, 2u);
     out[(*pos)++] = GG_A750_PM4_PIPE_SET_BR_OFFSET;
     out[(*pos)++] = 1u;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 5u)) != GGU_OK)
+        return rc;
+    if (ggu_pm4_reserve(out, cap, pos, 2u) != GGU_OK)
+        return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_THREAD_CONTROL, 1u);
     out[(*pos)++] = GG_A750_PM4_THREAD_BR_NO_CB;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 6u)) != GGU_OK)
+        return rc;
 
     if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_UNKNOWN_8E09, 0x7u)) != GGU_OK)
         return rc;
 
     return GGU_OK;
+}
+
+static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap, uint32_t *pos)
+{
+    return gg_a750_draw3d_build_init_preamble_bc(out, cap, pos, 0u);
 }
 
 /* Build complete Adreno 750v2 Direct-Render (RM6_DIRECT_RENDER) 3D triangle IB1:
@@ -594,11 +660,13 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
  *   5. CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + CACHE_CLEAN + CACHE_INVALIDATE7 + WFI + WAIT_MEM_WRITES
  *
  * `enable_grad == 0`: Pass A (flat solid 3D triangle, 1 VFD attr, 0 varyings)
- * `enable_grad != 0`: Pass B (Gouraud RGB 3D triangle, 2 VFD attrs, 4 VPC varyings + bary.f (ei)) */
-static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t *pos,
-                                           uint64_t vs_iova, uint64_t fs_iova,
-                                           uint64_t vb_iova, uint64_t rt_iova,
-                                           int enable_grad, int emit_init)
+ * `enable_grad != 0`: Pass B (Gouraud RGB 3D triangle, 2 VFD attrs, 4 VPC varyings + bary.f (ei))
+ * `bc_iova != 0`:     Emit 13 CP_MEM_WRITE breadcrumbs (0xbc150001..0xbc15000d) to bc_iova. */
+static inline int gg_a750_draw3d_build_ib1_bc(uint32_t *out, uint32_t cap, uint32_t *pos,
+                                              uint64_t vs_iova, uint64_t fs_iova,
+                                              uint64_t vb_iova, uint64_t rt_iova,
+                                              uint64_t bc_iova,
+                                              int enable_grad, int emit_init)
 {
     static const uint32_t zeros2[2] = { 0u, 0u };
     static const uint32_t zeros3[3] = { 0u, 0u, 0u };
@@ -621,7 +689,7 @@ static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t
     int rc;
 
     if (!out || !pos || (vs_iova & 127u) != 0u || (fs_iova & 127u) != 0u ||
-        (vb_iova & 15u) != 0u || (rt_iova & 63u) != 0u)
+        (vb_iova & 15u) != 0u || (rt_iova & 63u) != 0u || (bc_iova & 3u) != 0u)
         return GGU_ERR_INVAL;
 
     /* Step 1: Hardware 2D clear of 64x64 RT to dark background 0xff101820 */
@@ -631,10 +699,12 @@ static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t
                                        GG_A750_D3D_BG_COLOR, emit_init);
     if (rc != GGU_OK)
         return rc;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 1u)) != GGU_OK)
+        return rc;
 
     /* Step 2: FD750 3D static init preamble (or clean cache invalidation) */
     if (emit_init) {
-        rc = gg_a750_draw3d_build_init_preamble(out, cap, pos);
+        rc = gg_a750_draw3d_build_init_preamble_bc(out, cap, pos, bc_iova);
         if (rc != GGU_OK)
             return rc;
     } else {
@@ -672,19 +742,30 @@ static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_BUFFER_CNTL,
                                     GG_A750_VAL_RB_BUFFER_CNTL_SYSMEM)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_CLEAR_TARGET, 0u)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_marker(out, cap, pos, GG_A750_PM4_RM6_DIRECT_RENDER)) != GGU_OK)
+        (rc = gg_a750_blit_emit_marker(out, cap, pos, GG_A750_PM4_RM6_DIRECT_RENDER)) != GGU_OK ||
+        (rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 7u)) != GGU_OK)
         return rc;
 
     /* Match Mesa tu6_sysmem_render_begin (tu_cmd_buffer.cc:3544-3556):
      * RM6_DIRECT_RENDER -> CP_SKIP_IB2_GLOBAL(0) -> CP_SET_VIS_OVERRIDE(1) -> CP_SET_MODE(0). */
-    if (ggu_pm4_reserve(out, cap, pos, 6u) != GGU_OK)
+    if (ggu_pm4_reserve(out, cap, pos, 2u) != GGU_OK)
         return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SKIP_IB2_GLOBAL, 1u);
     out[(*pos)++] = 0u;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 8u)) != GGU_OK)
+        return rc;
+    if (ggu_pm4_reserve(out, cap, pos, 2u) != GGU_OK)
+        return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_VIS_OVERRIDE, 1u);
     out[(*pos)++] = 1u;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 9u)) != GGU_OK)
+        return rc;
+    if (ggu_pm4_reserve(out, cap, pos, 2u) != GGU_OK)
+        return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_MODE, 1u);
     out[(*pos)++] = 0u;
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 10u)) != GGU_OK)
+        return rc;
 
     if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_WINDOW_OFFSET, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_RESOLVE_WIN_OFFSET, 0u)) != GGU_OK ||
@@ -915,11 +996,23 @@ static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t
         return rc;
 
     /* Step 8: Trigger 3D Triangle Draw & Flush CCU -> UCHE -> DRAM */
-    if ((rc = gg_a750_draw3d_emit_draw(out, cap, pos, 1u, GG_A750_D3D_VERTEX_COUNT)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_flush_ccu_uche(out, cap, pos)) != GGU_OK)
+    if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 11u)) != GGU_OK ||
+        (rc = gg_a750_draw3d_emit_draw(out, cap, pos, 1u, GG_A750_D3D_VERTEX_COUNT)) != GGU_OK ||
+        (rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 12u)) != GGU_OK ||
+        (rc = gg_a750_blit_emit_flush_ccu_uche(out, cap, pos)) != GGU_OK ||
+        (rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 13u)) != GGU_OK)
         return rc;
 
     return GGU_OK;
+}
+
+static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t *pos,
+                                           uint64_t vs_iova, uint64_t fs_iova,
+                                           uint64_t vb_iova, uint64_t rt_iova,
+                                           int enable_grad, int emit_init)
+{
+    return gg_a750_draw3d_build_ib1_bc(out, cap, pos, vs_iova, fs_iova, vb_iova,
+                                       rt_iova, 0u, enable_grad, emit_init);
 }
 
 /* ---- Pure-Integer Triangle Coverage & Verification Helpers (FP_ARITH == 0) ---- */

@@ -352,19 +352,25 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         assert(!rx(f,1,b,124) && f->s.bss_count==2 && f->s.mgmt_rx_drops==1 && f->s.mgmt_rx_drop_reason==7);
         /* Verify first_mgmt_rx snapshot is populated. */
         assert(f->s.first_mgmt_rx_seen==1 && f->s.first_mgmt_rx_freq==2437 && f->s.first_mgmt_rx_chan==6 && f->s.first_mgmt_rx_rssi==-58 && f->s.first_mgmt_rx_bss==1);
+        assert(f->s.mgmt_rx_log_count==3 && f->s.mgmt_rx_log[0].freq==2437 && f->s.mgmt_rx_log[1].freq==5745 && f->s.mgmt_rx_log[2].status==1);
         /* Trailing malformed bytes after valid tag 44 + tag 17 on 0x7001 must NOT latch fatal GWW_FRAME. */
         gwq_w32(b+8+20,0);gwq_w32(b+8+0,6);fr[21]=0x34;memcpy(fr+38,"2G7",3);
         b[124]=0xaa;b[125]=0xbb; /* 2-byte non-TLV trailing padding */
         assert(!rx(f,1,b,126) && !f->s.error && f->s.bss_count==3);
-        /* Duplicate tag 44 on 0x7001 keeps the first occurrence and stays non-fatal. */
+        assert(f->s.mgmt_rx_log_count==4 && f->s.mgmt_rx_log[3].bss==3);
+        /* Duplicate tag 44 on 0x7001 keeps the first occurrence and stays non-fatal; mgmt_rx_log caps at 4. */
         gww_tlv(b+124,44,4);
-        assert(!rx(f,1,b,132) && !f->s.error);
+        assert(!rx(f,1,b,132) && !f->s.error && f->s.mgmt_rx_log_count==4);
         /* Short/missing tag 44 on 0x7001 drops non-fatally (reason 8) and records diagnostics. */
         uint8_t bad44[24]={0};gwq_w32(bad44,0x7001);gww_tlv(bad44+4,44,16);
         assert(!rx(f,1,bad44,24) && !f->s.error && f->s.mgmt_rx_drops==2 && f->s.mgmt_rx_drop_reason==8 && f->s.fail_event==0x7001 && f->s.fail_tag==44 && f->s.fail_tlv_len==16);
         /* Missing/short tag 17 on 0x7001 drops non-fatally (reason 9) without latching GWW_FRAME. */
         uint8_t bad17[84]={0};gwq_w32(bad17,0x7001);gww_tlv(bad17+4,44,68);gwq_w32(bad17+8+16,50);gww_tlv(bad17+76,17,4);
         assert(!rx(f,1,bad17,84) && !f->s.error && f->s.mgmt_rx_drops==3 && f->s.mgmt_rx_drop_reason==9);
+        /* Reset mgmt_rx_log_count when a new scan begins (replenish 2 HTC credits for 276B cmd). */
+        scan_event(f,1,0,f->s.scan_id);scan_event(f,2,0,f->s.scan_id);assert(!f->s.scanning);
+        {uint8_t cr[16]={1,2,8,0,8,0,0,0,1,4,0,0,1,2,0,0};assert(!gww_receive(&f->s,&f->io,2,cr,sizeof(cr)));}
+        assert(!gww_scan(&f->s,&f->io) && f->s.mgmt_rx_log_count==0);
         /* Valid critical events still latch GWW_FRAME with diagnostic metadata. */
         uint8_t bad_scan[16]={0};gwq_w32(bad_scan,0x3001);gww_tlv(bad_scan+4,36,8);
         assert(rx(f,1,bad_scan,16)==GWW_FRAME && f->s.error==GWW_FRAME && f->s.fail_event==0x3001 && f->s.fail_tag==36 && f->s.fail_tlv_len==8);

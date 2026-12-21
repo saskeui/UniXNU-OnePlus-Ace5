@@ -53,7 +53,7 @@ mapping = "".join(function(signature) for signature in [
     "static vm_offset_t gw_register(", "static uint32_t gr32(",
     "static void gw32(", "static uint32_t gw_read_region(",
     "static void gw_write_region(", "static uint32_t gm_read(",
-    "static void gm_write(", "static bool gw_allocate(",
+    "static void gm_write(", "static unsigned gc_offset(", "static bool gw_allocate(",
     "static void gw_shutdown(", "void IO80211Controller::free(",
     "static void gw_unpublish(", "void IO80211Controller::stop(",
     "static void gn_detached(",

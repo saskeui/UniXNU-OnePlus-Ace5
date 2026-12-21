@@ -614,8 +614,30 @@ static void terminal_scan_and_bss() {
 #include "ios16_wifi_network_session.inc"
 #include "ios16_wifi_network_traffic.inc"
 
+static void gc_offset_window_cache() {
+    giulia_wifi_runtime r={};r.pci.bar_base=0x60400000;r.pci.bar_bytes=0x200000;
+    assert(gw_map_region(&r,GWMAP_BAR));
+    // Low fixed aperture (<0x80000) never touches BAR window register.
+    gw_write_region(&r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG,0x00000000u);
+    assert(gc_offset(&r,0x00048u)==0x00048u && !r.bar_window_valid && !r.mapping_error);
+    // First windowed access reads 0x310c once, programs window 1, caches it.
+    assert(gc_offset(&r,0x080000u)==0x080000u && !r.mapping_error);
+    assert(r.bar_window_valid==1 && r.bar_window_cached==0x40000001u && r.last_bar_off==0x080000u);
+    assert(gw_read_region(&r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG)==0x40000001u);
+    // Same-window access must NOT read or write 0x310c.
+    gw_write_region(&r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG,0x12345678u);
+    assert(gc_offset(&r,0x080100u)==0x080100u && !r.mapping_error && r.last_bar_off==0x080100u);
+    assert(gw_read_region(&r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG)==0x12345678u);
+    // Switching to window 2 programs 0x310c and updates cache.
+    assert(gc_offset(&r,0x100000u)==0x080000u && !r.mapping_error && r.last_bar_off==0x100000u);
+    assert(r.bar_window_cached==0x40000002u && gw_read_region(&r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG)==0x40000002u);
+    // Shutdown clears cached window state so post-reset accesses re-read 0x310c.
+    gw_shutdown(&r);
+    assert(!r.bar_window_valid && !r.bar_window_cached && !maps && !descriptors);
+}
+
 int main() {
-    mapping_ownership_and_boundaries();allocation_and_shutdown();
+    mapping_ownership_and_boundaries();gc_offset_window_cache();allocation_and_shutdown();
     mhi_aperture();
     service_lifecycle();
     selectors_and_validation();query_lengths_and_failures();descriptor_io();scan_and_power();

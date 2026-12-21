@@ -36,6 +36,7 @@ struct gww_io {
     void (*scan_done)(void *,unsigned,uint32_t);
 };
 struct gww_scan_ev_log { uint32_t event,reason,freq,req_id,scan_id,vdev_id; };
+struct gww_mgmt_rx_log { uint32_t len,status,freq,chan,snr,fc,bss; int32_t rssi; };
 struct gww_state {
     unsigned error,htc_ready,connecting,endpoint,credits,credit_total,credit_alloc,credit_size,max_endpoints,max_message,ctrl_seq,seq;
     unsigned service_ready,fw_ready,initializing,vdev,chains,bss_count,scanning,scan_started,scan_status;
@@ -63,6 +64,8 @@ struct gww_state {
     unsigned chan_list_generation,chan_list_count,chan_list_active;
     unsigned scan_ev_log_count;
     struct gww_scan_ev_log scan_ev_log[8];
+    unsigned mgmt_rx_log_count;
+    struct gww_mgmt_rx_log mgmt_rx_log[4];
     unsigned mgmt_rx_events,mgmt_rx_beacons,mgmt_rx_drops,mgmt_rx_drop_reason;
     unsigned mgmt_rx_last_len,mgmt_rx_last_freq,mgmt_rx_last_chan,mgmt_rx_last_snr,mgmt_rx_last_status,mgmt_rx_last_fc;
     int mgmt_rx_last_rssi;
@@ -355,6 +358,11 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             s->first_mgmt_rx_seen=1;s->first_mgmt_rx_len=len;s->first_mgmt_rx_status=status;
             s->first_mgmt_rx_freq=freq;s->first_mgmt_rx_chan=chan;s->first_mgmt_rx_snr=snr;
             s->first_mgmt_rx_rssi=rssi;s->first_mgmt_rx_fc=len?bytes[0]:0;s->first_mgmt_rx_bss=s->bss_count;
+        }
+        if(s->scanning && s->mgmt_rx_log_count<4u) {
+            struct gww_mgmt_rx_log *ml=&s->mgmt_rx_log[s->mgmt_rx_log_count++];
+            ml->len=len;ml->status=status;ml->freq=freq;ml->chan=chan;ml->snr=snr;
+            ml->rssi=rssi;ml->fc=len?bytes[0]:0;ml->bss=s->bss_count;
         }
     }
     if(event==0x3a001 || event==0x3a003)(void)gwreg_receive(&s->regulatory,event,p,n);
@@ -668,6 +676,7 @@ static inline int gww_scan_begin(struct gww_state *s,const struct gww_io *io,con
     s->scan_request=q;s->scan_id=id;s->scan_reg_generation=s->regulatory.generation;s->scan_failure=0;s->scan_cancel_pending=0;
     s->scan_events=s->last_scan_event=s->last_scan_reason=s->scan_event_mismatches=0;
     s->scan_ev_log_count=0;
+    s->mgmt_rx_log_count=0;
     s->mgmt_rx_events=s->mgmt_rx_beacons=s->mgmt_rx_drops=s->mgmt_rx_drop_reason=0;
     s->mgmt_rx_last_len=s->mgmt_rx_last_freq=s->mgmt_rx_last_chan=s->mgmt_rx_last_snr=s->mgmt_rx_last_status=s->mgmt_rx_last_fc=0;
     s->mgmt_rx_last_rssi=0;
