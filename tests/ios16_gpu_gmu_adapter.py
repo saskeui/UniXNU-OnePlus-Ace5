@@ -72,6 +72,8 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_gpu_control.h"
 #include "giulia_gpu_terminal.h"
 extern "C" int giulia_screen_present_rgba_tile(const uint32_t *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, uint32_t);
+extern "C" int giulia_screen_set_overlay_tile(const uint32_t *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, uint32_t);
+extern "C" void giulia_screen_clear_overlay(void);
 struct GiuliaGPU {
     unsigned mode, reservationCount, firmwarePowerState, hfiIndex;
     bool hostPrepared, firmwareVerified, smmuActive, gmuFaulted;
@@ -110,6 +112,7 @@ struct GiuliaGPU {
     int a750Draw3dCommand();
     int a750TexCommand();
     int a750PresentCommand();
+    int a750PresentClearCommand();
     int a750OfflineLocked(bool);
     void a750WatchdogTick();
     bool isLiveOnline() const;

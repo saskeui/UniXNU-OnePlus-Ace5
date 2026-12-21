@@ -33,7 +33,14 @@ static void gn_directed_scan(const struct gwn_join *join,struct gww_scan_request
 static int gn_begin_scan(giulia_wifi_runtime *r,unsigned kind,struct gww_scan_request *q) {
     q->connected=r->station.phase==GWT_RUN;q->home_frequency=q->connected?r->station.request.bss.frequency:0;
     int error=gww_scan_begin(&r->wmi,&r->wio,q);
-    if(!error){r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;}
+    if(!error){
+        r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;
+        r->post_rx_trace_id=r->wmi.scan_id;
+        r->post_rx_trace_lines=0;r->post_rx_trace_iters=0;
+        r->post_rx_trace_is_5g=gww_scan_has_5g(&r->wmi.scan_request);
+        r->post_rx_trace_active=r->post_rx_trace_is_5g;
+        r->post_rx_step_trace_active=0;
+    }
     if(r->scan_log_count<8) {
         r->scan_log_count++;
         unsigned ch=!error?r->wmi.scan_request.frequency_count:q->frequency_count;
@@ -144,6 +151,16 @@ static __attribute__((noinline)) void gn_session_tick(giulia_wifi_runtime *r) {
         if(error){gwr_clear(&r->rsn);r->rsn_started=0;gn_join_failed(r,GWN_RESULT_FAILURE,(unsigned)error);}
     }
     if(!r->join_pending && !r->wmi.scanning && (r->station.phase==GWT_IDLE || r->station.phase==GWT_RUN)) {
+        if(r->scan_chan_list_req) {
+            unsigned want_11a=(r->scan_chan_list_req==2u)?1u:0u;
+            r->scan_chan_list_req=0u;
+            if(want_11a!=r->wmi.chan_list_5g_11a_only) {
+                int cl_err=gww_set_scan_chan_list_mode(&r->wmi,&r->wio,want_11a);
+                IOLog("GIULIA WMI: chan_list mode=%s err=%d count=%u active=%u\n",
+                    want_11a?"5g-11a-only":"full",cl_err,r->wmi.chan_list_count,r->wmi.chan_list_active);
+                if(cl_err){r->scan_pending=0;if(r->wio.scan_done)r->wio.scan_done(r->wio.context,(unsigned)cl_err,r->wmi.scan_id);return;}
+            }
+        }
         if(r->scan_pending) {
             r->scan_pending=0;int error=gn_begin_scan(r,GWN_SCAN_USER,&r->scan_request);
             if(error && r->wio.scan_done)r->wio.scan_done(r->wio.context,(unsigned)error,r->wmi.scan_id);

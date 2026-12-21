@@ -188,7 +188,7 @@ def share_wiring():
 def g3_probe_wiring():
     terminal = (ROOT / "ios16" / "gpu" / "giulia_gpu_terminal.h").read_text(encoding="utf-8")
     for token in ("GGT_CMDDB", "GGT_GMU_PROBE", "GGT_A750_START", "GGT_A750_RING", "GGT_A750_IB1",
-                  "GGT_A750_ONLINE", "GGT_A750_OFFLINE", "GGT_A750_BLIT", "GGT_A750_UABI_SMOKE", "GGT_A750_COMPUTE", "GGT_A750_DRAW3D", "GGT_A750_TEX",
+                  "GGT_A750_ONLINE", "GGT_A750_OFFLINE", "GGT_A750_BLIT", "GGT_A750_UABI_SMOKE", "GGT_A750_COMPUTE", "GGT_A750_DRAW3D", "GGT_A750_TEX", "GGT_A750_PRESENT", "GGT_A750_PRESENT_CLEAR",
                   'gg_terminal_equal(command,"gpu.cmddb")',
                   'gg_terminal_equal(command,"gpu.gmu.probe")',
                   'gg_terminal_equal(command,"gpu.a750.start")',
@@ -200,7 +200,9 @@ def g3_probe_wiring():
                   'gg_terminal_equal(command,"gpu.a750.uabi_smoke")',
                   'gg_terminal_equal(command,"gpu.a750.compute")',
                   'gg_terminal_equal(command,"gpu.a750.draw3d")',
-                  'gg_terminal_equal(command,"gpu.a750.tex")'):
+                  'gg_terminal_equal(command,"gpu.a750.tex")',
+                  'gg_terminal_equal(command,"gpu.a750.present")',
+                  'gg_terminal_equal(command,"gpu.a750.present.clear")'):
         require(terminal, token, "giulia_gpu_terminal.h")
     service = SERVICE.read_text(encoding="utf-8")
     lines = service.splitlines()
@@ -220,7 +222,8 @@ def g3_probe_wiring():
             "a750Ib1Command(" in start_body or "a750OnlineCommand(" in start_body or
             "a750OfflineCommand(" in start_body or "a750BlitCommand(" in start_body or
             "a750UabiSmokeCommand(" in start_body or "a750ComputeCommand(" in start_body or
-            "a750Draw3dCommand(" in start_body or "a750TexCommand(" in start_body):
+            "a750Draw3dCommand(" in start_body or "a750TexCommand(" in start_body or
+            "a750PresentCommand(" in start_body or "a750PresentClearCommand(" in start_body):
         fail("G3/G4/G5 commands must never run automatically in start()")
     worker_begin, worker_end = block(lines, "void GiuliaGPU::worker(", "GiuliaGPU.cpp")
     worker_body = "\n".join(lines[worker_begin:worker_end + 1])
@@ -233,7 +236,9 @@ def g3_probe_wiring():
                   "GGT_A750_UABI_SMOKE", "a750UabiSmokeCommand()",
                   "GGT_A750_COMPUTE", "a750ComputeCommand()",
                   "GGT_A750_DRAW3D", "a750Draw3dCommand()",
-                  "GGT_A750_TEX", "a750TexCommand()"):
+                  "GGT_A750_TEX", "a750TexCommand()",
+                  "GGT_A750_PRESENT", "a750PresentCommand()",
+                  "GGT_A750_PRESENT_CLEAR", "a750PresentClearCommand()"):
         require(worker_body, token, "worker()")
     gmu_impl = (ROOT / "ios16" / "gpu" / "giulia_gpu_gmu_impl.h").read_text(encoding="utf-8")
     for token in ("int GiuliaGPU::cmdDbCommand()", "int GiuliaGPU::gmuProbeCommand()",
@@ -243,6 +248,8 @@ def g3_probe_wiring():
                   "int GiuliaGPU::a750UabiSmokeCommand()", "int GiuliaGPU::a750ComputeCommand()",
                   "int GiuliaGPU::a750Draw3dCommand()",
                   "int GiuliaGPU::a750TexCommand()",
+                  "int GiuliaGPU::a750PresentCommand()",
+                  "int GiuliaGPU::a750PresentClearCommand()",
                   "giulia_debug", "firmwarePowerState!=GGPH_PREPARED",
                   'ldr %w0, [%1]', 'str %w0, [%1]', 'ldr %0, [%1]', 'str %0, [%1]'):
         require(gmu_impl, token, "giulia_gpu_gmu_impl.h")

@@ -561,9 +561,27 @@ void AppleCLCD::startBacklight()
         GDPU_AA577_DBV_MIN_VISIBLE, GDPU_AA577_DBV_MAX, fBacklightDbv, fBacklightWorkerStarted ? 1u : 0u);
 }
 
+#ifdef GIULIA_SCREEN_FRAMEBUFFER_INC
+static void giulia_dpu_on_overlay_cleared(AppleCLCD *fb)
+{
+    if (!fb || !fb->fCaptureLock) return;
+    IOLockLock(fb->fCaptureLock);
+    if (fb->fComp != NULL) gcomp_invalidate_all(fb->fComp);
+    IOLockUnlock(fb->fCaptureLock);
+    if (fb->fLock) {
+        IOLockLock(fb->fLock);
+        fb->fDirty = true;
+        IOLockUnlock(fb->fLock);
+    }
+}
+#endif
+
 void AppleCLCD::startZeroCopy()
 {
     if (fDisplayPowerLock == NULL || fCaptureLock == NULL) return;
+#ifdef GIULIA_SCREEN_FRAMEBUFFER_INC
+    __atomic_store_n(&giulia_screen_overlay_clear_cb, giulia_dpu_on_overlay_cleared, __ATOMIC_RELEASE);
+#endif
     IOLockLock(fDisplayPowerLock);
     IOLockLock(fCaptureLock);
     gdpu_zero(&fDpuZc, (unsigned)sizeof(fDpuZc));
@@ -666,11 +684,24 @@ uintptr_t AppleCLCD::beginFrameTarget(unsigned *slotOut, bool *zeroCopyOut)
 /* Called with fCaptureLock held after presenting enabled layers into slot. */
 void AppleCLCD::flushFrame(unsigned slot, bool zeroCopy, bool drew)
 {
-    if (!zeroCopy) return;
-    if (!drew) {
-        gdpu_zc_abort_back_slot(&fDpuZc, slot);
+    if (!zeroCopy) {
+#ifdef GIULIA_SCREEN_FRAMEBUFFER_INC
+        giulia_screen_composite_overlay_locked(fPixels);
+#endif
         return;
     }
+    if (!drew) {
+        gdpu_zc_abort_back_slot(&fDpuZc, slot);
+#ifdef GIULIA_SCREEN_FRAMEBUFFER_INC
+        giulia_screen_composite_overlay_locked(fPixels);
+#endif
+        return;
+    }
+#ifdef GIULIA_SCREEN_FRAMEBUFFER_INC
+    if (slot < GDPU_ZC_SLOT_COUNT && fDpuSlotVa[slot] != 0) {
+        giulia_screen_composite_overlay_locked(fDpuSlotVa[slot]);
+    }
+#endif
     const struct gdpu_io dpu_io = { this, giulia_dpu_ensure_space, giulia_dpu_read,
         giulia_dpu_write, giulia_dpu_sleep_ms, giulia_dpu_now_us };
     const struct gdpu_flip_ops flip_ops = { &dpu_io, this, giulia_dpu_delay_us,
@@ -689,6 +720,9 @@ void AppleCLCD::flushFrame(unsigned slot, bool zeroCopy, bool drew)
             gcomp_invalidate_slot(fComp, 0u);
         }
         fPixels = fDpuSlotVa[0];
+#ifdef GIULIA_SCREEN_FRAMEBUFFER_INC
+        giulia_screen_composite_overlay_locked(fPixels);
+#endif
     } else if (fComp != NULL) {
         gcomp_invalidate_all(fComp);
     }

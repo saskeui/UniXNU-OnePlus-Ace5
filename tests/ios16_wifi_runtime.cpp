@@ -227,11 +227,10 @@ static void gw_qmp_stop(giulia_wifi_runtime *) {}
 #include "wifi_mapping_under_test.inc"
 #include "wifi_runtime_under_test.inc"
 static giulia_wifi_runtime *finishingWorker;
-static unsigned sleepCalls,tryLockSleeps,postRxTraceSleeps,ceSubTraceSleeps;
+static unsigned sleepCalls,tryLockSleeps,traceSleeps;
 static void IOSleep(unsigned milliseconds) {
     if(!finishingWorker && milliseconds==1){++tryLockSleeps;return;}
-    if(!finishingWorker && milliseconds==10){++ceSubTraceSleeps;return;}
-    if(!finishingWorker && milliseconds==15){++postRxTraceSleeps;return;}
+    if(!finishingWorker && milliseconds==5){++traceSleeps;return;}
     assert(milliseconds==5 && finishingWorker && finishingWorker->stopping);
     ++sleepCalls;finishingWorker->worker_running=0;
 }
@@ -583,25 +582,45 @@ static void terminal_scan_and_bss() {
     // Passive scan queued cleanly after clearing pending.
     r.scan_pending=0;assert(gw_terminal_queue_scan(&r,0)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0);
-    // Band-isolated passive scans partition the 22-channel list exactly (3/13/4/5).
-    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,5)==1);
+    // Band-isolated passive scans partition the 22-channel list exactly (3/13/4/5)
+    // and Wave 19A adds single-channel 5180, 11a-only 5 GHz modes, and chan_list_full.
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,8)==1);
     assert(gw_terminal_queue_scan_band(&r,0,1)==0);
-    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==3 &&
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.scan_request.frequency_count==3 &&
            r.scan_request.frequencies[0]==2412 && r.scan_request.frequencies[1]==2437 &&
            r.scan_request.frequencies[2]==2462);
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,2)==0);
-    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==13 &&
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.scan_request.frequency_count==13 &&
            r.scan_request.frequencies[0]==2412 && r.scan_request.frequencies[12]==2472);
     for(unsigned i=0;i<13;i++)assert(r.scan_request.frequencies[i]==(uint16_t)(2412u+i*5u));
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,3)==0);
-    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==4 &&
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.scan_request.frequency_count==4 &&
            r.scan_request.frequencies[0]==5180 && r.scan_request.frequencies[1]==5200 &&
            r.scan_request.frequencies[2]==5220 && r.scan_request.frequencies[3]==5240);
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,4)==0);
-    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==5 &&
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.scan_request.frequency_count==5 &&
            r.scan_request.frequencies[0]==5745 && r.scan_request.frequencies[1]==5765 &&
            r.scan_request.frequencies[2]==5785 && r.scan_request.frequencies[3]==5805 &&
            r.scan_request.frequencies[4]==5825);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,5)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.scan_request.frequency_count==1 && r.scan_request.frequencies[0]==5180);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,6)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==2u &&
+           r.scan_request.frequency_count==4 && r.scan_request.frequencies[0]==5180 &&
+           r.scan_request.frequencies[3]==5240);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,7)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==2u &&
+           r.scan_request.frequency_count==5 && r.scan_request.frequencies[0]==5745 &&
+           r.scan_request.frequencies[4]==5825);
+    r.scan_pending=0;r.scan_chan_list_req=0u;assert(gw_terminal_queue_chan_list_full(&r)==0);
+    assert(!r.scan_pending && r.scan_chan_list_req==1u);
+    r.scan_pending=1;assert(gw_terminal_queue_chan_list_full(&r)==2);
+    r.scan_pending=0;r.scan_chan_list_req=0u;
     assert(!f.lock.locked);
     // BSS snapshot handles empty, hidden, non-printable and >16 entries without holding lock or overflowing.
     gw_log_bss_snapshot(&r,"empty");assert(!f.lock.locked);
@@ -626,16 +645,25 @@ static void terminal_scan_and_bss() {
     assert(tryLockSleeps-priorSleeps==200u && f.lock.locked);
     IOLockUnlock(&f.lock);
     gw_notice(&r,0,0xa005);assert(r.scan_dump_pending==1 && r.scan_notice_pending==1);
-    // Immediate post-RX step and CE sub-step traces update scan_step, flush
-    // with IOSleep(15)/IOSleep(10), and share a strict 48-line cap.
-    r.post_rx_trace_active=0;r.post_rx_trace_lines=0;postRxTraceSleeps=0;ceSubTraceSleeps=0;
-    gw_post_rx_trace(&r,3u);gc_trace(&r,GWC_TRACE_READ_HP,2u,0u,1u,0u);
-    assert(r.scan_step==3u && !r.post_rx_trace_lines && !postRxTraceSleeps && !ceSubTraceSleeps);
+    // Immediate post-RX step, CE sub-step, and pre-parse WMI event traces
+    // update scan_step, skip empty READ_HP polls, flush with IOSleep(5),
+    // and share a strict 64-line cap.
+    r.post_rx_trace_active=0;r.post_rx_step_trace_active=0;r.post_rx_trace_lines=0;traceSleeps=0;
+    gw_post_rx_trace(&r,3u);gc_trace(&r,GWC_TRACE_READ_HP,2u,0u,1u,0u);gw_wmi_event_trace(&r,0x7001u,388u);
+    assert(r.scan_step==3u && !r.post_rx_trace_lines && !traceSleeps);
     r.post_rx_trace_active=1;
+    // Empty READ_HP (tail == head) and inactive step trace consume zero lines.
+    gw_post_rx_trace(&r,2u);gc_trace(&r,GWC_TRACE_READ_HP,2u,5u,5u,0u);
+    assert(r.scan_step==2u && !r.post_rx_trace_lines && !traceSleeps);
+    // Non-empty READ_HP, pre-parse WMI event trace, and active step trace log cleanly.
+    r.post_rx_step_trace_active=1;
     gw_post_rx_trace(&r,3u);
-    for(unsigned i=0;i<60;i++)gc_trace(&r,(i%7u)+1u,2u,i,0x7001u,388u);
-    assert(r.post_rx_trace_lines==48u && postRxTraceSleeps==1u && ceSubTraceSleeps==47u);
-    r.post_rx_trace_active=0;
+    gc_trace(&r,GWC_TRACE_READ_HP,2u,5u,6u,0u);
+    gw_wmi_event_trace(&r,0x7001u,388u);
+    assert(r.post_rx_trace_lines==3u && traceSleeps==3u);
+    for(unsigned i=0;i<80;i++)gc_trace(&r,(i%7u)+1u,2u,i,i+1u,388u);
+    assert(r.post_rx_trace_lines==64u && traceSleeps==64u);
+    r.post_rx_trace_active=0;r.post_rx_step_trace_active=0;
 }
 
 #include "ios16_wifi_network_runtime.inc"

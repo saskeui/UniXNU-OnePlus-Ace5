@@ -63,6 +63,7 @@ static std::atomic<unsigned> allocs{0},frees{0},inits{0},probes{0},polls{0},boot
 static bool allocFailure=false;
 static int initResult=GGOWN_OK,probeResult=GGOWN_OK,pollResult=GGOWN_IDLE,
     bootstrapResult=GGOWN_OK,statusResult=GGOWN_OK;
+extern "C" void giulia_screen_clear_overlay(void) {}
 static std::atomic<bool> blockProbe{false},probeEntered{false},allowProbeReturn{false};
 static std::atomic<uint64_t> ticks{123456789};
 static unsigned *delayLatch=nullptr;
@@ -139,6 +140,7 @@ public:
     int a750Draw3dCommand(){return 1;}
     int a750TexCommand(){return 1;}
     int a750PresentCommand(){return 1;}
+    int a750PresentClearCommand(){return 1;}
     int a750OfflineLocked(bool){return 0;}
     void a750WatchdogTick(){}
     /* HFI allocation glue compiled in the worker/stop methods: this fixture has

@@ -55,6 +55,7 @@ struct gww_state {
     unsigned hw_valid,pdev,pmac,fw_pdev,phy,num_phy,max_bssid_indicator,bands,tx_chain_mask,rx_chain_mask;
     struct gwreg_state regulatory;
     void *event_context;void (*event)(void *,unsigned,const uint8_t *,size_t);
+    void *event_trace_context;void (*event_trace)(void *,unsigned,size_t);
     void *service_context;
     int (*connect_services)(void *);
     int (*htc_control)(void *,const uint8_t *,size_t);
@@ -63,7 +64,7 @@ struct gww_state {
     int (*mem_alloc)(void *,size_t,uint64_t *,void **);
     void (*mem_clean)(void *,const void *,size_t);
     unsigned scan_events,last_scan_event,last_scan_reason,scan_event_mismatches;
-    unsigned chan_list_generation,chan_list_count,chan_list_active;
+    unsigned chan_list_generation,chan_list_count,chan_list_active,chan_list_5g_11a_only;
     unsigned scan_ev_log_count;
     struct gww_scan_ev_log scan_ev_log[GWW_SCAN_EV_LOG_MAX];
     unsigned mgmt_rx_log_count;
@@ -231,6 +232,7 @@ static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const 
 static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,const uint8_t *p,size_t n) {
     if(n<4)return gww_fail_at(s,GWW_FRAME,0,(unsigned)n,0,0,1);
     unsigned event=gwq_u32(p)&0xffffff;s->last_event=event;p+=4;n-=4;
+    if(s->event_trace)s->event_trace(s->event_trace_context,event,n);
     size_t z;const uint8_t *v;
     if(event==1) {
         v=gww_field(p,n,32,&z); /* WMI_SERVICE_READY_EVENT */
@@ -572,8 +574,9 @@ static inline int gww_send_scan_chan_list(struct gww_state *s,const struct gww_i
     for(unsigned i=0;i<count;i++) {
         unsigned freq=gww_scan_frequencies[i],power=0,gain=0;
         int tx_ok=gwreg_channel(&s->regulatory,freq,&power,&gain);
-        unsigned info=(freq<3000u?1u:0u)|(1u<<11)|(1u<<17); /* MODE_11G/11A + HT + HE */
-        if(freq>=3000u)info|=1u<<12; /* ALLOW_VHT on 5 GHz */
+        unsigned info=(freq<3000u?1u:0u);
+        if(freq<3000u)info|=(1u<<11)|(1u<<17); /* MODE_11G + HT + HE */
+        else if(!s->chan_list_5g_11a_only)info|=(1u<<11)|(1u<<12)|(1u<<17); /* MODE_11A + HT + VHT + HE */
         unsigned reg_pwr=0,ant_max=0;
         if(tx_ok) {
             active_count++;
@@ -597,6 +600,17 @@ static inline int gww_send_scan_chan_list(struct gww_state *s,const struct gww_i
     }
     int error=gww_send(s,io,s->endpoint,cmd,sizeof(cmd));
     if(!error){s->chan_list_generation=s->regulatory.generation;s->chan_list_count=count;s->chan_list_active=active_count;}
+    return error;
+}
+static inline int gww_set_scan_chan_list_mode(struct gww_state *s,const struct gww_io *io,unsigned mode_5g_11a_only) {
+    if(!s || !io || mode_5g_11a_only>1u)return GWW_ARGUMENT;
+    if(!s->fw_ready || !s->hw_valid || !s->regulatory.valid)return GWW_STATE;
+    if(s->error)return (int)s->error;
+    if(s->scanning)return GWW_BUSY;
+    unsigned prev=s->chan_list_5g_11a_only;
+    s->chan_list_5g_11a_only=mode_5g_11a_only;
+    int error=gww_send_scan_chan_list(s,io);
+    if(error)s->chan_list_5g_11a_only=prev;
     return error;
 }
 /* Request the configured country from firmware's OEM regulatory DB. A valid
@@ -692,6 +706,13 @@ static inline int gww_scan_begin(struct gww_state *s,const struct gww_io *io,con
     s->bss_count=0;for(unsigned i=0;i<GWW_BSS_MAX;i++)s->bss[i].ssid_len=0;
     s->scanning=1;s->scan_started=0;s->scan_deadline=io->now_ms(io->context)+20000;
     int e=gww_send(s,io,s->endpoint,cmd,off);if(e)gww_complete(s,io,(unsigned)e);return e;
+}
+static inline unsigned gww_scan_has_5g(const struct gww_scan_request *q) {
+    if(!q)return 0u;
+    if(!q->frequency_count)return 1u;
+    for(unsigned i=0;i<q->frequency_count && i<GWW_SCAN_FREQ_MAX;i++)
+        if(q->frequencies[i]>=3000u)return 1u;
+    return 0u;
 }
 static inline int gww_scan(struct gww_state *s,const struct gww_io *io) {
     struct gww_scan_request q;for(size_t i=0;i<sizeof(q);i++)((uint8_t *)&q)[i]=0;

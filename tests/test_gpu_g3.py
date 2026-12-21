@@ -115,6 +115,8 @@ struct PresentTileCall {
     std::vector<uint32_t> rgba;
 };
 static std::vector<PresentTileCall> g_present_calls;
+static std::vector<PresentTileCall> g_overlay_calls;
+static unsigned g_overlay_clear_calls = 0u;
 extern "C" int giulia_screen_present_rgba_tile(const uint32_t *rgba,
                                                unsigned src_w, unsigned src_h,
                                                unsigned dst_x, unsigned dst_y,
@@ -137,6 +139,36 @@ extern "C" int giulia_screen_present_rgba_tile(const uint32_t *rgba,
     call.rgba.assign(rgba, rgba + (size_t)src_w * src_h);
     g_present_calls.push_back(std::move(call));
     return 1;
+}
+extern "C" int giulia_screen_set_overlay_tile(const uint32_t *rgba,
+                                              unsigned src_w, unsigned src_h,
+                                              unsigned dst_x, unsigned dst_y,
+                                              unsigned scale,
+                                              unsigned border_px,
+                                              uint32_t border_bgra)
+{
+    if (!rgba || !src_w || !src_h || src_w > 64u || src_h > 64u ||
+        !scale || scale > 16u || border_px > 32u) return 0;
+    if (dst_x < border_px || dst_y < border_px) return 0;
+    if ((uint64_t)dst_x + (uint64_t)src_w * scale + border_px > 1264u ||
+        (uint64_t)dst_y + (uint64_t)src_h * scale + border_px > 2780u) return 0;
+    PresentTileCall call;
+    call.src_w = src_w;
+    call.src_h = src_h;
+    call.dst_x = dst_x;
+    call.dst_y = dst_y;
+    call.scale = scale;
+    call.border_px = border_px;
+    call.border_bgra = border_bgra;
+    call.rgba.assign(rgba, rgba + (size_t)src_w * src_h);
+    g_overlay_calls.push_back(call);
+    g_present_calls.push_back(std::move(call));
+    return 1;
+}
+extern "C" void giulia_screen_clear_overlay(void)
+{
+    g_overlay_calls.clear();
+    g_overlay_clear_calls++;
 }
 
 static void sync_aon_window()
@@ -1084,6 +1116,7 @@ struct GiuliaGPU : public IOService {
     int a750Draw3dCommand();
     int a750TexCommand();
     int a750PresentCommand();
+    int a750PresentClearCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     using IOService::newUserClient;
@@ -1925,11 +1958,16 @@ int main()
         g_sim_tex_samp_iova = 0u;
         g_sim_tex_const_iova = 0u;
         g_present_calls.clear();
+        g_overlay_calls.clear();
+        g_overlay_clear_calls = 0u;
         g_logs.clear();
         g_debug_bootarg = 0;
         assert(gpu.a750PresentCommand() == 1);
         assert(has_log("rejected reason=debug-bootarg-required"));
         assert(g_present_calls.empty());
+        assert(g_overlay_calls.empty());
+        assert(gpu.a750PresentClearCommand() == 1);
+        assert(g_overlay_clear_calls == 0u);
         g_debug_bootarg = 1;
         g_logs.clear();
         assert(gpu.a750PresentCommand() == 0);
@@ -1939,8 +1977,10 @@ int main()
         assert(has_log("grad_ok=1("));
         assert(has_log("opaque_ok=1(crc=0xd0d7eb36)"));
         assert(has_log("blend_ok=1(crc=0xeef18b7b)"));
-        assert(has_log("fb shown=4/4"));
+        assert(has_log("fb shown=4/4 overlay=1"));
         assert(has_log("GIULIA GPU A750 PRESENT: result=ok err=0 presented=1 fb_ok=1 acceleration=0"));
+        assert(g_overlay_calls.size() == 4u);
+        assert(g_overlay_clear_calls == 0u);
         assert(g_present_calls.size() == 4u);
         assert(g_present_calls[0].dst_x == 236u && g_present_calls[0].dst_y == 994u);
         assert(g_present_calls[1].dst_x == 644u && g_present_calls[1].dst_y == 994u);
@@ -1955,6 +1995,25 @@ int main()
         assert(g_present_calls[2].rgba[0] == GG_A750_D3D_BG_COLOR);
         assert(g_present_calls[3].rgba[0] == GG_A750_D3D_BG_COLOR);
         assert(g_present_calls[2].rgba[32u * 64u + 32u] != g_present_calls[3].rgba[32u * 64u + 32u]);
+        /* Explicit gpu.a750.present.clear disables the persistent overlay. */
+        g_logs.clear();
+        assert(gpu.a750PresentClearCommand() == 0);
+        assert(g_overlay_calls.empty());
+        assert(g_overlay_clear_calls == 1u);
+        assert(has_log("GIULIA GPU A750 PRESENT CLEAR: result=ok overlay=cleared"));
+        /* Manual gpu.a750.offline auto-clears the overlay even when already offline. */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        g_sim_tex_samp_iova = 0u;
+        g_sim_tex_const_iova = 0u;
+        assert(gpu.a750PresentCommand() == 0);
+        assert(g_overlay_calls.size() == 4u);
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(g_overlay_calls.empty());
+        assert(g_overlay_clear_calls == 2u);
 
         g_smoke_gpu = nullptr;
         IOLockFree(gpu.liveLock);
@@ -2188,6 +2247,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750Draw3dCommand', start_body)
         self.assertNotIn('a750TexCommand', start_body)
         self.assertNotIn('a750PresentCommand', start_body)
+        self.assertNotIn('a750PresentClearCommand', start_body)
 
 
 if __name__ == '__main__':

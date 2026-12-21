@@ -29,6 +29,13 @@ extern "C" int giulia_screen_present_rgba_tile(const uint32_t *rgba,
                                                unsigned scale,
                                                unsigned border_px,
                                                uint32_t border_bgra);
+extern "C" int giulia_screen_set_overlay_tile(const uint32_t *rgba,
+                                              unsigned src_w, unsigned src_h,
+                                              unsigned dst_x, unsigned dst_y,
+                                              unsigned scale,
+                                              unsigned border_px,
+                                              uint32_t border_bgra);
+extern "C" void giulia_screen_clear_overlay(void);
 #include "giulia_gpu_pack.h"
 #include "giulia_gpu_memory.h"
 #include "giulia_gpu_cache.h"
@@ -280,6 +287,7 @@ class GiuliaGPU : public IOService {
     int a750Draw3dCommand();
     int a750TexCommand();
     int a750PresentCommand();
+    int a750PresentClearCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
@@ -921,6 +929,7 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_A750_DRAW3D)self->a750Draw3dCommand();
         if(requests&GGT_A750_TEX)self->a750TexCommand();
         if(requests&GGT_A750_PRESENT)self->a750PresentCommand();
+        if(requests&GGT_A750_PRESENT_CLEAR)self->a750PresentClearCommand();
         if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();
@@ -991,6 +1000,7 @@ void GiuliaGPU::stop(IOService *provider)
         IOLog("GIULIA GPU HFI ALLOC: stop quarantine=%u allocations=%u published=%u retained_until_reboot=1\n",
             hfiPump.quarantined,hfiAllocPool.pool?hfiAllocPool.pool->count:0,hfiAllocPool.published);
     /* Quiesce any persistent live G5B hardware ring cleanly before stopping. */
+    giulia_screen_clear_overlay();
     if(liveLock) {
         IOLockLock(liveLock);
         (void)a750OfflineLocked(false);

@@ -5,7 +5,8 @@
 #include <stddef.h>
 #include "fixtures/ath12k_wifi_station_layout.h"
 #include "../ios16/wifi/giulia_wifi_wmi.h"
-struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,chan_list_sent,chan_list_active_chans,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
+struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,chan_list_sent,chan_list_active_chans,expect_5g_11a_only,event_trace_calls,last_trace_event,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;size_t last_trace_len;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
+static void mock_event_trace(void *v,unsigned ev,size_t len){struct fixture *f=v;f->event_trace_calls++;f->last_trace_event=ev;f->last_trace_len=len;}
 static int mock_alloc(void *v,size_t n,uint64_t *pa,void **va) {
     struct fixture *f=v;if(!n || n>sizeof(f->mem_pool)-f->mem_used)return 1;
     uint8_t *p=f->mem_pool+f->mem_used;memset(p,0xaa,n);
@@ -182,8 +183,10 @@ static int sendmsg(void *v,unsigned pipe,const void *data,size_t bytes){struct f
             unsigned freq=gwq_u32(ch+4);
             assert(freq==gww_scan_frequencies[i] && gwq_u32(ch+8)==freq && gwq_u32(ch+12)==0u);
             unsigned info=gwq_u32(ch+16);
-            assert((info&0x3fu)==(freq<3000u?1u:0u) && (info&(1u<<11)) && (info&(1u<<17)));
-            assert(((info&(1u<<12))!=0)==(freq>=3000u));
+            unsigned expected_ht_he=(freq<3000u || !f->expect_5g_11a_only)?((1u<<11)|(1u<<17)):0u;
+            unsigned expected_vht=(freq>=3000u && !f->expect_5g_11a_only)?(1u<<12):0u;
+            assert((info&0x3fu)==(freq<3000u?1u:0u));
+            assert((info&((1u<<11)|(1u<<12)|(1u<<17)))==(expected_ht_he|expected_vht));
             if(!(info&(1u<<7))){active++;assert(((gwq_u32(ch+20)>>16)&0xffu)==20u && ((gwq_u32(ch+24)>>8)&0xffu)==20u);}
             else assert(gwq_u32(ch+20)==0u && gwq_u32(ch+24)==0u);
         }
@@ -427,4 +430,42 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         assert(f->s.mgmt_rx_events==3&&f->s.mgmt_rx_beacons==3&&!f->s.mgmt_rx_drops);
         free(f);
     }
-    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391 beacons, received BSS parsing, completion, timeout and malformed packets passed");return 0;}
+    /* Wave 19A: gww_set_scan_chan_list_mode toggles 5 GHz MODE_11A-only safely,
+     * event_trace fires before parsing (even on malformed events), and
+     * gww_scan_has_5g detects default/5 GHz scan requests accurately. */
+    {
+        struct gww_scan_request sq={0};
+        assert(gww_scan_has_5g(NULL)==0u && gww_scan_has_5g(&sq)==1u);
+        sq.frequency_count=3;sq.frequencies[0]=2412;sq.frequencies[1]=2437;sq.frequencies[2]=2462;
+        assert(gww_scan_has_5g(&sq)==0u);
+        sq.frequency_count=1;sq.frequencies[0]=5180;
+        assert(gww_scan_has_5g(&sq)==1u);
+        sq.frequency_count=2;sq.frequencies[0]=2412;sq.frequencies[1]=5745;
+        assert(gww_scan_has_5g(&sq)==1u);
+        f=make();f->ready_credits=32;f->s.event_trace_context=f;f->s.event_trace=mock_event_trace;
+        assert(!gww_initialize(&f->s,&f->io,mac));assert(!gww_set_country_cn(&f->s,&f->io));
+        assert(f->event_trace_calls>0 && !f->s.chan_list_5g_11a_only);
+        assert(gww_set_scan_chan_list_mode(&f->s,&f->io,2u)==GWW_ARGUMENT);
+        f->expect_5g_11a_only=1;
+        unsigned prev_cl=f->chan_list_sent;
+        assert(!gww_set_scan_chan_list_mode(&f->s,&f->io,1u));
+        assert(f->chan_list_sent==prev_cl+1 && f->s.chan_list_5g_11a_only==1u);
+        /* Fail closed on transport error, refund HTC credits, and restore prior mode flag. */
+        unsigned prev_credits=f->s.credits;
+        f->fail=1;
+        assert(gww_set_scan_chan_list_mode(&f->s,&f->io,0u)==GWW_TRANSPORT && f->s.chan_list_5g_11a_only==1u);
+        assert(f->s.credits==prev_credits);
+        f->fail=0;f->s.error=0;
+        f->expect_5g_11a_only=0;
+        assert(!gww_set_scan_chan_list_mode(&f->s,&f->io,0u));
+        assert(f->chan_list_sent==prev_cl+2 && !f->s.chan_list_5g_11a_only);
+        assert(!gww_scan(&f->s,&f->io));
+        assert(gww_set_scan_chan_list_mode(&f->s,&f->io,1u)==GWW_BUSY && !f->s.chan_list_5g_11a_only);
+        /* event_trace fires BEFORE TLV parsing fails on malformed 0x3001. */
+        unsigned prev_ev=f->event_trace_calls;
+        uint8_t bad_ev[16]={0};gwq_w32(bad_ev,0x3001);gww_tlv(bad_ev+4,36,8);
+        assert(rx(f,1,bad_ev,16)==GWW_FRAME);
+        assert(f->event_trace_calls==prev_ev+1 && f->last_trace_event==0x3001 && f->last_trace_len==12u);
+        free(f);
+    }
+    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391 beacons, 11a-only chan_list toggle, pre-parse event_trace, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

@@ -1769,6 +1769,7 @@ int GiuliaGPU::a750OfflineCommand()
         IOLog("GIULIA GPU A750 OFFLINE: rejected reason=debug-bootarg-required\n");
         return 1;
     }
+    giulia_screen_clear_overlay();
     if(!liveLock)
         return 1;
     IOLockLock(liveLock);
@@ -1845,6 +1846,7 @@ void GiuliaGPU::a750WatchdogTick()
 {
     if(!liveLock || !liveState || !liveState->online)
         return;
+    bool faulted = false;
     IOLockLock(liveLock);
     if(liveState && liveState->online) {
         if(gg_a750_ring_capture_ao(&liveState->ringOps, &liveState->lastDiag) != 0) {
@@ -1852,6 +1854,7 @@ void GiuliaGPU::a750WatchdogTick()
             liveState->ring.hang_count++;
             gmuFaulted = true;
             hardwareReady = false;
+            faulted = true;
             IOLog("GIULIA GPU A750 WATCHDOG: fault gfsr=%#x cb0=%#x far=%#llx pwr=%#x fnc=%#x irq=%#x fw=%#x\n",
                   (unsigned)liveState->lastDiag.smmu_gfsr, (unsigned)liveState->lastDiag.cb0_fsr,
                   (unsigned long long)liveState->lastDiag.cb0_far,
@@ -1862,6 +1865,8 @@ void GiuliaGPU::a750WatchdogTick()
         }
     }
     IOLockUnlock(liveLock);
+    if(faulted)
+        giulia_screen_clear_overlay();
 }
 
 int GiuliaGPU::liveMapBo(IOBufferMemoryDescriptor *mem, uint64_t aligned_size, uint64_t iova,
@@ -3155,9 +3160,9 @@ int GiuliaGPU::a750TexCommand()
  * showcase. Executes all 4 real Adreno 750v2 hardware render passes inside
  * one persistent epoch (G7 flat 3D triangle, G7 Gouraud RGB 3D triangle,
  * G8 opaque textured quad, G8 Porter-Duff OVER blended quad), verifies each
- * output, and composites a 2x2 6x-upscaled card (804x804 px centered at
- * 230,988) onto the live 1264x2780 BGRA8888 panel framebuffer via
- * giulia_screen_present_rgba_tile(). Zero automatic boot calls. */
+ * output, and registers a persistent 2x2 6x-upscaled card (804x804 px centered
+ * at 230,988) onto the live 1264x2780 BGRA8888 panel framebuffer via
+ * giulia_screen_set_overlay_tile(). Zero automatic boot calls. */
 int GiuliaGPU::a750PresentCommand()
 {
     enum {
@@ -3395,11 +3400,11 @@ int GiuliaGPU::a750PresentCommand()
                     if(passOk) {
                         for(uint32_t i = 0u; i < GG_A750_D3D_PIXELS; ++i)
                             tileBuf[i] = rtWords[i];
-                        if(giulia_screen_present_rgba_tile(tileBuf,
-                                                           GG_A750_D3D_WIDTH, GG_A750_D3D_HEIGHT,
-                                                           tileX[pass], tileY[pass],
-                                                           PRESENT_SCALE, PRESENT_BORDER,
-                                                           PRESENT_BORDER_BGRA)) {
+                        if(giulia_screen_set_overlay_tile(tileBuf,
+                                                          GG_A750_D3D_WIDTH, GG_A750_D3D_HEIGHT,
+                                                          tileX[pass], tileY[pass],
+                                                          PRESENT_SCALE, PRESENT_BORDER,
+                                                          PRESENT_BORDER_BGRA)) {
                             shownCount++;
                         }
                     }
@@ -3429,24 +3434,54 @@ int GiuliaGPU::a750PresentCommand()
     if(tileBuf) IOFree(tileBuf, GG_A750_D3D_PIXELS * sizeof(uint32_t));
     if(ctx) IOFree(ctx, sizeof(*ctx));
 
-    if(!wasOnline && isLiveOnline())
-        (void)a750OfflineCommand();
-
     uint32_t allRendered = (flatOk && gradOk && opaqueOk && blendOk) ? 1u : 0u;
     uint32_t fbOk = (shownCount == 4u) ? 1u : 0u;
+    uint32_t presentOk = (rc == GGU_OK && allRendered && fbOk) ? 1u : 0u;
+    if(!presentOk)
+        giulia_screen_clear_overlay();
+
+    if(!wasOnline && isLiveOnline()) {
+        if(presentOk && liveLock) {
+            /* Tear down temporary GX/CB0 epoch while keeping the registered
+             * 2x2 showcase overlay active until gpu.a750.present.clear or
+             * manual gpu.a750.offline. */
+            IOLockLock(liveLock);
+            if(liveState && liveState->online)
+                (void)a750OfflineLocked(false);
+            IOLockUnlock(liveLock);
+        } else {
+            (void)a750OfflineCommand();
+        }
+    }
+
     IOLog("GIULIA GPU A750 PRESENT: layout=2x2 scale=%u border=%u card=%u,%u,804x804 tlb=%u\n",
           (unsigned)PRESENT_SCALE, (unsigned)PRESENT_BORDER,
           (unsigned)PRESENT_CARD_X0, (unsigned)PRESENT_CARD_Y0, (unsigned)tlbAfter);
     IOLog("GIULIA GPU A750 PRESENT: tiles flat_ok=%u(crc=%#x) grad_ok=%u(crc=%#x) opaque_ok=%u(crc=%#x) blend_ok=%u(crc=%#x)\n",
           (unsigned)flatOk, (unsigned)flatCrc, (unsigned)gradOk, (unsigned)gradCrc,
           (unsigned)opaqueOk, (unsigned)opaqueCrc, (unsigned)blendOk, (unsigned)blendCrc);
-    IOLog("GIULIA GPU A750 PRESENT: fb shown=%u/4 status smmu=%#x cb0=%#x far=%#llx irq=%#x kept_online=%u\n",
-          (unsigned)shownCount, (unsigned)smmuGfsr, (unsigned)cb0Fsr,
+    IOLog("GIULIA GPU A750 PRESENT: fb shown=%u/4 overlay=%u status smmu=%#x cb0=%#x far=%#llx irq=%#x kept_online=%u\n",
+          (unsigned)shownCount, (unsigned)presentOk, (unsigned)smmuGfsr, (unsigned)cb0Fsr,
           (unsigned long long)cb0Far, (unsigned)rbbmIrq,
           (unsigned)(wasOnline && isLiveOnline()));
     IOLog("GIULIA GPU A750 PRESENT: result=%s err=%d presented=%u fb_ok=%u acceleration=0\n",
-          (rc == GGU_OK && allRendered && fbOk) ? "ok" : "fail", rc,
+          presentOk ? "ok" : "fail", rc,
           (unsigned)allRendered, (unsigned)fbOk);
-    return (rc == GGU_OK && allRendered && fbOk) ? 0 : 1;
+    return presentOk ? 0 : 1;
+}
+
+/* Explicit opt-in COM7 command `gpu.a750.present.clear`: disables the
+ * persistent Milestone G9 OLED overlay and triggers a clean panel refresh. */
+int GiuliaGPU::a750PresentClearCommand()
+{
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 PRESENT CLEAR: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    giulia_screen_clear_overlay();
+    IOLog("GIULIA GPU A750 PRESENT CLEAR: result=ok overlay=cleared\n");
+    return 0;
 }
 #endif

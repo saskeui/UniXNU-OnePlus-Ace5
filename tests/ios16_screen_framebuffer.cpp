@@ -109,6 +109,63 @@ int main()
     assert(panel[(size_t)209 * GD_WIDTH + 109] == 0xff0000ffu);
     assert(panel[(size_t)211 * GD_WIDTH + 111] == 0xff0000ffu);
     assert(panel[(size_t)200 * GD_WIDTH + 103] == 0xff332211u);
-    puts("Screen framebuffer: native/downsampled real BGRA samples, RGB565 LE, exact bounds, present RGBA->BGRA tile, shared lock and provider lifetime passed");
+
+    /* Verify persistent overlay: 4 slots max, in-place update, persistence
+     * across SpringBoard swap overwrite (via composite_locked & capture_size),
+     * bounds checks, clear_overlay, and clear callback. */
+    static unsigned clear_cb_calls = 0;
+    giulia_screen_overlay_clear_cb = [](AppleCLCD *) { clear_cb_calls++; };
+    assert(!giulia_screen_set_overlay_tile(NULL, 4, 4, 10, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_set_overlay_tile(tile.data(), 65, 4, 10, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_set_overlay_tile(tile.data(), 4, 65, 10, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_set_overlay_tile(tile.data(), 4, 4, 1, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_set_overlay_tile(tile.data(), 4, 4, GD_WIDTH - 6, 10, 2, 2, 0xffffffffu));
+    std::vector<uint32_t> tile2(4u * 4u, 0xff00ff00u); /* green */
+    std::fill(panel.begin(), panel.end(), 0xff010203u);
+    assert(giulia_screen_set_overlay_tile(tile.data(), 4, 4, 100, 200, 3, 2, 0xffd8e2ecu));
+    assert(giulia_screen_set_overlay_tile(tile.data(), 4, 4, 200, 200, 3, 2, 0xffd8e2ecu));
+    assert(giulia_screen_set_overlay_tile(tile.data(), 4, 4, 100, 300, 3, 2, 0xffd8e2ecu));
+    assert(giulia_screen_set_overlay_tile(tile.data(), 4, 4, 200, 300, 3, 2, 0xffd8e2ecu));
+    /* 5th distinct slot rejected. */
+    assert(!giulia_screen_set_overlay_tile(tile.data(), 4, 4, 300, 300, 3, 2, 0xffd8e2ecu));
+    /* Updating an existing slot coordinate succeeds in place. */
+    assert(giulia_screen_set_overlay_tile(tile2.data(), 4, 4, 200, 200, 3, 2, 0xff112233u));
+    /* Simulate SpringBoard 120 Hz overwrite, then re-composite via lock helper. */
+    std::fill(panel.begin(), panel.end(), 0xff445566u);
+    IOLockLock(fb.fCaptureLock);
+    giulia_screen_composite_overlay_locked(fb.fPixels);
+    IOLockUnlock(fb.fCaptureLock);
+    assert(panel[(size_t)200 * GD_WIDTH + 100] == 0xffff0000u);
+    assert(panel[(size_t)198 * GD_WIDTH + 98] == 0xffd8e2ecu);
+    assert(panel[(size_t)200 * GD_WIDTH + 200] == 0xff00ff00u);
+    assert(panel[(size_t)198 * GD_WIDTH + 198] == 0xff112233u);
+    assert(panel[(size_t)300 * GD_WIDTH + 200] == 0xffff0000u);
+    assert(panel[(size_t)500 * GD_WIDTH + 500] == 0xff445566u);
+    /* Simulate overwrite again, then verify giulia_screen_capture_size sees overlay. */
+    std::fill(panel.begin(), panel.end(), 0xff000000u);
+    assert(giulia_screen_capture_size(native.data(), native_bytes, &width, &height, 2780));
+    {
+        size_t at = ((size_t)200 * GD_WIDTH + 100) * 2;
+        uint16_t px = (uint16_t)native[at] | (uint16_t)((uint16_t)native[at + 1] << 8);
+        assert(px == 0xf800u); /* pure red in RGB565 */
+        size_t at2 = ((size_t)200 * GD_WIDTH + 200) * 2;
+        uint16_t px2 = (uint16_t)native[at2] | (uint16_t)((uint16_t)native[at2 + 1] << 8);
+        assert(px2 == 0x07e0u); /* pure green in RGB565 */
+    }
+    /* Clear overlay: disables persistence and invokes clear callback once. */
+    giulia_screen_clear_overlay();
+    assert(clear_cb_calls == 1u);
+    assert(giulia_overlay_active_mask == 0u);
+    std::fill(panel.begin(), panel.end(), 0xff445566u);
+    IOLockLock(fb.fCaptureLock);
+    giulia_screen_composite_overlay_locked(fb.fPixels);
+    IOLockUnlock(fb.fCaptureLock);
+    assert(panel[(size_t)200 * GD_WIDTH + 100] == 0xff445566u);
+    /* Clearing again when already inactive does not re-fire callback. */
+    giulia_screen_clear_overlay();
+    assert(clear_cb_calls == 1u);
+    giulia_screen_overlay_clear_cb = NULL;
+    assert(!lock.held);
+    puts("Screen framebuffer: native/downsampled real BGRA samples, RGB565 LE, exact bounds, present RGBA->BGRA tile, persistent 4-slot overlay, shared lock and provider lifetime passed");
     return 0;
 }

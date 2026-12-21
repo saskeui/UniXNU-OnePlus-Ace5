@@ -1291,9 +1291,18 @@ static int giulia_vpu_live_smmu_clean(void *cookie, const void *va, size_t bytes
 #endif
 
 #if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+static void giulia_vpu_session_log_cb(void *cookie, const char *line)
+{
+    (void)cookie;
+    if (line && line[0]) {
+        IOLog("GIULIA VPU: %s\n", line);
+        IOSleep(15);
+    }
+}
+
 static void giulia_platform_vpu_run_impl(unsigned full_hfi)
 {
-    const char *mode = full_hfi ? "start" : "pas";
+    const char *mode = (full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas");
     struct GiuliaVpuFwView fw;
     struct givp_mem_policy pol;
     if (giulia_vpu_fw_find_and_verify(&fw, &pol) != 0 || !fw.valid_pack || !fw.pin_matched) {
@@ -1688,6 +1697,28 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                         platformVpuLastState.fw_image_version[0]
                             ? platformVpuLastState.fw_image_version : "-");
                     IOSleep(40);
+                    if (full_hfi == 2u) {
+                        struct givp_hfi_session_cfg scfg;
+                        struct givp_hfi_session_result sres;
+                        char sbuf[256];
+                        givp_memzero(&scfg, sizeof(scfg));
+                        givp_memzero(&sres, sizeof(sres));
+                        scfg.session_id = 1u;
+                        scfg.codec = GIVP_HFI_CODEC_DECODE_AVC;
+                        scfg.width = 320u;
+                        scfg.height = 240u;
+                        scfg.color_format = GIVP_HFI_COLOR_FMT_NV12;
+                        scfg.set_props = 1u;
+                        scfg.open_polls = 2000u;
+                        scfg.close_polls = 2000u;
+                        (void)givp_hfi_session_probe_h264(&vpuOps, &ring,
+                            &platformVpuLastState, &scfg, 0u,
+                            giulia_vpu_session_log_cb, NULL, &sres);
+                        sbuf[0] = '\0';
+                        (void)giulia_iris_vpu_format_session_result(&sres, sbuf, sizeof(sbuf));
+                        IOLog("GIULIA VPU: %s\n", sbuf);
+                        IOSleep(40);
+                    }
                     pcRc = givp_hfi_sys_pc_prep(&vpuOps, &ring, &platformVpuLastState, 100u);
                     IOLog("GIULIA VPU: step=pc_prep_done rc=%d\n", pcRc);
                     IOSleep(40);
@@ -1838,7 +1869,7 @@ static void giulia_platform_vpu_worker(void *arg, wait_result_t)
 
 static void giulia_platform_vpu_launch(unsigned full_hfi)
 {
-    const char *mode = full_hfi ? "start" : "pas";
+    const char *mode = (full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas");
     if (!giulia_platform_media_probe_opted_in()) {
         IOLog("GIULIA VPU: %s disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n", mode);
         return;
@@ -1876,11 +1907,12 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     int is_vpu_status = !strcmp(cmd, "platform.vpu.status");
     int is_vpu_pas = !strcmp(cmd, "platform.vpu.pas");
     int is_vpu_start = !strcmp(cmd, "platform.vpu.start");
+    int is_vpu_h264 = !strcmp(cmd, "platform.vpu.h264");
     int is_cam = !strcmp(cmd, "platform.cam.probe");
     if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu &&
-        !is_vpu_status && !is_vpu_pas && !is_vpu_start && !is_cam) {
+        !is_vpu_status && !is_vpu_pas && !is_vpu_start && !is_vpu_h264 && !is_cam) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.cam.probe writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.cam.probe writes=0\n");
             return 1;
         }
         return 0;
@@ -1905,6 +1937,8 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         giulia_platform_vpu_launch(0u);
     } else if (is_vpu_start) {
         giulia_platform_vpu_launch(1u);
+    } else if (is_vpu_h264) {
+        giulia_platform_vpu_launch(2u);
     } else {
         giulia_platform_cam_probe_run();
     }
