@@ -34,6 +34,11 @@ with tempfile.TemporaryDirectory() as folder:
     assert 'ghap_command(cmd)' in source
     assert 'gbt_command(cmd)' in source
     assert 'bt.status bt.probe' in source
+    assert 'bt.cdev.enable bt.cdev.status bt.cdev.disable' in source
+    assert 'static const struct cdevsw gbt_cdev_sw' in source
+    assert 'devfs_remove(node)' in source
+    assert '"cu.bluetooth"' in source
+    assert 'gbt_cdev_xnu_select' in source
     assert 'gtusb_pace_step(&pace,' in source
     assert '#define TX_SIZE 16384' in source
     assert '#define RX_SIZE 4096' in source

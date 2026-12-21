@@ -86,6 +86,29 @@ int main()
     fb.fRowBytes -= 4;
     assert(!giulia_screen_capture(frame.data(), frame_bytes, &width, &height));
     assert(width == 0 && height == 0 && lock.locks == 3 && lock.unlocks == 3 && !lock.held);
-    puts("Screen framebuffer: native/downsampled real BGRA samples, RGB565 LE, exact bounds, shared lock and provider lifetime passed");
+    fb.fRowBytes += 4;
+    /* Verify giulia_screen_present_rgba_tile bounds, RGBA->BGRA swap, scaling, border & lock. */
+    std::vector<uint32_t> tile(4u * 4u, 0xff112233u); /* R=0x33, G=0x22, B=0x11, A=0xff */
+    tile[0] = 0xff0000ffu; /* R=0xff, G=0x00, B=0x00 -> BGRA 0xffff0000 */
+    tile[15] = 0xffff0000u; /* R=0x00, G=0x00, B=0xff -> BGRA 0xff0000ff */
+    assert(!giulia_screen_present_rgba_tile(NULL, 4, 4, 10, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_present_rgba_tile(tile.data(), 0, 4, 10, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_present_rgba_tile(tile.data(), 4, 4, 1, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_present_rgba_tile(tile.data(), 4, 4, GD_WIDTH - 6, 10, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_present_rgba_tile(tile.data(), 4, 4, 10, GD_HEIGHT - 6, 2, 2, 0xffffffffu));
+    assert(!giulia_screen_present_rgba_tile(tile.data(), 4, 4, 10, 10, 17, 2, 0xffffffffu));
+    assert(lock.locks == 3 && lock.unlocks == 3);
+    std::fill(panel.begin(), panel.end(), 0xaa000000u);
+    assert(giulia_screen_present_rgba_tile(tile.data(), 4, 4, 100, 200, 3, 2, 0xffd8e2ecu));
+    assert(lock.locks == 4 && lock.unlocks == 4 && !lock.held);
+    assert(panel[(size_t)198 * GD_WIDTH + 98] == 0xffd8e2ecu);
+    assert(panel[(size_t)213 * GD_WIDTH + 113] == 0xffd8e2ecu);
+    assert(panel[(size_t)197 * GD_WIDTH + 98] == 0xaa000000u);
+    assert(panel[(size_t)200 * GD_WIDTH + 100] == 0xffff0000u);
+    assert(panel[(size_t)202 * GD_WIDTH + 102] == 0xffff0000u);
+    assert(panel[(size_t)209 * GD_WIDTH + 109] == 0xff0000ffu);
+    assert(panel[(size_t)211 * GD_WIDTH + 111] == 0xff0000ffu);
+    assert(panel[(size_t)200 * GD_WIDTH + 103] == 0xff332211u);
+    puts("Screen framebuffer: native/downsampled real BGRA samples, RGB565 LE, exact bounds, present RGBA->BGRA tile, shared lock and provider lifetime passed");
     return 0;
 }

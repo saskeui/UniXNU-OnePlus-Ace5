@@ -19,7 +19,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
                    'wifi.start','wifi.status','wifi.scan','wifi.scan_passive','wifi.bss','reboot.fastboot','reboot.status',
                    'haptics.status',
-                   'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.stop',
+                   'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.cdev.enable','bt.cdev.status','bt.cdev.disable','bt.stop',
                    'gpu.status','gpu.observe',
                    'keys.status','power.status','battery.status','idle.status','idle.ret.probe',
                    'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe','platform.vpu.status','platform.vpu.pas','platform.vpu.start','platform.cam.probe',
@@ -102,6 +102,9 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   bt.ext_scan             opt-in 2s BLE 5.4 Extended Advertising passive scan (1M+Coded; requires giulia_debug=1 giulia_bt>=2)
   bt.inquiry              opt-in Classic BR/EDR Mode-2 EIR inquiry (requires giulia_debug=1 giulia_bt>=2)
   bt.shim_test            opt-in 9-step iOS 16 bluetoothd Broadcom->WCN7850 H4 shim live selftest (giulia_debug=1 giulia_bt>=2)
+  bt.cdev.enable          opt-in /dev/cu.bluetooth exclusive H4 cdevsw bridge + RX pump (after bt.start; giulia_debug=1 giulia_bt>=2)
+  bt.cdev.status          read-only /dev/cu.bluetooth cdevsw state, RX pump & shim counters (no writes)
+  bt.cdev.disable         opt-in drain/stop RX pump & remove /dev/cu.bluetooth (giulia_debug=1 giulia_bt>=2)
   bt.stop                 opt-in clean WCN7850 quiesce & BT_EN/pinmux/GCC restore (requires giulia_debug=1 giulia_bt>=2)
   screen.start            live screen with mouse/keyboard controls in browser
   screen.stop             stop screen transfer (logs and commands continue)
@@ -424,7 +427,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

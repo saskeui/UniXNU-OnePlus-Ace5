@@ -24,8 +24,14 @@
  *   - bt.shim_test: double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
  *     runs the 9-step iOS 16 bluetoothd/BlueTool Broadcom-to-WCN7850 H4 translation shim proof
  *     (0xFC2E/FC18/FC27/FC79/FC01 synthetic + live 0x0C03/1001/1009/2003 via IBS).
+ *   - bt.cdev.enable: double opt-in (requires giulia_debug=1 AND giulia_bt>=2 and active bt.start);
+ *     registers exclusive root-only /dev/cu.bluetooth (cdevsw + devfs 0600) backed by giulia_bt_cdev.h
+ *     and starts a bounded RX pump thread feeding WCN7850 UART bytes through QCA IBS stripping.
+ *   - bt.cdev.status: read-only /dev/cu.bluetooth state, pump counters, and shim telemetry (writes=0).
+ *   - bt.cdev.disable: double opt-in (requires giulia_debug=1 AND giulia_bt>=2); drains waiters,
+ *     stops RX pump thread, removes /dev/cu.bluetooth, and detaches cdevsw cleanly (or on last close).
  *   - bt.stop:      double opt-in (requires giulia_debug=1 AND giulia_bt>=2); cleanly quiesces
- *     WCN7850/GENI and restores BT_EN, GPIO 24..27 pinmux, and GCC SE6 vote/RCG2.
+ *     /dev/cu.bluetooth (if active), WCN7850/GENI, and restores BT_EN, GPIO 24..27 pinmux, and GCC SE6.
  *
  * All ARM64 MMIO uses strict non-writeback ldr/str inline asm for Gunyah EL2 ESR.ISV=1.
  */
@@ -33,6 +39,7 @@
 /* GIULIA_BT_UART_CORE is embedded here by the profile generator. */
 /* GIULIA_BT_HCI_CORE is embedded here by the profile generator. */
 /* GIULIA_BT_H4_SHIM_CORE is embedded here by the profile generator. */
+/* GIULIA_BT_CDEV_CORE is embedded here by the profile generator. */
 
 extern unsigned long gVirtBase;
 extern const uint8_t gbt_mh_execute_header[] __asm("__mh_execute_header");
@@ -595,9 +602,537 @@ static __attribute__((noinline)) void gbt_run_shim_test(void)
 #endif
 }
 
+#ifdef GIULIA_BT_CDEV_H
+#include <sys/param.h>
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
+#include <sys/select.h>
+#include <sys/ioctl.h>
+#include <sys/termios.h>
+
+/* Exclusive /dev/cu.bluetooth XNU cdevsw bridge (sleeping mutex; never spinlock).
+ * Lock order: gbt_cdev_mtx protects gbt_cdev_rt, gbt_cdev_xnu, gbt_rt.uart, and
+ * gbt_rt.ibs while cdev is active. Never hold gbt_cdev_mtx across uiomove(),
+ * devfs_make_node(), devfs_remove(), cdevsw_add(), cdevsw_remove(), wakeup(),
+ * selwakeup(), selthreadclear(), or printf(). */
+static LCK_GRP_DECLARE(gbt_cdev_grp, "giulia_bt_cdev");
+static LCK_MTX_DECLARE(gbt_cdev_mtx, &gbt_cdev_grp);
+static struct selinfo  gbt_cdev_sel;
+static struct gbt_cdev gbt_cdev_rt;
+static struct {
+    void    *node;
+    int      major;
+    unsigned registered;
+    unsigned remove_pending;
+    unsigned pump_running;
+    unsigned pump_stop;
+    uint32_t pump_polls;
+    uint32_t pump_rx_bytes;
+    uint32_t pump_errors;
+} gbt_cdev_xnu = { .major = -1 };
+
+static int gbt_cdev_xnu_errno(int rc)
+{
+    if (rc == GBT_CDEV_OK)        return 0;
+    if (rc == GBT_CDEV_EINVAL)    return EINVAL;
+    if (rc == GBT_CDEV_EBUSY)     return EBUSY;
+    if (rc == GBT_CDEV_EAGAIN)    return EAGAIN;
+    if (rc == GBT_CDEV_EBADF)     return EBADF;
+    if (rc == GBT_CDEV_ENODEV)    return ENODEV;
+    if (rc == GBT_CDEV_ETIMEDOUT) return ETIMEDOUT;
+    if (rc == GBT_CDEV_EPROTO)    return EPROTO;
+    if (rc == GBT_CDEV_ENOSPC)    return ENOSPC;
+    if (rc == GBT_CDEV_ENOTTY)    return ENOTTY;
+    return EIO;
+}
+
+static uint32_t gbt_cdev_u64_to_u32_clamp(uint64_t v)
+{
+    return v > 0xffffffffULL ? 0xffffffffu : (uint32_t)v;
+}
+
+static unsigned gbt_cdev_is_active(void)
+{
+    unsigned active;
+    lck_mtx_lock(&gbt_cdev_mtx);
+    active = (gbt_cdev_xnu.registered || gbt_cdev_xnu.pump_running ||
+              gbt_cdev_xnu.remove_pending) ? 1u : 0u;
+    lck_mtx_unlock(&gbt_cdev_mtx);
+    return active;
+}
+
+static int gbt_cdev_xnu_open(dev_t dev, int flags, int devtype, struct proc *p);
+static int gbt_cdev_xnu_close(dev_t dev, int flags, int devtype, struct proc *p);
+static int gbt_cdev_xnu_read(dev_t dev, struct uio *io, int ioflag);
+static int gbt_cdev_xnu_write(dev_t dev, struct uio *io, int ioflag);
+static int gbt_cdev_xnu_ioctl(dev_t dev, u_long cmd, caddr_t data, int flags, struct proc *p);
+static int gbt_cdev_xnu_select(dev_t dev, int which, void *wql, struct proc *p);
+
+static const struct cdevsw gbt_cdev_sw = {
+    .d_open = gbt_cdev_xnu_open,
+    .d_close = gbt_cdev_xnu_close,
+    .d_read = gbt_cdev_xnu_read,
+    .d_write = gbt_cdev_xnu_write,
+    .d_ioctl = gbt_cdev_xnu_ioctl,
+    .d_stop = eno_stop,
+    .d_reset = eno_reset,
+    .d_select = gbt_cdev_xnu_select,
+    .d_mmap = eno_mmap,
+    .d_strategy = eno_strat,
+    .d_reserved_1 = eno_getc,
+    .d_reserved_2 = eno_putc,
+    .d_type = 0,
+};
+
+static int gbt_cdev_xnu_open(dev_t dev, int flags, int devtype, struct proc *p)
+{
+    (void)dev; (void)devtype; (void)p;
+    if (!gs_enabled() || gbt_optin_level() < 2 ||
+        kauth_cred_getuid(kauth_cred_get()) != 0)
+        return EPERM;
+
+    uint32_t gflags = (uint32_t)GBT_CDEV_O_RDONLY;
+    if ((flags & (FREAD | FWRITE)) == (FREAD | FWRITE))
+        gflags = (uint32_t)GBT_CDEV_O_RDWR;
+    else if (flags & FWRITE)
+        gflags = (uint32_t)GBT_CDEV_O_WRONLY;
+    if (flags & O_NONBLOCK)
+        gflags |= (uint32_t)GBT_CDEV_O_NONBLOCK;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    int rc;
+    if (!gbt_cdev_xnu.registered || gbt_cdev_xnu.remove_pending)
+        rc = GBT_CDEV_ENODEV;
+    else
+        rc = gbt_cdev_open(&gbt_cdev_rt, gflags);
+    lck_mtx_unlock(&gbt_cdev_mtx);
+    return gbt_cdev_xnu_errno(rc);
+}
+
+static int gbt_cdev_xnu_close(dev_t dev, int flags, int devtype, struct proc *p)
+{
+    (void)dev; (void)flags; (void)devtype; (void)p;
+    int rm_major = -1;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    int rc = gbt_cdev_close(&gbt_cdev_rt);
+    if (gbt_cdev_xnu.remove_pending && gbt_cdev_xnu.major >= 0) {
+        rm_major = gbt_cdev_xnu.major;
+        gbt_cdev_xnu.major = -1;
+        gbt_cdev_xnu.registered = 0u;
+        gbt_cdev_xnu.remove_pending = 0u;
+    }
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    wakeup(&gbt_cdev_rt.shim.ring_tail);
+    selwakeup(&gbt_cdev_sel);
+    if (rm_major >= 0) {
+        selthreadclear(&gbt_cdev_sel);
+        (void)cdevsw_remove(rm_major, &gbt_cdev_sw);
+    }
+    return gbt_cdev_xnu_errno(rc);
+}
+
+static int gbt_cdev_xnu_read(dev_t dev, struct uio *io, int ioflag)
+{
+    (void)dev;
+    user_ssize_t resid = uio_resid(io);
+    if (resid <= 0) return 0;
+
+    uint8_t kbuf[GBT_CDEV_MAX_WRITE_CHUNK];
+    size_t want = (resid < (user_ssize_t)sizeof(kbuf)) ? (size_t)resid : sizeof(kbuf);
+    size_t got = 0u;
+    int rc = GBT_CDEV_OK;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    for (;;) {
+        rc = gbt_cdev_read(&gbt_cdev_rt, kbuf, want, &got);
+        if (rc != GBT_CDEV_EAGAIN) break;
+        if ((ioflag & IO_NDELAY) || gbt_cdev_rt.nonblock) break;
+        int werr = msleep(&gbt_cdev_rt.shim.ring_tail, &gbt_cdev_mtx,
+                          PZERO | PCATCH, "gbt_rx", NULL);
+        if (werr != 0) {
+            lck_mtx_unlock(&gbt_cdev_mtx);
+            return werr;
+        }
+    }
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    if (rc != GBT_CDEV_OK) return gbt_cdev_xnu_errno(rc);
+    if (got == 0u) return 0;
+    return uiomove((caddr_t)kbuf, (int)got, io);
+}
+
+static int gbt_cdev_xnu_write(dev_t dev, struct uio *io, int ioflag)
+{
+    (void)dev; (void)ioflag;
+    user_ssize_t resid = uio_resid(io);
+    if (resid <= 0) return 0;
+
+    uint8_t kbuf[GBT_CDEV_MAX_WRITE_CHUNK];
+    size_t chunk = (resid < (user_ssize_t)sizeof(kbuf)) ? (size_t)resid : sizeof(kbuf);
+    int uerr = uiomove((caddr_t)kbuf, (int)chunk, io);
+    if (uerr != 0) return uerr;
+
+    size_t written = 0u;
+    lck_mtx_lock(&gbt_cdev_mtx);
+    uint32_t before_wake = gbt_cdev_rt.stats.rx_wakeups;
+    int rc = gbt_cdev_write(&gbt_cdev_rt, &gbt_hci_ops, kbuf, chunk, &written);
+    uint32_t wake_delta = gbt_cdev_rt.stats.rx_wakeups - before_wake;
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    if (wake_delta > 0u) {
+        wakeup(&gbt_cdev_rt.shim.ring_tail);
+        selwakeup(&gbt_cdev_sel);
+    }
+    return gbt_cdev_xnu_errno(rc);
+}
+
+static int gbt_cdev_xnu_ioctl(dev_t dev, u_long cmd, caddr_t data, int flags, struct proc *p)
+{
+    (void)dev; (void)flags; (void)p;
+    int rc = GBT_CDEV_OK;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    if (cmd == TIOCGETA) {
+        if (!data) {
+            rc = GBT_CDEV_EINVAL;
+        } else {
+            struct gbt_cdev_termios gt;
+            rc = gbt_cdev_ioctl(&gbt_cdev_rt, (uint32_t)GBT_CDEV_IOC_TIOCGETA, &gt);
+            if (rc == GBT_CDEV_OK) {
+                struct termios *t = (struct termios *)data;
+                gbt_hci_zero(t, sizeof(*t));
+                t->c_iflag = (tcflag_t)gt.c_iflag;
+                t->c_oflag = (tcflag_t)gt.c_oflag;
+                t->c_cflag = (tcflag_t)gt.c_cflag;
+                t->c_lflag = (tcflag_t)gt.c_lflag;
+                for (unsigned i = 0u; i < (unsigned)NCCS && i < (unsigned)GBT_CDEV_CC_LEN; i++)
+                    t->c_cc[i] = (cc_t)gt.c_cc[i];
+                t->c_ispeed = (speed_t)gt.c_ispeed;
+                t->c_ospeed = (speed_t)gt.c_ospeed;
+            }
+        }
+    } else if (cmd == TIOCSETA || cmd == TIOCSETAW || cmd == TIOCSETAF) {
+        if (!data) {
+            rc = GBT_CDEV_EINVAL;
+        } else {
+            const struct termios *t = (const struct termios *)data;
+            struct gbt_cdev_termios gt;
+            gbt_hci_zero(&gt, sizeof(gt));
+            gt.c_iflag = gbt_cdev_u64_to_u32_clamp((uint64_t)t->c_iflag);
+            gt.c_oflag = gbt_cdev_u64_to_u32_clamp((uint64_t)t->c_oflag);
+            gt.c_cflag = gbt_cdev_u64_to_u32_clamp((uint64_t)t->c_cflag);
+            gt.c_lflag = gbt_cdev_u64_to_u32_clamp((uint64_t)t->c_lflag);
+            for (unsigned i = 0u; i < (unsigned)NCCS && i < (unsigned)GBT_CDEV_CC_LEN; i++)
+                gt.c_cc[i] = (uint8_t)t->c_cc[i];
+            gt.c_ispeed = gbt_cdev_u64_to_u32_clamp((uint64_t)t->c_ispeed);
+            gt.c_ospeed = gbt_cdev_u64_to_u32_clamp((uint64_t)t->c_ospeed);
+            uint32_t gcmd = (cmd == TIOCSETA)  ? (uint32_t)GBT_CDEV_IOC_TIOCSETA :
+                            (cmd == TIOCSETAW) ? (uint32_t)GBT_CDEV_IOC_TIOCSETAW :
+                                                 (uint32_t)GBT_CDEV_IOC_TIOCSETAF;
+            rc = gbt_cdev_ioctl(&gbt_cdev_rt, gcmd, &gt);
+        }
+    } else if (cmd == TIOCFLUSH) {
+        int farg = data ? *(const int *)data : 0;
+        uint32_t dir = 0u;
+        if (farg & FREAD)  dir |= (uint32_t)GBT_CDEV_FREAD;
+        if (farg & FWRITE) dir |= (uint32_t)GBT_CDEV_FWRITE;
+        rc = gbt_cdev_ioctl(&gbt_cdev_rt, (uint32_t)GBT_CDEV_IOC_TIOCFLUSH, &dir);
+    } else if (cmd == FIONREAD) {
+        if (!data) {
+            rc = GBT_CDEV_EINVAL;
+        } else {
+            uint32_t avail = 0u;
+            rc = gbt_cdev_ioctl(&gbt_cdev_rt, (uint32_t)GBT_CDEV_IOC_FIONREAD, &avail);
+            if (rc == GBT_CDEV_OK)
+                *(int *)data = (int)avail;
+        }
+    } else if (cmd == FIONBIO) {
+        if (!data)
+            rc = GBT_CDEV_EINVAL;
+        else if (gbt_cdev_rt.state == (uint32_t)GBT_CDEV_CLOSED)
+            rc = GBT_CDEV_EBADF;
+        else
+            gbt_cdev_rt.nonblock = (*(const int *)data) ? 1u : 0u;
+    } else if (cmd == TIOCEXCL) {
+        /* Already strictly single-opener exclusive. */
+        rc = (gbt_cdev_rt.state == (uint32_t)GBT_CDEV_CLOSED) ? GBT_CDEV_EBADF : GBT_CDEV_OK;
+    } else {
+        rc = GBT_CDEV_ENOTTY;
+    }
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    return gbt_cdev_xnu_errno(rc);
+}
+
+static int gbt_cdev_xnu_select(dev_t dev, int which, void *wql, struct proc *p)
+{
+    (void)dev;
+    int ready = 0;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    uint32_t mask = gbt_cdev_poll_mask(&gbt_cdev_rt);
+    if (which == FREAD) {
+        if (mask & (uint32_t)(GBT_CDEV_POLLIN | GBT_CDEV_POLLERR | GBT_CDEV_POLLHUP))
+            ready = 1;
+        else
+            selrecord(p, &gbt_cdev_sel, wql);
+    } else if (which == FWRITE) {
+        if (mask & (uint32_t)(GBT_CDEV_POLLOUT | GBT_CDEV_POLLERR | GBT_CDEV_POLLHUP))
+            ready = 1;
+        else
+            selrecord(p, &gbt_cdev_sel, wql);
+    } else if (mask & (uint32_t)(GBT_CDEV_POLLERR | GBT_CDEV_POLLHUP)) {
+        ready = 1;
+    }
+    lck_mtx_unlock(&gbt_cdev_mtx);
+    return ready;
+}
+
+static void gbt_cdev_pump_thread(void *unused, wait_result_t wait)
+{
+    (void)unused; (void)wait;
+    uint8_t buf[128];
+
+    while (!__atomic_load_n(&gbt_cdev_xnu.pump_stop, __ATOMIC_ACQUIRE)) {
+        unsigned stopped = 0u;
+        for (unsigned burst = 0u; burst < 16u; burst++) {
+            size_t got = 0u;
+            uint32_t wake_delta = 0u;
+
+            lck_mtx_lock(&gbt_cdev_mtx);
+            if (!gbt_rt.running || !gbt_rt.uart.initialized || !gbt_cdev_rt.link_ready) {
+                stopped = 1u;
+                lck_mtx_unlock(&gbt_cdev_mtx);
+                break;
+            }
+            int perr = gbt_uart_rx_poll(&gbt_uart_probe_ops, &gbt_rt.uart,
+                                        buf, sizeof(buf), &got);
+            gbt_cdev_xnu.pump_polls++;
+            if (perr != GBT_UART_OK)
+                gbt_cdev_xnu.pump_errors++;
+            if (got > 0u) {
+                uint32_t before_wake = gbt_cdev_rt.stats.rx_wakeups;
+                gbt_cdev_xnu.pump_rx_bytes += (uint32_t)got;
+                (void)gbt_cdev_rx_feed(&gbt_cdev_rt, &gbt_hci_ops, buf, got);
+                wake_delta = gbt_cdev_rt.stats.rx_wakeups - before_wake;
+            }
+            lck_mtx_unlock(&gbt_cdev_mtx);
+
+            if (wake_delta > 0u) {
+                wakeup(&gbt_cdev_rt.shim.ring_tail);
+                selwakeup(&gbt_cdev_sel);
+            }
+            if (got < sizeof(buf)) break;
+        }
+        if (stopped) break;
+        if (!__atomic_load_n(&gbt_cdev_xnu.pump_stop, __ATOMIC_ACQUIRE)) {
+            uint64_t deadline;
+            clock_interval_to_deadline(2u, NSEC_PER_MSEC, &deadline);
+            assert_wait_deadline((event_t)&gbt_cdev_xnu.pump_stop, THREAD_UNINT, deadline);
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
+
+    __atomic_store_n(&gbt_cdev_xnu.pump_running, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+
+static void gbt_cdev_log_status(void)
+{
+    struct gbt_cdev_stats st;
+    int major;
+    unsigned reg, rem, pump, state, link_ready, nonblock;
+    uint32_t polls, rx_b, errs, rx_avail;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    gbt_cdev_get_stats(&gbt_cdev_rt, &st);
+    major = gbt_cdev_xnu.major;
+    reg = gbt_cdev_xnu.registered;
+    rem = gbt_cdev_xnu.remove_pending;
+    pump = gbt_cdev_xnu.pump_running;
+    polls = gbt_cdev_xnu.pump_polls;
+    rx_b = gbt_cdev_xnu.pump_rx_bytes;
+    errs = gbt_cdev_xnu.pump_errors;
+    state = gbt_cdev_rt.state;
+    link_ready = gbt_cdev_rt.link_ready;
+    nonblock = gbt_cdev_rt.nonblock;
+    rx_avail = gbt_h4_shim_rx_available(&gbt_cdev_rt.shim);
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    printf("GIULIA BT: cdev_status path=/dev/cu.bluetooth reg=%u major=%d rem_pend=%u state=%u link=%u nb=%u pump=%u baud=%u rx_avail=%u opens=%u closes=%u ebusy=%u tx=%u rx=%u wake=%u flush=%u io_err=%u ovf=%u tx_rst=%u termios=%u\n",
+        reg, major, rem, state, link_ready, nonblock, pump, st.hw_baud_locked,
+        rx_avail, st.opens, st.closes, st.ebusy_rejects, st.tx_bytes, st.rx_bytes,
+        st.rx_wakeups, st.flushes, st.io_errors, st.rx_ring_overflows,
+        st.tx_partial_resets, st.termios_sets);
+    printf("GIULIA BT: cdev_pump polls=%u uart_rx=%u errs=%u vendor_syn=%u fwd_cmd=%u fwd_rst=%u evt=%u ibs_strip=%u bd_rw=%u\n",
+        polls, rx_b, errs, st.shim.vendor_intercepted, st.shim.cmd_forwarded,
+        st.shim.resets_forwarded, st.shim.evt_forwarded,
+        st.shim.ibs_bytes_stripped, st.shim.bdaddr_rewritten);
+}
+
+static void gbt_cdev_enable_cmd(void)
+{
+    if (!gbt_rt.running || !gbt_rt.uart.initialized) {
+        printf("GIULIA BT: cdev_enable rejected not_running=1 (run bt.start first)\n");
+        return;
+    }
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    if (gbt_cdev_xnu.registered || gbt_cdev_xnu.remove_pending ||
+        __atomic_load_n(&gbt_cdev_xnu.pump_running, __ATOMIC_ACQUIRE)) {
+        unsigned reg = gbt_cdev_xnu.registered;
+        unsigned rem = gbt_cdev_xnu.remove_pending;
+        unsigned pr = gbt_cdev_xnu.pump_running;
+        lck_mtx_unlock(&gbt_cdev_mtx);
+        printf("GIULIA BT: cdev_enable rejected already_active=1 reg=%u rem_pend=%u pump=%u\n",
+            reg, rem, pr);
+        return;
+    }
+    gbt_cdev_init(&gbt_cdev_rt, 1u, 1u);
+    gbt_cdev_set_link_ready(&gbt_cdev_rt, 1u);
+    __atomic_store_n(&gbt_cdev_xnu.pump_stop, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gbt_cdev_xnu.pump_running, 1u, __ATOMIC_RELEASE);
+    gbt_cdev_xnu.pump_polls = 0u;
+    gbt_cdev_xnu.pump_rx_bytes = 0u;
+    gbt_cdev_xnu.pump_errors = 0u;
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    int major = cdevsw_add(-1, &gbt_cdev_sw);
+    if (major < 0) {
+        lck_mtx_lock(&gbt_cdev_mtx);
+        __atomic_store_n(&gbt_cdev_xnu.pump_running, 0u, __ATOMIC_RELEASE);
+        gbt_cdev_set_link_ready(&gbt_cdev_rt, 0u);
+        lck_mtx_unlock(&gbt_cdev_mtx);
+        printf("GIULIA BT: cdev_enable failed stage=cdevsw_add\n");
+        return;
+    }
+
+    thread_t pump = THREAD_NULL;
+    if (kernel_thread_start(gbt_cdev_pump_thread, NULL, &pump) != KERN_SUCCESS) {
+        lck_mtx_lock(&gbt_cdev_mtx);
+        __atomic_store_n(&gbt_cdev_xnu.pump_running, 0u, __ATOMIC_RELEASE);
+        gbt_cdev_set_link_ready(&gbt_cdev_rt, 0u);
+        lck_mtx_unlock(&gbt_cdev_mtx);
+        (void)cdevsw_remove(major, &gbt_cdev_sw);
+        printf("GIULIA BT: cdev_enable failed stage=pump_thread\n");
+        return;
+    }
+    thread_deallocate(pump);
+
+    void *node = devfs_make_node(makedev(major, 0), DEVFS_CHAR,
+                                 UID_ROOT, GID_WHEEL, 0600, "cu.bluetooth");
+    if (!node) {
+        lck_mtx_lock(&gbt_cdev_mtx);
+        gbt_cdev_set_link_ready(&gbt_cdev_rt, 0u);
+        __atomic_store_n(&gbt_cdev_xnu.pump_stop, 1u, __ATOMIC_RELEASE);
+        lck_mtx_unlock(&gbt_cdev_mtx);
+        thread_wakeup((event_t)&gbt_cdev_xnu.pump_stop);
+        unsigned waited_ms = 0u;
+        while (__atomic_load_n(&gbt_cdev_xnu.pump_running, __ATOMIC_ACQUIRE) && waited_ms < 500u) {
+            gbt_io_sleep_ms(NULL, 5u);
+            waited_ms += 5u;
+        }
+        (void)cdevsw_remove(major, &gbt_cdev_sw);
+        printf("GIULIA BT: cdev_enable failed stage=devfs_make_node\n");
+        return;
+    }
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    gbt_cdev_xnu.major = major;
+    gbt_cdev_xnu.node = node;
+    gbt_cdev_xnu.registered = 1u;
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    printf("GIULIA BT: cdev enabled path=/dev/cu.bluetooth major=%d mode=0600 baud=%u\n",
+        major, (unsigned)GBT_CDEV_HW_BAUD);
+}
+
+static void gbt_cdev_teardown(const char *tag)
+{
+    void *node = NULL;
+    int rm_major = -1;
+    unsigned had_state = 0u;
+
+    lck_mtx_lock(&gbt_cdev_mtx);
+    unsigned had_reg = gbt_cdev_xnu.registered;
+    unsigned had_pump = __atomic_load_n(&gbt_cdev_xnu.pump_running, __ATOMIC_ACQUIRE);
+    had_state = gbt_cdev_rt.state;
+    if (!had_reg && !had_pump && !gbt_cdev_xnu.remove_pending) {
+        lck_mtx_unlock(&gbt_cdev_mtx);
+        printf("GIULIA BT: %s already_disabled=1\n", tag);
+        return;
+    }
+    gbt_cdev_set_link_ready(&gbt_cdev_rt, 0u);
+    if (gbt_cdev_rt.state == (uint32_t)GBT_CDEV_OPEN)
+        (void)gbt_cdev_begin_drain(&gbt_cdev_rt);
+    __atomic_store_n(&gbt_cdev_xnu.pump_stop, 1u, __ATOMIC_RELEASE);
+    node = gbt_cdev_xnu.node;
+    gbt_cdev_xnu.node = NULL;
+    if (gbt_cdev_rt.state == (uint32_t)GBT_CDEV_CLOSED && gbt_cdev_xnu.major >= 0) {
+        rm_major = gbt_cdev_xnu.major;
+        gbt_cdev_xnu.major = -1;
+        gbt_cdev_xnu.registered = 0u;
+        gbt_cdev_xnu.remove_pending = 0u;
+    } else if (gbt_cdev_xnu.major >= 0) {
+        gbt_cdev_xnu.remove_pending = 1u;
+        gbt_cdev_xnu.registered = 0u;
+    }
+    lck_mtx_unlock(&gbt_cdev_mtx);
+
+    thread_wakeup((event_t)&gbt_cdev_xnu.pump_stop);
+    wakeup(&gbt_cdev_rt.shim.ring_tail);
+    selwakeup(&gbt_cdev_sel);
+
+    if (node)
+        devfs_remove(node);
+
+    unsigned waited_ms = 0u;
+    while (__atomic_load_n(&gbt_cdev_xnu.pump_running, __ATOMIC_ACQUIRE) && waited_ms < 500u) {
+        gbt_io_sleep_ms(NULL, 5u);
+        waited_ms += 5u;
+    }
+
+    if (rm_major >= 0) {
+        selthreadclear(&gbt_cdev_sel);
+        (void)cdevsw_remove(rm_major, &gbt_cdev_sw);
+    }
+
+    unsigned still_pump = __atomic_load_n(&gbt_cdev_xnu.pump_running, __ATOMIC_ACQUIRE);
+    printf("GIULIA BT: %s ok removed=%u deferred=%u pump_stopped=%u waited_ms=%u prev_state=%u\n",
+        tag, rm_major >= 0 ? 1u : 0u, (rm_major < 0 && had_state != 0u) ? 1u : 0u,
+        still_pump ? 0u : 1u, waited_ms, had_state);
+}
+#else
+static unsigned gbt_cdev_is_active(void) { return 0u; }
+static void gbt_cdev_log_status(void)
+{
+    printf("GIULIA BT: cdev_status not_embedded=1 (embed GIULIA_BT_CDEV_CORE in scripts/ios16_terminal.py)\n");
+}
+static void gbt_cdev_enable_cmd(void)
+{
+    printf("GIULIA BT: cdev_enable not_embedded=1 (embed GIULIA_BT_CDEV_CORE in scripts/ios16_terminal.py)\n");
+}
+static void gbt_cdev_teardown(const char *tag)
+{
+    (void)tag;
+}
+#endif
+
 static void gbt_worker(void *unused, wait_result_t wait)
 {
     (void)unused; (void)wait;
+    if (gbt_rt.mode == 10u) {
+        gbt_cdev_enable_cmd();
+        goto out;
+    } else if (gbt_rt.mode == 11u) {
+        gbt_cdev_teardown("cdev_disable");
+        goto out;
+    } else if (gbt_rt.mode == 12u) {
+        gbt_cdev_log_status();
+        goto out;
+    }
     if (!gbt_map_ro_windows()) {
         printf("GIULIA BT: register map failed\n");
         goto out;
@@ -725,6 +1260,10 @@ probe_restore:
             printf("GIULIA BT: start cleanup restored=1 writes=%u\n", gbt_rt.write_count);
         }
     } else if (gbt_rt.mode == 4u) {
+        if (gbt_cdev_is_active()) {
+            printf("GIULIA BT: scan rejected cdev_active=1 (run bt.cdev.disable first)\n");
+            goto out;
+        }
         if (!gbt_rt.running || !gbt_rt.uart.initialized) {
             printf("GIULIA BT: scan rejected not_running=1 (run bt.start first)\n");
             goto out;
@@ -754,6 +1293,8 @@ probe_restore:
             printf("GIULIA BT: stop already_stopped=1 writes=0\n");
             goto out;
         }
+        if (gbt_cdev_is_active())
+            gbt_cdev_teardown("cdev_stop");
         int rst_err = gbt_hci_reset(&gbt_hci_ops, 500000u, 16u);
         gbt_log_ibs_line("stop");
         gbt_rt.ibs.enabled = 0u;
@@ -764,6 +1305,10 @@ probe_restore:
         printf("GIULIA BT: stop ok reset=%d shutdown=%d restored=1 rx_lost=%u writes=%u\n",
             rst_err, shut_err, gbt_rt.uart.rx_overflows, gbt_rt.write_count);
     } else if (gbt_rt.mode == 6u) {
+        if (gbt_cdev_is_active()) {
+            printf("GIULIA BT: info rejected cdev_active=1 (run bt.cdev.disable first)\n");
+            goto out;
+        }
         if (!gbt_rt.running || !gbt_rt.uart.initialized) {
             printf("GIULIA BT: info rejected not_running=1 (run bt.start first)\n");
             goto out;
@@ -789,6 +1334,10 @@ probe_restore:
             gbt_log_le_features(lf);
         gbt_log_ibs_line("info");
     } else if (gbt_rt.mode == 7u) {
+        if (gbt_cdev_is_active()) {
+            printf("GIULIA BT: ext_scan rejected cdev_active=1 (run bt.cdev.disable first)\n");
+            goto out;
+        }
         if (!gbt_rt.running || !gbt_rt.uart.initialized) {
             printf("GIULIA BT: ext_scan rejected not_running=1 (run bt.start first)\n");
             goto out;
@@ -820,6 +1369,10 @@ probe_restore:
                 d->seen_count, d->has_name ? d->name : "-");
         }
     } else if (gbt_rt.mode == 8u) {
+        if (gbt_cdev_is_active()) {
+            printf("GIULIA BT: inquiry rejected cdev_active=1 (run bt.cdev.disable first)\n");
+            goto out;
+        }
         if (!gbt_rt.running || !gbt_rt.uart.initialized) {
             printf("GIULIA BT: inquiry rejected not_running=1 (run bt.start first)\n");
             goto out;
@@ -845,6 +1398,10 @@ probe_restore:
                 (unsigned)d->has_eir, d->seen_count, d->has_name ? d->name : "-");
         }
     } else if (gbt_rt.mode == 9u) {
+        if (gbt_cdev_is_active()) {
+            printf("GIULIA BT: shim_test rejected cdev_active=1 (run bt.cdev.disable first)\n");
+            goto out;
+        }
         if (!gbt_rt.running || !gbt_rt.uart.initialized) {
             printf("GIULIA BT: shim_test rejected not_running=1 (run bt.start first)\n");
             goto out;
@@ -912,6 +1469,23 @@ static int gbt_command(const char *cmd)
         }
         mode = 9u;
         mode_name = "shim_test";
+    } else if (!strcmp(cmd, "bt.cdev.enable")) {
+        if (!gs_enabled() || gbt_optin_level() < 2) {
+            printf("GIULIA BT: bt.cdev.enable requires giulia_debug=1 giulia_bt=2\n");
+            return 1;
+        }
+        mode = 10u;
+        mode_name = "cdev.enable";
+    } else if (!strcmp(cmd, "bt.cdev.disable")) {
+        if (!gs_enabled() || gbt_optin_level() < 2) {
+            printf("GIULIA BT: bt.cdev.disable requires giulia_debug=1 giulia_bt=2\n");
+            return 1;
+        }
+        mode = 11u;
+        mode_name = "cdev.disable";
+    } else if (!strcmp(cmd, "bt.cdev.status")) {
+        mode = 12u;
+        mode_name = "cdev.status";
     } else if (!strcmp(cmd, "bt.stop")) {
         if (!gs_enabled() || gbt_optin_level() < 2) {
             printf("GIULIA BT: bt.stop requires giulia_debug=1 giulia_bt=2\n");
@@ -920,7 +1494,7 @@ static int gbt_command(const char *cmd)
         mode = 5u;
         mode_name = "stop";
     } else if (!strncmp(cmd, "bt.", 3)) {
-        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.ext_scan,bt.inquiry,bt.shim_test,bt.stop\n");
+        printf("GIULIA BT: rejected=invalid-command commands=bt.status,bt.probe,bt.start,bt.info,bt.scan,bt.ext_scan,bt.inquiry,bt.shim_test,bt.cdev.enable,bt.cdev.status,bt.cdev.disable,bt.stop\n");
         return 1;
     } else {
         return 0;

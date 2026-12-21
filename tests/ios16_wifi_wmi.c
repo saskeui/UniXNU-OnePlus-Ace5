@@ -381,4 +381,50 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         assert(rx(f,1,bad_scan,16)==GWW_FRAME && f->s.error==GWW_FRAME && f->s.fail_event==0x3001 && f->s.fail_tag==36 && f->s.fail_tlv_len==8);
         free(f);
     }
-    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, received BSS parsing, completion, timeout and malformed packets passed");return 0;}
+    /* Synthetic 5 GHz (freq=5220, chan=44) Wi-Fi 6/7 beacons with rich IE chains
+     * (HT/VHT/HE/EHT/RSN/RNR/MBSSID/vendor) at exact live lengths 388, 387, 391. */
+    {
+        const unsigned lens[3]={388u,387u,391u};
+        const char *ssids[3]={"WIFI7_A","WIFI7_B","WIFI7_C"};
+        f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(!gww_set_country_cn(&f->s,&f->io));
+        assert(!gww_scan(&f->s,&f->io));
+        for(unsigned k=0;k<3;k++) {
+            unsigned flen=lens[k];
+            uint8_t ev[512]={0};gwq_w32(ev,0x7001);gww_tlv(ev+4,44,68);
+            gwq_w32(ev+8+0,44);gwq_w32(ev+8+4,32+k);gwq_w32(ev+8+16,flen);
+            gwq_w32(ev+8+20,0);gwq_w32(ev+8+44,(uint32_t)(-64+(int)k));gwq_w32(ev+8+64,5220);
+            gww_tlv(ev+76,17,flen);
+            uint8_t *fr=ev+80;fr[0]=0x80;fr[16]=0x02;fr[20]=0x44;fr[21]=(uint8_t)(0x10+k);
+            gwq_w16(fr+32,100);gwq_w16(fr+34,0x1111);
+            size_t o=36;
+            fr[o++]=0;fr[o++]=7;memcpy(fr+o,ssids[k],7);o+=7;
+            fr[o++]=1;fr[o++]=8;for(unsigned i=0;i<8;i++)fr[o++]=(uint8_t)(0x8c+i*2);
+            fr[o++]=3;fr[o++]=1;fr[o++]=44;
+            fr[o++]=7;fr[o++]=6;memcpy(fr+o,"CN \x24\x04\x1e",6);o+=6;
+            fr[o++]=48;fr[o++]=20;o+=20; /* RSN */
+            fr[o++]=45;fr[o++]=26;o+=26; /* HT Cap */
+            fr[o++]=61;fr[o++]=22;o+=22; /* HT Op */
+            fr[o++]=127;fr[o++]=10;o+=10; /* Extended Cap */
+            fr[o++]=191;fr[o++]=12;o+=12; /* VHT Cap */
+            fr[o++]=192;fr[o++]=5;o+=5; /* VHT Op */
+            fr[o++]=201;fr[o++]=16;o+=16; /* RNR */
+            fr[o++]=71;fr[o++]=24;o+=24; /* MBSSID */
+            fr[o++]=255;fr[o++]=24;fr[o++]=35;o+=23; /* HE Cap */
+            fr[o++]=255;fr[o++]=7;fr[o++]=36;o+=6; /* HE Op */
+            fr[o++]=255;fr[o++]=20;fr[o++]=108;o+=19; /* EHT Cap */
+            fr[o++]=255;fr[o++]=10;fr[o++]=106;o+=9; /* EHT Op */
+            /* Pad with Vendor IE (221) to exact target frame length. */
+            assert(o+2<=flen && flen-o-2<=255);
+            unsigned vlen=(unsigned)(flen-o-2);
+            fr[o++]=221;fr[o++]=(uint8_t)vlen;fr[o++]=0x00;fr[o++]=0x50;fr[o++]=0xf2;fr[o++]=0x02;
+            o=flen;
+            size_t total=80u+flen;
+            if(k==1){ev[total]=0xde;ev[total+1]=0xad;total+=2;} /* trailing non-TLV bytes */
+            assert(!rx(f,1,ev,total)&&!f->s.error);
+            assert(f->s.bss_count==k+1&&f->s.bss[k].frequency==5220&&f->s.bss[k].ie_bytes==flen-36);
+            assert(f->s.bss[k].ssid_len==7&&!memcmp(f->s.bss[k].ssid,ssids[k],7));
+        }
+        assert(f->s.mgmt_rx_events==3&&f->s.mgmt_rx_beacons==3&&!f->s.mgmt_rx_drops);
+        free(f);
+    }
+    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391 beacons, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

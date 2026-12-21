@@ -3150,4 +3150,303 @@ int GiuliaGPU::a750TexCommand()
           (unsigned)opaqueOk, (unsigned)blendOk);
     return (rc == GGU_OK && opaqueOk && blendOk) ? 0 : 1;
 }
+
+/* Explicit opt-in COM7 command `gpu.a750.present`: Milestone G9 live OLED
+ * showcase. Executes all 4 real Adreno 750v2 hardware render passes inside
+ * one persistent epoch (G7 flat 3D triangle, G7 Gouraud RGB 3D triangle,
+ * G8 opaque textured quad, G8 Porter-Duff OVER blended quad), verifies each
+ * output, and composites a 2x2 6x-upscaled card (804x804 px centered at
+ * 230,988) onto the live 1264x2780 BGRA8888 panel framebuffer via
+ * giulia_screen_present_rgba_tile(). Zero automatic boot calls. */
+int GiuliaGPU::a750PresentCommand()
+{
+    enum {
+        PRESENT_SCALE = 6u,
+        PRESENT_BORDER = 6u,
+        PRESENT_TILE_PX = GG_A750_D3D_WIDTH * PRESENT_SCALE, /* 384 */
+        PRESENT_GAP = 24u,
+        PRESENT_CARD_X0 = 230u, /* (1264 - (2*384 + 24 + 12)) / 2 */
+        PRESENT_CARD_Y0 = 988u, /* (2780 - (2*384 + 24 + 12)) / 2 */
+        PRESENT_BORDER_BGRA = 0xffd8e2ecu
+    };
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if(!debug) {
+        IOLog("GIULIA GPU A750 PRESENT: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if(!hostPrepared || !firmwareVerified || !firmwareMap || !gpuTableMemory || !gpuRoot ||
+       mode < 3 || firmwarePowerState != GGPH_PREPARED) {
+        IOLog("GIULIA GPU A750 PRESENT: rejected reason=power-or-host-not-prepared mode=%u prep=%u\n",
+              mode, (unsigned)(firmwarePowerState == GGPH_PREPARED));
+        return 1;
+    }
+    if(gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750 PRESENT: rejected reason=faulted-or-poisoned flt=%u psn=%u\n",
+              (unsigned)gmuFaulted, (unsigned)platformPoisoned);
+        return 1;
+    }
+
+    bool wasOnline = isLiveOnline();
+    if(!wasOnline) {
+        if(a750OnlineCommand() != 0 || !isLiveOnline()) {
+            IOLog("GIULIA GPU A750 PRESENT: result=fail err=-8 presented=0 fb_ok=0 acceleration=0\n");
+            return 1;
+        }
+    }
+
+    struct ggu_context *ctx = (struct ggu_context *)IOMalloc(sizeof(*ctx));
+    uint32_t *tileBuf = (uint32_t *)IOMalloc(GG_A750_D3D_PIXELS * sizeof(uint32_t));
+    struct gg_a750_kbo_table kbo;
+    memset(&kbo, 0, sizeof(kbo));
+    kbo.gpu = this;
+    struct ggu_bo_ops boOps = { &kbo, a750KboAlloc, a750KboFree };
+
+    int rc = GGU_ERR_NOMEM;
+    uint32_t flatOk = 0u, gradOk = 0u, opaqueOk = 0u, blendOk = 0u;
+    uint32_t flatCrc = 0u, gradCrc = 0u, opaqueCrc = 0u, blendCrc = 0u;
+    uint32_t shownCount = 0u;
+    uint32_t smmuGfsr = 0u, cb0Fsr = 0u, rbbmIrq = 0u, tlbAfter = 0u;
+    uint64_t cb0Far = 0u;
+    struct ggu_gem_new_rsp ibBo, shD3dBo, vbD3dBo, shTexBo, vbTexBo, texBo, rtBo;
+    struct ggu_submit_ib_rsp sub;
+    struct ggu_wait_fence_rsp wait;
+    memset(&ibBo, 0, sizeof(ibBo));
+    memset(&shD3dBo, 0, sizeof(shD3dBo));
+    memset(&vbD3dBo, 0, sizeof(vbD3dBo));
+    memset(&shTexBo, 0, sizeof(shTexBo));
+    memset(&vbTexBo, 0, sizeof(vbTexBo));
+    memset(&texBo, 0, sizeof(texBo));
+    memset(&rtBo, 0, sizeof(rtBo));
+
+    if(ctx && tileBuf) {
+        rc = ggu_ctx_init(ctx, 0x5600u, GG_A750_BLIT_VA_START, GG_A750_BLIT_VA_SIZE, GGU_PAGE_SIZE);
+        if(rc == GGU_OK) {
+            struct ggu_gem_new_req nreq;
+            memset(&nreq, 0, sizeof(nreq));
+            nreq.size = GG_A750_D3D_BO_BYTES;
+            nreq.flags = GGU_BO_WC;
+            rc = ggu_gem_new(ctx, &boOps, &nreq, &ibBo);
+            if(rc == GGU_OK) rc = ggu_gem_new(ctx, &boOps, &nreq, &shD3dBo);
+            if(rc == GGU_OK) rc = ggu_gem_new(ctx, &boOps, &nreq, &vbD3dBo);
+            if(rc == GGU_OK) rc = ggu_gem_new(ctx, &boOps, &nreq, &shTexBo);
+            if(rc == GGU_OK) rc = ggu_gem_new(ctx, &boOps, &nreq, &vbTexBo);
+            if(rc == GGU_OK) rc = ggu_gem_new(ctx, &boOps, &nreq, &texBo);
+            if(rc == GGU_OK) rc = ggu_gem_new(ctx, &boOps, &nreq, &rtBo);
+        }
+        if(rc == GGU_OK) {
+            IOBufferMemoryDescriptor *ibMem = a750KboGetMem(&kbo, ctx, ibBo.handle);
+            IOBufferMemoryDescriptor *shD3dMem = a750KboGetMem(&kbo, ctx, shD3dBo.handle);
+            IOBufferMemoryDescriptor *vbD3dMem = a750KboGetMem(&kbo, ctx, vbD3dBo.handle);
+            IOBufferMemoryDescriptor *shTexMem = a750KboGetMem(&kbo, ctx, shTexBo.handle);
+            IOBufferMemoryDescriptor *vbTexMem = a750KboGetMem(&kbo, ctx, vbTexBo.handle);
+            IOBufferMemoryDescriptor *texMem = a750KboGetMem(&kbo, ctx, texBo.handle);
+            IOBufferMemoryDescriptor *rtMem = a750KboGetMem(&kbo, ctx, rtBo.handle);
+            uint32_t *ibWords = ibMem ? (uint32_t *)ibMem->getBytesNoCopy() : NULL;
+            uint32_t *shD3d = shD3dMem ? (uint32_t *)shD3dMem->getBytesNoCopy() : NULL;
+            uint32_t *vbD3d = vbD3dMem ? (uint32_t *)vbD3dMem->getBytesNoCopy() : NULL;
+            uint32_t *shTex = shTexMem ? (uint32_t *)shTexMem->getBytesNoCopy() : NULL;
+            uint32_t *vbTex = vbTexMem ? (uint32_t *)vbTexMem->getBytesNoCopy() : NULL;
+            uint32_t *texWords = texMem ? (uint32_t *)texMem->getBytesNoCopy() : NULL;
+            volatile uint32_t *rtWords = rtMem ? (volatile uint32_t *)rtMem->getBytesNoCopy() : NULL;
+            if(!ibWords || !shD3d || !vbD3d || !shTex || !vbTex || !texWords || !rtWords) {
+                rc = GGU_ERR_NOMEM;
+            } else {
+                rc = gg_a750_draw3d_build_vs_flat(shD3d + (GG_A750_D3D_OFF_VS_FLAT / 4u),
+                                                  GG_A750_D3D_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_draw3d_build_fs_flat(shD3d + (GG_A750_D3D_OFF_FS_FLAT / 4u),
+                                                      GG_A750_D3D_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_draw3d_build_vs_grad(shD3d + (GG_A750_D3D_OFF_VS_GRAD / 4u),
+                                                      GG_A750_D3D_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_draw3d_build_fs_grad(shD3d + (GG_A750_D3D_OFF_FS_GRAD / 4u),
+                                                      GG_A750_D3D_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_draw3d_populate_vb(vbD3d, GG_A750_D3D_BO_BYTES / 4u);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_vs(shTex + (GG_A750_TEX_OFF_VS / 4u),
+                                              GG_A750_TEX_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_fs(shTex + (GG_A750_TEX_OFF_FS / 4u),
+                                              GG_A750_TEX_SHADER_DWORDS);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_populate_vb(vbTex, GG_A750_TEX_BO_BYTES / 4u);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_populate_checkerboard(
+                        texWords + (GG_A750_TEX_OFF_SRC_OPAQUE / 4u),
+                        GG_A750_TEX_SRC_BYTES / 4u, GG_A750_TEX_ALPHA_OPAQUE);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_populate_checkerboard(
+                        texWords + (GG_A750_TEX_OFF_SRC_BLEND / 4u),
+                        GG_A750_TEX_SRC_BYTES / 4u, GG_A750_TEX_ALPHA_HALF);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_const_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_CONST_OPAQUE / 4u),
+                        GG_A750_TEX_CONST_DWORDS,
+                        texBo.iova + GG_A750_TEX_OFF_SRC_OPAQUE,
+                        GG_A750_TEX_SRC_WIDTH, GG_A750_TEX_SRC_HEIGHT,
+                        GG_A750_TEX_SRC_PITCH_BYTES, GG_A750_FMT_8_8_8_8_UNORM);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_samp_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_SAMP_OPAQUE / 4u),
+                        GG_A750_TEX_SAMP_DWORDS,
+                        GG_A750_TEX_FILTER_NEAREST,
+                        GG_A750_TEX_WRAP_CLAMP_TO_EDGE, 0);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_const_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_CONST_BLEND / 4u),
+                        GG_A750_TEX_CONST_DWORDS,
+                        texBo.iova + GG_A750_TEX_OFF_SRC_BLEND,
+                        GG_A750_TEX_SRC_WIDTH, GG_A750_TEX_SRC_HEIGHT,
+                        GG_A750_TEX_SRC_PITCH_BYTES, GG_A750_FMT_8_8_8_8_UNORM);
+                if(rc == GGU_OK)
+                    rc = gg_a750_tex_build_samp_desc(
+                        texWords + (GG_A750_TEX_OFF_DESC_SAMP_BLEND / 4u),
+                        GG_A750_TEX_SAMP_DWORDS,
+                        GG_A750_TEX_FILTER_NEAREST,
+                        GG_A750_TEX_WRAP_CLAMP_TO_EDGE, 0);
+                if(rc == GGU_OK &&
+                   (!giulia_gpu_cache_publish(shD3d, GG_A750_D3D_BO_BYTES) ||
+                    !giulia_gpu_cache_publish(vbD3d, GG_A750_D3D_BO_BYTES) ||
+                    !giulia_gpu_cache_publish(shTex, GG_A750_TEX_BO_BYTES) ||
+                    !giulia_gpu_cache_publish(vbTex, GG_A750_TEX_BO_BYTES) ||
+                    !giulia_gpu_cache_publish(texWords, GG_A750_TEX_BO_BYTES))) {
+                    rc = GGU_ERR_IO;
+                }
+
+                const unsigned tileX[4] = {
+                    PRESENT_CARD_X0 + PRESENT_BORDER,
+                    PRESENT_CARD_X0 + PRESENT_BORDER + PRESENT_TILE_PX + PRESENT_GAP,
+                    PRESENT_CARD_X0 + PRESENT_BORDER,
+                    PRESENT_CARD_X0 + PRESENT_BORDER + PRESENT_TILE_PX + PRESENT_GAP
+                };
+                const unsigned tileY[4] = {
+                    PRESENT_CARD_Y0 + PRESENT_BORDER,
+                    PRESENT_CARD_Y0 + PRESENT_BORDER,
+                    PRESENT_CARD_Y0 + PRESENT_BORDER + PRESENT_TILE_PX + PRESENT_GAP,
+                    PRESENT_CARD_Y0 + PRESENT_BORDER + PRESENT_TILE_PX + PRESENT_GAP
+                };
+
+                for(unsigned pass = 0u; pass < 4u && rc == GGU_OK; ++pass) {
+                    uint32_t pos = 0u, lit = 0u, inMis = 0u, bgMis = 0u, crc = 0u;
+                    uint32_t passOk = 0u;
+                    for(uint32_t i = 0u; i < GG_A750_D3D_PIXELS; ++i)
+                        rtWords[i] = GG_A750_D3D_SENTINEL;
+                    if(!giulia_gpu_cache_publish((const void *)rtWords, GG_A750_D3D_BO_BYTES)) {
+                        rc = GGU_ERR_IO;
+                        break;
+                    }
+                    if(pass == 0u) {
+                        rc = gg_a750_draw3d_build_ib1_bc(ibWords, GG_A750_D3D_BO_BYTES / 4u, &pos,
+                                                         shD3dBo.iova + GG_A750_D3D_OFF_VS_FLAT,
+                                                         shD3dBo.iova + GG_A750_D3D_OFF_FS_FLAT,
+                                                         vbD3dBo.iova, rtBo.iova,
+                                                         vbD3dBo.iova + GG_A750_D3D_OFF_BREADCRUMB,
+                                                         0, 1);
+                    } else if(pass == 1u) {
+                        rc = gg_a750_draw3d_build_ib1(ibWords, GG_A750_D3D_BO_BYTES / 4u, &pos,
+                                                      shD3dBo.iova + GG_A750_D3D_OFF_VS_GRAD,
+                                                      shD3dBo.iova + GG_A750_D3D_OFF_FS_GRAD,
+                                                      vbD3dBo.iova, rtBo.iova, 1, 0);
+                    } else if(pass == 2u) {
+                        rc = gg_a750_tex_build_ib1(ibWords, GG_A750_TEX_BO_BYTES / 4u, &pos,
+                                                   shTexBo.iova + GG_A750_TEX_OFF_VS,
+                                                   shTexBo.iova + GG_A750_TEX_OFF_FS,
+                                                   vbTexBo.iova,
+                                                   texBo.iova + GG_A750_TEX_OFF_DESC_CONST_OPAQUE,
+                                                   texBo.iova + GG_A750_TEX_OFF_DESC_SAMP_OPAQUE,
+                                                   rtBo.iova, 0, 1);
+                    } else {
+                        rc = gg_a750_tex_build_ib1(ibWords, GG_A750_TEX_BO_BYTES / 4u, &pos,
+                                                   shTexBo.iova + GG_A750_TEX_OFF_VS,
+                                                   shTexBo.iova + GG_A750_TEX_OFF_FS,
+                                                   vbTexBo.iova,
+                                                   texBo.iova + GG_A750_TEX_OFF_DESC_CONST_BLEND,
+                                                   texBo.iova + GG_A750_TEX_OFF_DESC_SAMP_BLEND,
+                                                   rtBo.iova, 1, 0);
+                    }
+                    if(rc == GGU_OK && !giulia_gpu_cache_publish(ibWords, GG_A750_D3D_BO_BYTES))
+                        rc = GGU_ERR_IO;
+                    if(rc == GGU_OK) {
+                        memset(&sub, 0, sizeof(sub));
+                        memset(&wait, 0, sizeof(wait));
+                        gmuProbeBarrier();
+                        rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
+                                                   &sub, &wait);
+                    }
+                    if(rc != GGU_OK)
+                        break;
+                    gmuProbeBarrier();
+                    if(pass == 0u) {
+                        passOk = (uint32_t)gg_a750_draw3d_verify_flat_vol(rtWords, &lit, &inMis, &bgMis, &crc);
+                        flatOk = passOk; flatCrc = crc;
+                    } else if(pass == 1u) {
+                        passOk = (uint32_t)gg_a750_draw3d_verify_grad_vol(rtWords, &lit, &inMis, &bgMis, &crc);
+                        gradOk = passOk; gradCrc = crc;
+                    } else if(pass == 2u) {
+                        passOk = (uint32_t)gg_a750_tex_verify_opaque_vol(rtWords, &lit, &inMis, &bgMis, &crc);
+                        opaqueOk = passOk; opaqueCrc = crc;
+                    } else {
+                        passOk = (uint32_t)gg_a750_tex_verify_blend_vol(rtWords, &lit, &inMis, &bgMis, &crc);
+                        blendOk = passOk; blendCrc = crc;
+                    }
+                    if(passOk) {
+                        for(uint32_t i = 0u; i < GG_A750_D3D_PIXELS; ++i)
+                            tileBuf[i] = rtWords[i];
+                        if(giulia_screen_present_rgba_tile(tileBuf,
+                                                           GG_A750_D3D_WIDTH, GG_A750_D3D_HEIGHT,
+                                                           tileX[pass], tileY[pass],
+                                                           PRESENT_SCALE, PRESENT_BORDER,
+                                                           PRESENT_BORDER_BGRA)) {
+                            shownCount++;
+                        }
+                    }
+                }
+                if(rc == GGU_OK && (!flatOk || !gradOk || !opaqueOk || !blendOk))
+                    rc = GGU_ERR_FAULT;
+            }
+        }
+
+        if(liveLock) {
+            IOLockLock(liveLock);
+            if(liveState && liveState->online) {
+                (void)gg_a750_ring_capture_ao(&liveState->ringOps, &liveState->lastDiag);
+                smmuGfsr = liveState->lastDiag.smmu_gfsr;
+                cb0Fsr = liveState->lastDiag.cb0_fsr;
+                cb0Far = liveState->lastDiag.cb0_far;
+                rbbmIrq = liveState->lastDiag.rbbm_int_0_status;
+                tlbAfter = liveState->cb0.tlb_flushes;
+                if(rc != GGU_OK)
+                    a750LogGxHangDiag(&liveState->ringOps, &liveState->lastDiag, "present");
+            }
+            IOLockUnlock(liveLock);
+        }
+
+        (void)ggu_ctx_teardown(ctx, &boOps, NULL);
+    }
+    if(tileBuf) IOFree(tileBuf, GG_A750_D3D_PIXELS * sizeof(uint32_t));
+    if(ctx) IOFree(ctx, sizeof(*ctx));
+
+    if(!wasOnline && isLiveOnline())
+        (void)a750OfflineCommand();
+
+    uint32_t allRendered = (flatOk && gradOk && opaqueOk && blendOk) ? 1u : 0u;
+    uint32_t fbOk = (shownCount == 4u) ? 1u : 0u;
+    IOLog("GIULIA GPU A750 PRESENT: layout=2x2 scale=%u border=%u card=%u,%u,804x804 tlb=%u\n",
+          (unsigned)PRESENT_SCALE, (unsigned)PRESENT_BORDER,
+          (unsigned)PRESENT_CARD_X0, (unsigned)PRESENT_CARD_Y0, (unsigned)tlbAfter);
+    IOLog("GIULIA GPU A750 PRESENT: tiles flat_ok=%u(crc=%#x) grad_ok=%u(crc=%#x) opaque_ok=%u(crc=%#x) blend_ok=%u(crc=%#x)\n",
+          (unsigned)flatOk, (unsigned)flatCrc, (unsigned)gradOk, (unsigned)gradCrc,
+          (unsigned)opaqueOk, (unsigned)opaqueCrc, (unsigned)blendOk, (unsigned)blendCrc);
+    IOLog("GIULIA GPU A750 PRESENT: fb shown=%u/4 status smmu=%#x cb0=%#x far=%#llx irq=%#x kept_online=%u\n",
+          (unsigned)shownCount, (unsigned)smmuGfsr, (unsigned)cb0Fsr,
+          (unsigned long long)cb0Far, (unsigned)rbbmIrq,
+          (unsigned)(wasOnline && isLiveOnline()));
+    IOLog("GIULIA GPU A750 PRESENT: result=%s err=%d presented=%u fb_ok=%u acceleration=0\n",
+          (rc == GGU_OK && allRendered && fbOk) ? "ok" : "fail", rc,
+          (unsigned)allRendered, (unsigned)fbOk);
+    return (rc == GGU_OK && allRendered && fbOk) ? 0 : 1;
+}
 #endif

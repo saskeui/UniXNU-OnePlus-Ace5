@@ -14,11 +14,16 @@
 #define GWC_WMI_BUFFER 3520u
 #define GWC_HTT_BUFFER 256u
 enum gwc_error { GWC_OK,GWC_ARGUMENT,GWC_INHERITED,GWC_DMA,GWC_REGISTER,GWC_POINTER,GWC_LENGTH,GWC_FULL };
+enum gwc_trace_op {
+    GWC_TRACE_READ_HP=1,GWC_TRACE_RX_DESC=2,GWC_TRACE_CB_ENTER=3,
+    GWC_TRACE_CB_DONE=4,GWC_TRACE_WRITE_TP=5,GWC_TRACE_REFILL=6,GWC_TRACE_WRITE_HP=7
+};
 struct gwc_io {
     void *context;uint32_t (*read)(void *,uint32_t);void (*write)(void *,uint32_t,uint32_t);
     int (*ready)(void *,uint64_t,size_t);void (*sync)(void *,size_t,size_t,int);
     int (*receive)(void *,unsigned,const void *,size_t);
     uint8_t *memory;uint64_t dma;
+    void (*trace)(void *,unsigned,unsigned,unsigned,unsigned,unsigned);
 };
 struct gwc_ring { uint32_t reg,ptr,desc,remote,buffers,count,entry,buf_size,head,tail,status_tail,rx_buffer;unsigned pipe,status,active; };
 struct gwc_state { struct gwc_ring ring[7];unsigned active,error,quarantine,fail_pipe,fail_flags,fail_len,fail_head,fail_tail,fail_code; };
@@ -121,24 +126,39 @@ static inline int gwc_poll(struct gwc_state *s,const struct gwc_io *io) {
     for(unsigned index=1;index<=3;index+=2) {
         struct gwc_ring *r=&s->ring[index],*status=&s->ring[index+1];uint32_t head;
         if(gwc_remote(s,io,status,&head))return (int)s->error;
+        if(io->trace)io->trace(io->context,GWC_TRACE_READ_HP,r->pipe,status->tail,head,0u);
         for(unsigned budget=0;status->tail!=head && budget<r->count-1;budget++) {
             unsigned slot=r->rx_buffer;size_t descriptor=status->desc+status->tail*16;
             io->sync(io->context,descriptor,16,0);uint32_t flags=gwq_u32(io->memory+descriptor);unsigned n=flags>>16;
+            if(io->trace)io->trace(io->context,GWC_TRACE_RX_DESC,r->pipe,slot,flags,n);
             if(!n || n>r->buf_size || (flags&0xe00u))return gwc_fail_at(s,GWC_LENGTH,r->pipe,flags,n,head,status->tail);
             /* Completion implies this posted buffer was consumed. Never
              * derive a CPU pointer from a firmware descriptor address. */
             size_t buffer=r->buffers+slot*r->buf_size;io->sync(io->context,buffer,n,0);
-            if(io->receive(io->context,r->pipe,io->memory+buffer,n))return gwc_fail_at(s,GWC_LENGTH,r->pipe,flags,n,head,status->tail);
+            if(io->trace) {
+                unsigned ep=n?io->memory[buffer]:0u,id=0u;
+                if(ep && n>=12u)id=gwq_u32(io->memory+buffer+8u)&0xffffffu;
+                else if(!ep && n>=10u)id=gwq_u16(io->memory+buffer+8u);
+                io->trace(io->context,GWC_TRACE_CB_ENTER,r->pipe,ep,id,n);
+            }
+            int rx_err=io->receive(io->context,r->pipe,io->memory+buffer,n);
+            if(io->trace)io->trace(io->context,GWC_TRACE_CB_DONE,r->pipe,(unsigned)rx_err,n,0u);
+            if(rx_err)return gwc_fail_at(s,GWC_LENGTH,r->pipe,flags,n,head,status->tail);
             gwq_w32(io->memory+descriptor,0);io->sync(io->context,descriptor,16,1);
-            status->tail=(status->tail+1)&(status->count-1);io->write(io->context,status->ptr+4,status->tail*4);
+            status->tail=(status->tail+1)&(status->count-1);
+            if(io->trace)io->trace(io->context,GWC_TRACE_WRITE_TP,r->pipe,status->ptr+4u,status->tail*4u,0u);
+            io->write(io->context,status->ptr+4,status->tail*4);
             /* The recycled buffer moves to the formerly empty ring slot;
              * rx_buffer describes buffer ownership, independently of head. */
             unsigned next=(r->head+1)&(r->count-1);uint32_t consumed;
             if(gwc_remote(s,io,r,&consumed))return (int)s->error;
             if(next==consumed)return gwc_fail_at(s,GWC_POINTER,r->pipe,flags,n,r->head,consumed);
+            if(io->trace)io->trace(io->context,GWC_TRACE_REFILL,r->pipe,r->head,consumed,r->ptr);
             gwq_w64(io->memory+r->desc+r->head*8,io->dma+buffer);
             io->sync(io->context,buffer,r->buf_size,1);io->sync(io->context,r->desc+r->head*8,8,1);
-            r->head=next;io->write(io->context,r->ptr,r->head*2);
+            r->head=next;
+            if(io->trace)io->trace(io->context,GWC_TRACE_WRITE_HP,r->pipe,r->ptr,r->head*2u,0u);
+            io->write(io->context,r->ptr,r->head*2);
             r->rx_buffer=(slot+1)%(r->count-1);
         }
     }

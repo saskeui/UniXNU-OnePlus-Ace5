@@ -735,12 +735,24 @@ static int gc_receive(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_
 static int gw_send(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;int e=gwc_send(&r->ce,&r->cio,pipe,p,n);return e==GWC_FULL?2:e?1:0;}
 static void gw_post_rx_trace(giulia_wifi_runtime *r,unsigned step) {
     __atomic_store_n(&r->scan_step,step,__ATOMIC_RELAXED);
-    if(r->post_rx_trace_active && r->post_rx_trace_lines<16u) {
+    if(r->post_rx_trace_active && r->post_rx_trace_lines<48u) {
         r->post_rx_trace_lines++;
         IOLog("GIULIA WIFI POST-RX: iter=%u step=%u bar=0x%x\n",
             r->scan_poll_iter,step,__atomic_load_n(&r->last_bar_off,__ATOMIC_RELAXED));
         IOSleep(15);
     }
+}
+static void gc_trace(void *v,unsigned kind,unsigned a,unsigned b,unsigned c,unsigned d) {
+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
+    if(!r || !r->post_rx_trace_active || r->post_rx_trace_lines>=48u)return;
+    r->post_rx_trace_lines++;
+    const char *name=kind==GWC_TRACE_READ_HP?"read_hp":kind==GWC_TRACE_RX_DESC?"rx_desc":
+        kind==GWC_TRACE_CB_ENTER?"cb_enter":kind==GWC_TRACE_CB_DONE?"cb_done":
+        kind==GWC_TRACE_WRITE_TP?"write_tp":kind==GWC_TRACE_REFILL?"refill":
+        kind==GWC_TRACE_WRITE_HP?"write_hp":"unknown";
+    IOLog("GIULIA CE SUB: iter=%u op=%s pipe=%u a=0x%x b=0x%x c=0x%x\n",
+        r->scan_poll_iter,name,a,b,c,d);
+    IOSleep(10);
 }
 static int gw_pump(void *v,unsigned us){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
     if(r->mapping_error)return 1;
@@ -876,7 +888,7 @@ static __attribute__((noinline)) int gw_bringup(giulia_wifi_runtime *r) {
     if(!gwp_msi_sink(&r->pio,&r->pci,&r->msi,GW_IOVA,GW_ARENA_BYTES,GW_IOVA+GWM_MSI_SINK))return 7;
     r->mio=(struct gwm_io){r,gm_read,gm_write,gw_delay,gm_ready,gm_master,gm_verify,gm_sync,gm_receive,r->memory,GW_IOVA,GW_ARENA_BYTES,GWMAP_BAR_DIRECT_BYTES,gm_state_log};
     r->qio=(struct gwq_io){r,gq_send,gq_pump,gq_allocate,gq_clean,gq_asset,GW_IOVA+GW_ALLOC_START,GW_ARENA_BYTES-GW_ALLOC_START,gw_now,gq_power};
-    r->cio=(struct gwc_io){r,gc_read,gc_write,gm_ready,gc_sync,gc_receive,r->memory+GW_CE_OFFSET,GW_IOVA+GW_CE_OFFSET};
+    r->cio=(struct gwc_io){r,gc_read,gc_write,gm_ready,gc_sync,gc_receive,r->memory+GW_CE_OFFSET,GW_IOVA+GW_CE_OFFSET,gc_trace};
     r->wio=(struct gww_io){r,gw_send,gw_pump,gw_now,gw_notice};
     r->wmi.mem_context=r;r->wmi.mem_alloc=gq_allocate;r->wmi.mem_clean=gq_clean;
     r->stage=4;r->error_domain="MHI";r->operation="mhi-probe";
@@ -1043,7 +1055,7 @@ static void gw_worker(void *v,wait_result_t) {
             r->post_rx_trace_lines=0;r->post_rx_trace_iters=0;r->post_rx_trace_active=0;
         }
         unsigned tracing_iter=(r->wmi.scanning && r->wmi.mgmt_rx_events>0 &&
-                               r->post_rx_trace_iters<2u && r->post_rx_trace_lines<16u)?1u:0u;
+                               r->post_rx_trace_iters<2u && r->post_rx_trace_lines<48u)?1u:0u;
         r->post_rx_trace_active=tracing_iter;
         gw_post_rx_trace(r,1u);
         gn_work(r);

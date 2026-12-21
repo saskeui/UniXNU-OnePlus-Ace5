@@ -227,9 +227,10 @@ static void gw_qmp_stop(giulia_wifi_runtime *) {}
 #include "wifi_mapping_under_test.inc"
 #include "wifi_runtime_under_test.inc"
 static giulia_wifi_runtime *finishingWorker;
-static unsigned sleepCalls,tryLockSleeps,postRxTraceSleeps;
+static unsigned sleepCalls,tryLockSleeps,postRxTraceSleeps,ceSubTraceSleeps;
 static void IOSleep(unsigned milliseconds) {
     if(!finishingWorker && milliseconds==1){++tryLockSleeps;return;}
+    if(!finishingWorker && milliseconds==10){++ceSubTraceSleeps;return;}
     if(!finishingWorker && milliseconds==15){++postRxTraceSleeps;return;}
     assert(milliseconds==5 && finishingWorker && finishingWorker->stopping);
     ++sleepCalls;finishingWorker->worker_running=0;
@@ -625,12 +626,15 @@ static void terminal_scan_and_bss() {
     assert(tryLockSleeps-priorSleeps==200u && f.lock.locked);
     IOLockUnlock(&f.lock);
     gw_notice(&r,0,0xa005);assert(r.scan_dump_pending==1 && r.scan_notice_pending==1);
-    // Immediate post-RX step trace updates scan_step, flushes with IOSleep(15), and caps at 16 lines.
-    r.post_rx_trace_active=0;r.post_rx_trace_lines=0;postRxTraceSleeps=0;
-    gw_post_rx_trace(&r,3u);assert(r.scan_step==3u && !r.post_rx_trace_lines && !postRxTraceSleeps);
+    // Immediate post-RX step and CE sub-step traces update scan_step, flush
+    // with IOSleep(15)/IOSleep(10), and share a strict 48-line cap.
+    r.post_rx_trace_active=0;r.post_rx_trace_lines=0;postRxTraceSleeps=0;ceSubTraceSleeps=0;
+    gw_post_rx_trace(&r,3u);gc_trace(&r,GWC_TRACE_READ_HP,2u,0u,1u,0u);
+    assert(r.scan_step==3u && !r.post_rx_trace_lines && !postRxTraceSleeps && !ceSubTraceSleeps);
     r.post_rx_trace_active=1;
-    for(unsigned i=0;i<20;i++)gw_post_rx_trace(&r,(i%6u)+1u);
-    assert(r.post_rx_trace_lines==16u && postRxTraceSleeps==16u);
+    gw_post_rx_trace(&r,3u);
+    for(unsigned i=0;i<60;i++)gc_trace(&r,(i%7u)+1u,2u,i,0x7001u,388u);
+    assert(r.post_rx_trace_lines==48u && postRxTraceSleeps==1u && ceSubTraceSleeps==47u);
     r.post_rx_trace_active=0;
 }
 

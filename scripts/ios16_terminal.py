@@ -123,7 +123,10 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
         kernel_source((root/'ios16/bt/giulia_bt_hci_qca.h').read_text())).replace(
         '/* GIULIA_BT_H4_SHIM_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/bt/giulia_bt_h4_shim.h').read_text()).replace(
-            '#ifndef GIULIA_BT_HCI_QCA_H\n#include "giulia_bt_hci_qca.h"\n#endif\n', ''))
+            '#ifndef GIULIA_BT_HCI_QCA_H\n#include "giulia_bt_hci_qca.h"\n#endif\n', '')).replace(
+        '/* GIULIA_BT_CDEV_CORE is embedded here by the profile generator. */',
+        kernel_source((root/'ios16/bt/giulia_bt_cdev.h').read_text()).replace(
+            '#ifndef GIULIA_BT_H4_SHIM_H\n#include "giulia_bt_h4_shim.h"\n#endif\n', ''))
     screen = kernel_source((root/'ios16/terminal/giulia_screen.inc').read_text()).replace(
         '/* GIULIA_SCREEN_CORE is embedded here by the profile generator. */',
         kernel_source((root/'ios16/terminal/giulia_screen.h').read_text()).replace('#include <stdint.h>\n','').replace('#include <stddef.h>\n',''))
@@ -195,7 +198,7 @@ def terminal_sources(usb: Path, block: Path, edit, wifi=False, gui=False, gpu=Fa
          '    else if (giulia_terminal_command(u.command)) {}\n'
          '    else if (!strcmp(u.command,"ping"))')
     edit(usb, 'commands help status ping replay',
-         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe bt.start bt.info bt.scan bt.stop screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
+         'commands help status ping replay info uptime memory ps bootargs display usb ufs features shell shell.size reg.* reboot.fastboot reboot.status haptics.status haptics.buzz bt.status bt.probe bt.start bt.info bt.scan bt.ext_scan bt.inquiry bt.shim_test bt.cdev.enable bt.cdev.status bt.cdev.disable bt.stop screen.start screen.stop screen.snapshot screen.configure input.status input.touch input.key input.button input.release input.keepalive gpu.status gpu.observe audio.status audio.map'
          + ' keys.status power.status battery.status idle.status idle.ret.probe slider.status slider.calibrate slider.hid slider.stop display.dpu.status display.brightness display.hz display.dpu.flip usb.ncm.status usb.ncm.txtest usb.ncm.ping usb.ncm.ipv4'
          + (' audio.adsp.status audio.adsp.start audio.adsp.stop audio.adsp.spf audio.adsp.tone audio.adsp.chime audio.adsp.bridge audio.adsp.bridge_stop audio.preflight audio.start audio.stop audio.test' if audio else ''))
     if modem:

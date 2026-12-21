@@ -11,9 +11,9 @@ enum { GGT_HFI_PIN=16, GGT_HFI_STATUS=32, GGT_HFI_QUERY=64,
     GGT_STACK=4096, GGT_SHARE=8192,
     GGT_CMDDB=16384, GGT_GMU_PROBE=32768, GGT_A750_START=65536, GGT_A750_RING=131072, GGT_A750_IB1=262144,
     GGT_A750_ONLINE=524288, GGT_A750_OFFLINE=1048576,
-    GGT_A750_BLIT=2097152, GGT_A750_UABI_SMOKE=4194304, GGT_A750_COMPUTE=8388608, GGT_A750_DRAW3D=16777216, GGT_A750_TEX=33554432,
+    GGT_A750_BLIT=2097152, GGT_A750_UABI_SMOKE=4194304, GGT_A750_COMPUTE=8388608, GGT_A750_DRAW3D=16777216, GGT_A750_TEX=33554432, GGT_A750_PRESENT=67108864,
     GGT_HFI_COMMANDS=GGT_HFI_PIN|GGT_HFI_STATUS|GGT_HFI_QUERY|GGT_HFI_POLL|GGT_HFI_LOG,
-    GGT_GMU_COMMANDS=GGT_GMU_LOAD|GGT_GMU_START|GGT_GMU_STATUS|GGT_GMU_PROBE|GGT_A750_START|GGT_A750_RING|GGT_A750_IB1|GGT_A750_ONLINE|GGT_A750_OFFLINE|GGT_A750_BLIT|GGT_A750_UABI_SMOKE|GGT_A750_COMPUTE|GGT_A750_DRAW3D|GGT_A750_TEX,
+    GGT_GMU_COMMANDS=GGT_GMU_LOAD|GGT_GMU_START|GGT_GMU_STATUS|GGT_GMU_PROBE|GGT_A750_START|GGT_A750_RING|GGT_A750_IB1|GGT_A750_ONLINE|GGT_A750_OFFLINE|GGT_A750_BLIT|GGT_A750_UABI_SMOKE|GGT_A750_COMPUTE|GGT_A750_DRAW3D|GGT_A750_TEX|GGT_A750_PRESENT,
     GGT_COMMANDS=GGT_STATUS|GGT_OBSERVE|GGT_HFI_COMMANDS|GGT_GMU_COMMANDS|GGT_STACK|GGT_SHARE|GGT_CMDDB };
 enum { GGT_UNAVAILABLE, GGT_PREPARING, GGT_READY, GGT_STOPPING, GGT_STOPPED, GGT_FAILED };
 struct gg_terminal_mailbox { unsigned requests, stage, mode; };
@@ -46,6 +46,7 @@ static inline unsigned gg_terminal_command(const char *command)
         gg_terminal_equal(command,"gpu.a750.compute")?GGT_A750_COMPUTE:
         gg_terminal_equal(command,"gpu.a750.draw3d")?GGT_A750_DRAW3D:
         gg_terminal_equal(command,"gpu.a750.tex")?GGT_A750_TEX:
+        gg_terminal_equal(command,"gpu.a750.present")?GGT_A750_PRESENT:
         gg_terminal_equal(command,"gpu.cmddb")?GGT_CMDDB:
         gg_terminal_equal(command,"gpu.stack")?GGT_STACK:
         gg_terminal_equal(command,"gpu.share")?GGT_SHARE:0;
@@ -58,7 +59,7 @@ static inline int gg_terminal_open(struct gg_terminal_mailbox *m)
 static inline int gg_terminal_request(struct gg_terminal_mailbox *m,unsigned request)
 {
     unsigned expected=__atomic_load_n(&m->requests,__ATOMIC_ACQUIRE);
-    if(!request || (request&(request-1)) || (request&~GGT_COMMANDS))return 0;
+    if(!request || (request&(request-1)) || (request&~(unsigned)GGT_COMMANDS))return 0;
     do {
         if(!(expected&GGT_ACTIVE))return 0;
     } while(!__atomic_compare_exchange_n(&m->requests,&expected,expected|request,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE));
@@ -66,7 +67,7 @@ static inline int gg_terminal_request(struct gg_terminal_mailbox *m,unsigned req
 }
 static inline unsigned gg_terminal_take(struct gg_terminal_mailbox *m)
 {
-    return __atomic_fetch_and(&m->requests,~GGT_COMMANDS,__ATOMIC_ACQ_REL)&GGT_COMMANDS;
+    return __atomic_fetch_and(&m->requests,~(unsigned)GGT_COMMANDS,__ATOMIC_ACQ_REL)&(unsigned)GGT_COMMANDS;
 }
 static inline unsigned gg_terminal_close(struct gg_terminal_mailbox *m)
 {
