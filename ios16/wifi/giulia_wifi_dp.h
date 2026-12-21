@@ -62,10 +62,15 @@ struct gwd_state {
     uint32_t tx_cookie[GWD_TX_COUNT],rx_cookie[GWD_RX_COUNT],tx_token[GWD_TX_COUNT];
     uint8_t key_valid[5];uint64_t pn[5][17];
     struct gwd_rate_sample tx_rate,rx_rate;
+    unsigned fail_code,fail_stage;uint32_t fail_reg,fail_val;
     struct gwd_ring ring[GWD_RINGS];struct gwd_saved saved[160];
 };
+static inline int gwd_fail_at(struct gwd_state *s,unsigned e,uint32_t reg,uint32_t val) {
+    if(!s->error){s->error=e;s->fail_code=e;s->fail_stage=s->stage;s->fail_reg=reg;s->fail_val=val;}
+    s->active=0;if(s->prepared)s->quarantine=1;return (int)s->error;
+}
 static inline int gwd_fail(struct gwd_state *s,unsigned e) {
-    if(!s->error)s->error=e;s->active=0;if(s->prepared)s->quarantine=1;return (int)s->error;
+    return gwd_fail_at(s,e,0,0);
 }
 static inline int gwd_valid(const struct gwd_io *io) {
     return io && io->read && io->write && io->ready && io->sync && io->send && io->pump &&
@@ -598,15 +603,29 @@ static inline int gwd_poll(struct gwd_state *s,const struct gwd_io *io,unsigned 
     }
     return gwd_reo_progress(s,io);
 }
-static inline int gwd_stop(struct gwd_state *s,const struct gwd_io *io) {
+/* Stop active non-LMAC UMAC SRNG rings while the endpoint is still awake
+ * (before gwm_stop asserts MHICTRL.RESET). Does not require BME==0. */
+static inline int gwd_stop_rings(struct gwd_state *s,const struct gwd_io *io) {
     if(!s || !gwd_valid(io))return 0;s->active=s->authorized=0;
     gwd_rate_reset(s);
     for(unsigned i=GWD_RINGS;i>0;i--) {
         struct gwd_ring *r=&s->ring[i-1];if(!r->active || r->lmac)continue;
         io->write(io->context,r->reg+0x10,0);
-        if(io->read(io->context,r->reg+0x10)&0x40){s->quarantine=1;return 0;}
+        uint32_t v=io->read(io->context,r->reg+0x10);
+        if(v==UINT32_MAX || (v&0x40)){s->quarantine=1;return 0;}
         r->active=0;
     }
+    return 1;
+}
+/* Finalize DP state after gwd_stop_rings() succeeded, MHI reset was asserted,
+ * and PCIe BME==0 was verified. Avoids touching UMAC BAR windows mid-reset. */
+static inline void gwd_mark_reset(struct gwd_state *s) {
+    if(!s)return;
+    s->saved_count=0;s->quarantine=0;s->prepared=0;s->firmware_rings=0;s->queues=0;
+    s->queue_bank=s->next_queue_bank=0;s->reclaim_phase=s->reo_pending=s->reo_ack=0;
+}
+static inline int gwd_stop(struct gwd_state *s,const struct gwd_io *io) {
+    if(!gwd_stop_rings(s,io))return 0;
     /* LMAC rings are firmware-owned and have no host MMIO stop register. */
     if(!io->idle(io->context)){s->quarantine=1;return 0;}
     while(s->saved_count) {
@@ -614,7 +633,6 @@ static inline int gwd_stop(struct gwd_state *s,const struct gwd_io *io) {
         uint32_t got=io->read(io->context,p->address);
         if(got==UINT32_MAX || (got&p->mask)!=p->value){s->quarantine=1;return 0;}s->saved_count--;
     }
-    s->quarantine=0;s->prepared=0;s->firmware_rings=0;s->queues=0;
-    s->queue_bank=s->next_queue_bank=0;s->reclaim_phase=s->reo_pending=s->reo_ack=0;return 1;
+    gwd_mark_reset(s);return 1;
 }
 #endif

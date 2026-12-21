@@ -83,12 +83,16 @@
 #define GG_A750_F32_FLAT_B                 0x3e4ccccdu /* 51/255  = 0x33 */
 
 /* Adreno 7xx 3D PM4 Type-7 opcodes, markers & events (adreno_pm4.xml) */
+#define GG_A750_PM4_CP_BV_BR_COUNT_OPS     0x1bu
 #define GG_A750_PM4_CP_SKIP_IB2_GLOBAL     0x1du
 #define GG_A750_PM4_CP_DRAW_INDX_OFFSET    0x38u
 #define GG_A750_PM4_CP_SET_DRAW_STATE      0x43u
 #define GG_A750_PM4_CP_SET_VIS_OVERRIDE    0x64u
 #define GG_A750_PM4_RM6_DIRECT_RENDER      0x00000001u
-/* CP_THREAD_CONTROL: CP_SET_THREAD_BR(1) | CONCURRENT_BIN_DISABLE(1<<27) */
+/* CP_BV_BR_COUNT_OPS word0: PIPE_SET_BR_OFFSET(2) */
+#define GG_A750_PM4_PIPE_SET_BR_OFFSET     0x00000002u
+/* CP_THREAD_CONTROL: CP_SET_THREAD_BOTH(3), CP_SET_THREAD_BR(1) | CONCURRENT_BIN_DISABLE(1<<27) */
+#define GG_A750_PM4_THREAD_BOTH            0x00000003u
 #define GG_A750_PM4_THREAD_BR_NO_CB        0x08000001u
 /* CP_SET_DRAW_STATE__0: DISABLE_ALL_GROUPS(1<<18) */
 #define GG_A750_PM4_SDS_DISABLE_ALL        0x00040000u
@@ -279,6 +283,7 @@
 #define GG_A750_R_TPL1_DEST_MSAA_CNTL      0xb301u
 #define GG_A750_R_TPL1_WINDOW_OFFSET       0xb307u
 #define GG_A750_R_TPL1_MODE_CNTL           0xb309u
+#define GG_A750_R_TPL1_BICUBIC_TABLE_0     0xb608u /* A7XX: [1..4] set in ring.h */
 
 /* Exact FD750 (0x43051401) 3D static & pipeline register values */
 #define GG_A750_VAL_UCHE_UNKNOWN_0E12      0x40000000u
@@ -449,7 +454,9 @@ static inline int gg_a750_draw3d_emit_draw(uint32_t *out, uint32_t cap, uint32_t
 }
 
 /* Cold-start Adreno 750v2 (FD750) 3D direct-render static initialization preamble
- * matching Mesa fd6_emit_restore + tu6_init_static_regs + emit_vpc_attr_buf. */
+ * matching Mesa tu_init_hw + tu6_init_static_regs + tu_init_hw_rp + emit_vpc_attr_buf.
+ * Runs invalidations and shared non-ctx/ctx static registers under CP_SET_THREAD_BOTH
+ * so BV and BR start coherent, then switches to BR_NO_CB for BR-only RB_UNKNOWN_8E09. */
 static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap, uint32_t *pos)
 {
     static const uint32_t zeros6[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -459,12 +466,10 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
     if (!out || !pos)
         return GGU_ERR_INVAL;
 
-    if (ggu_pm4_reserve(out, cap, pos, 4u) != GGU_OK)
+    if (ggu_pm4_reserve(out, cap, pos, 2u) != GGU_OK)
         return GGU_ERR_NOSPC;
-    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_MODE, 1u);
-    out[(*pos)++] = 0u;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_THREAD_CONTROL, 1u);
-    out[(*pos)++] = GG_A750_PM4_THREAD_BR_NO_CB;
+    out[(*pos)++] = GG_A750_PM4_THREAD_BOTH;
 
     if ((rc = gg_a750_blit_emit_event7(out, cap, pos, GG_A750_EV_CCU_INVALIDATE_COLOR)) != GGU_OK ||
         (rc = gg_a750_blit_emit_event7(out, cap, pos, GG_A750_EV_CCU_INVALIDATE_DEPTH)) != GGU_OK ||
@@ -520,7 +525,7 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_VPC_SO_MAPPING_WPTR, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_VPC_SO_CNTL, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_PC_DGEN_SO_CNTL, 0u)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_VPC_UNKNOWN_CNTL, 0u)) != GGU_OK ||
+        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_VPC_UNKNOWN_CNTL, 0u)) != GGU_OK || /* VPC_MESH_CNTL (0x930a) */
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_GRAS_ROTATION_CNTL, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_GRAS_DBG_ECO_CNTL, GG_A750_VAL_GRAS_DBG_ECO_CNTL)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_GRAS_MODE_CNTL, 0x2u)) != GGU_OK ||
@@ -530,7 +535,6 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_LRZ_CNTL2, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_CCU_DBG_ECO_CNTL, GG_A750_VAL_RB_CCU_DBG_ECO_CNTL)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_DBG_ECO_CNTL, GG_A750_VAL_RB_DBG_ECO_CNTL)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_UNKNOWN_8E09, 0x7u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_MODE_CNTL, GG_A750_VAL_RB_MODE_CNTL)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_UNKNOWN_8818, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_ALPHA_TEST_CNTL, 0u)) != GGU_OK ||
@@ -538,7 +542,8 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_DBG_ECO_CNTL, GG_A750_VAL_TPL1_DBG_ECO_CNTL)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_PS_ROTATION_CNTL, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_PS_SWIZZLE_CNTL, 0u)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_MODE_CNTL, GG_A750_VAL_TPL1_MODE_CNTL)) != GGU_OK)
+        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_MODE_CNTL, GG_A750_VAL_TPL1_MODE_CNTL)) != GGU_OK ||
+        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_BICUBIC_TABLE_0, 0u)) != GGU_OK)
         return rc;
 
     /* Zero all 32 VFD vertex buffer sizes so no stale slot can fault SMMU */
@@ -561,17 +566,22 @@ static inline int gg_a750_draw3d_build_init_preamble(uint32_t *out, uint32_t cap
         (rc = ggu_pm4_emit_wait_for_idle(out, cap, pos)) != GGU_OK)
         return rc;
 
-    /* Disable all draw state groups, disable IB2 skipping, override visibility */
-    if (ggu_pm4_reserve(out, cap, pos, 8u) != GGU_OK)
+    /* Disable all draw state groups, set BV/BR offset, switch to BR_NO_CB,
+     * and program BR-only RB_UNKNOWN_8E09=0x7 (tu_cmd_buffer.cc:2489-2495,2699-2711). */
+    if (ggu_pm4_reserve(out, cap, pos, 9u) != GGU_OK)
         return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_DRAW_STATE, 3u);
     out[(*pos)++] = GG_A750_PM4_SDS_DISABLE_ALL;
     out[(*pos)++] = 0u;
     out[(*pos)++] = 0u;
-    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SKIP_IB2_GLOBAL, 1u);
-    out[(*pos)++] = 0u;
-    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_VIS_OVERRIDE, 1u);
+    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_BV_BR_COUNT_OPS, 2u);
+    out[(*pos)++] = GG_A750_PM4_PIPE_SET_BR_OFFSET;
     out[(*pos)++] = 1u;
+    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_THREAD_CONTROL, 1u);
+    out[(*pos)++] = GG_A750_PM4_THREAD_BR_NO_CB;
+
+    if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_UNKNOWN_8E09, 0x7u)) != GGU_OK)
+        return rc;
 
     return GGU_OK;
 }
@@ -657,13 +667,26 @@ static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t
     mrt0[6] = GGU_CAST(uint32_t, (rt_iova >> 32) & 0xffffffffu);
     mrt0[7] = 0u;                           /* BASE_GMEM */
 
-    if ((rc = gg_a750_blit_emit_marker(out, cap, pos, GG_A750_PM4_RM6_DIRECT_RENDER)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_GRAS_SC_BIN_CNTL, 0u)) != GGU_OK ||
+    if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_GRAS_SC_BIN_CNTL, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_CNTL, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_BUFFER_CNTL,
                                     GG_A750_VAL_RB_BUFFER_CNTL_SYSMEM)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_CLEAR_TARGET, 0u)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_WINDOW_OFFSET, 0u)) != GGU_OK ||
+        (rc = gg_a750_blit_emit_marker(out, cap, pos, GG_A750_PM4_RM6_DIRECT_RENDER)) != GGU_OK)
+        return rc;
+
+    /* Match Mesa tu6_sysmem_render_begin (tu_cmd_buffer.cc:3544-3556):
+     * RM6_DIRECT_RENDER -> CP_SKIP_IB2_GLOBAL(0) -> CP_SET_VIS_OVERRIDE(1) -> CP_SET_MODE(0). */
+    if (ggu_pm4_reserve(out, cap, pos, 6u) != GGU_OK)
+        return GGU_ERR_NOSPC;
+    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SKIP_IB2_GLOBAL, 1u);
+    out[(*pos)++] = 0u;
+    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_VIS_OVERRIDE, 1u);
+    out[(*pos)++] = 1u;
+    out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_SET_MODE, 1u);
+    out[(*pos)++] = 0u;
+
+    if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_WINDOW_OFFSET, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_RB_RESOLVE_WIN_OFFSET, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_WINDOW_OFFSET, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_TPL1_WINDOW_OFFSET, 0u)) != GGU_OK ||
@@ -733,15 +756,13 @@ static inline int gg_a750_draw3d_build_ib1(uint32_t *out, uint32_t cap, uint32_t
     fs_init_tex = enable_grad ? GG_A750_VAL_SP_PS_INIT_TEX_BASE : GG_A750_VAL_SP_PS_INIT_TEX_NO_IJ;
     fs_out_reg0 = enable_grad ? gg_a750_ir3_regid(1u, 0u) : gg_a750_ir3_regid(0u, 0u);
 
-    if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_UPDATE_CNTL,
-                                    GG_A750_VAL_SP_UPDATE_CNTL)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_MODE_CNTL,
+    if ((rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_MODE_CNTL,
                                     GG_A750_VAL_SP_MODE_CNTL)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_VS_CONST_CONFIG, 0x00000102u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_HS_CONST_CONFIG, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_DS_CONST_CONFIG, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_GS_CONST_CONFIG, 0u)) != GGU_OK ||
-        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_PS_CONST_CONFIG, 0x00000101u)) != GGU_OK ||
+        (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_PS_CONST_CONFIG, 0x00000100u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_VS_CONFIG, 0x00000100u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_HS_CONFIG, 0u)) != GGU_OK ||
         (rc = gg_a750_blit_emit_reg(out, cap, pos, GG_A750_R_SP_DS_CONFIG, 0u)) != GGU_OK ||

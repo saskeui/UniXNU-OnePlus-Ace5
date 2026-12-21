@@ -168,6 +168,11 @@ struct sim_a750_3d {
     uint32_t ccu_buf[GG_A750_D3D_PIXELS];
     uint32_t uche_buf[GG_A750_D3D_PIXELS];
     uint32_t marker;
+    uint32_t thread_mode;
+    uint32_t seen_thread_both;
+    uint32_t seen_bv_br_offset;
+    uint32_t set_mode_zero;
+    uint32_t skip_ib2_zero;
     uint32_t vis_override;
     uint32_t draw_states_disabled;
     uint32_t ccu_dirty;
@@ -265,11 +270,16 @@ static void sim_exec_3d_draw(struct sim_a750_3d *s, uint32_t num_inst, uint32_t 
 
     assert(num_inst == 1u && num_verts == 3u);
     assert(s->marker == GG_A750_PM4_RM6_DIRECT_RENDER);
+    assert(s->thread_mode == GG_A750_PM4_THREAD_BR_NO_CB);
+    assert(s->seen_thread_both == 1u && s->seen_bv_br_offset == 1u);
+    assert(s->set_mode_zero == 1u && s->skip_ib2_zero == 1u);
     assert(s->vis_override == 1u && s->draw_states_disabled == 1u);
     /* Verify critical A750 (FD750) direct-render registers */
     assert(s->regs[GG_A750_R_RB_BUFFER_CNTL] == GG_A750_VAL_RB_BUFFER_CNTL_SYSMEM);
     assert(s->regs[GG_A750_R_RB_CCU_CNTL] == GG_A750_VAL_RB_CCU_CNTL);
     assert(s->regs[GG_A750_R_RB_CCU_CACHE_CNTL] == GG_A750_VAL_RB_CCU_CACHE_SYSMEM);
+    assert(s->regs[GG_A750_R_TPL1_BICUBIC_TABLE_0] == 0u);
+    assert(s->regs[GG_A750_R_RB_UNKNOWN_8E09] == 0x7u);
     assert(s->regs[GG_A750_R_VPC_ATTR_BUF_GMEM_SIZE] == GG_A750_VAL_VPC_ATTR_BUF_SIZE);
     assert(s->regs[GG_A750_R_VPC_ATTR_BUF_GMEM_BASE] == GG_A750_VAL_VPC_ATTR_BUF_BASE);
     assert(s->regs[GG_A750_R_PC_ATTR_BUF_GMEM_SIZE] == GG_A750_VAL_VPC_ATTR_BUF_SIZE);
@@ -404,6 +414,8 @@ static void sim_exec_ib1(struct sim_a750_3d *s, const uint32_t *ib, uint32_t len
             for (k = 0u; k < cnt; ++k) {
                 assert(!reg_is_protected(reg + k));
                 assert(reg + k < 0x10000u);
+                if (reg + k == GG_A750_R_RB_UNKNOWN_8E09)
+                    assert(s->thread_mode == GG_A750_PM4_THREAD_BR_NO_CB);
                 s->regs[reg + k] = ib[pos + 1u + k];
             }
             pos += 1u + cnt;
@@ -414,6 +426,17 @@ static void sim_exec_ib1(struct sim_a750_3d *s, const uint32_t *ib, uint32_t len
             assert(pos + 1u + cnt <= len);
             if (op == GG_A750_PM4_CP_SET_MARKER && cnt == 1u) {
                 s->marker = ib[pos + 1u];
+            } else if (op == GG_A750_PM4_CP_THREAD_CONTROL && cnt == 1u) {
+                s->thread_mode = ib[pos + 1u];
+                if (s->thread_mode == GG_A750_PM4_THREAD_BOTH)
+                    s->seen_thread_both = 1u;
+            } else if (op == GG_A750_PM4_CP_BV_BR_COUNT_OPS && cnt == 2u) {
+                if (ib[pos + 1u] == GG_A750_PM4_PIPE_SET_BR_OFFSET && ib[pos + 2u] == 1u)
+                    s->seen_bv_br_offset = 1u;
+            } else if (op == GG_A750_PM4_CP_SET_MODE && cnt == 1u) {
+                s->set_mode_zero = (ib[pos + 1u] == 0u) ? 1u : 0u;
+            } else if (op == GG_A750_PM4_CP_SKIP_IB2_GLOBAL && cnt == 1u) {
+                s->skip_ib2_zero = (ib[pos + 1u] == 0u) ? 1u : 0u;
             } else if (op == GG_A750_PM4_CP_SET_VIS_OVERRIDE && cnt == 1u) {
                 s->vis_override = ib[pos + 1u];
             } else if (op == GG_A750_PM4_CP_SET_DRAW_STATE && cnt == 3u) {

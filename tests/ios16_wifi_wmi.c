@@ -331,6 +331,7 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         /* Dynamic regulatory update refreshes WMI_SCAN_CHAN_LIST_CMDID via gww_tick once scan ends. */
         scan_event(f,1,0,f->s.scan_id);scan_event(f,2,0,f->s.scan_id);assert(!f->s.scanning);
         assert(f->s.scan_ev_log_count==3 && f->s.scan_ev_log[2].event==2 && f->s.scan_ev_log[2].reason==0);
+        assert(f->s.first_scan_ev_seen==1 && f->s.first_scan_ev.event==1 && f->s.first_scan_ev.scan_id==f->s.scan_id+5);
         unsigned prev_cl=f->chan_list_sent;f->s.regulatory.generation++;
         gww_tick(&f->s,&f->io);assert(f->chan_list_sent==prev_cl+1 && f->s.chan_list_generation==f->s.regulatory.generation);
         assert(!gww_scan(&f->s,&f->io));assert(f->s.scan_ev_log_count==0);
@@ -349,6 +350,24 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         /* Non-zero status beacon records drop reason 7 without adding BSS. */
         gwq_w32(b+8+20,1);fr[21]=0x33;
         assert(!rx(f,1,b,124) && f->s.bss_count==2 && f->s.mgmt_rx_drops==1 && f->s.mgmt_rx_drop_reason==7);
+        /* Verify first_mgmt_rx snapshot is populated. */
+        assert(f->s.first_mgmt_rx_seen==1 && f->s.first_mgmt_rx_freq==2437 && f->s.first_mgmt_rx_chan==6 && f->s.first_mgmt_rx_rssi==-58 && f->s.first_mgmt_rx_bss==1);
+        /* Trailing malformed bytes after valid tag 44 + tag 17 on 0x7001 must NOT latch fatal GWW_FRAME. */
+        gwq_w32(b+8+20,0);gwq_w32(b+8+0,6);fr[21]=0x34;memcpy(fr+38,"2G7",3);
+        b[124]=0xaa;b[125]=0xbb; /* 2-byte non-TLV trailing padding */
+        assert(!rx(f,1,b,126) && !f->s.error && f->s.bss_count==3);
+        /* Duplicate tag 44 on 0x7001 keeps the first occurrence and stays non-fatal. */
+        gww_tlv(b+124,44,4);
+        assert(!rx(f,1,b,132) && !f->s.error);
+        /* Short/missing tag 44 on 0x7001 drops non-fatally (reason 8) and records diagnostics. */
+        uint8_t bad44[24]={0};gwq_w32(bad44,0x7001);gww_tlv(bad44+4,44,16);
+        assert(!rx(f,1,bad44,24) && !f->s.error && f->s.mgmt_rx_drops==2 && f->s.mgmt_rx_drop_reason==8 && f->s.fail_event==0x7001 && f->s.fail_tag==44 && f->s.fail_tlv_len==16);
+        /* Missing/short tag 17 on 0x7001 drops non-fatally (reason 9) without latching GWW_FRAME. */
+        uint8_t bad17[84]={0};gwq_w32(bad17,0x7001);gww_tlv(bad17+4,44,68);gwq_w32(bad17+8+16,50);gww_tlv(bad17+76,17,4);
+        assert(!rx(f,1,bad17,84) && !f->s.error && f->s.mgmt_rx_drops==3 && f->s.mgmt_rx_drop_reason==9);
+        /* Valid critical events still latch GWW_FRAME with diagnostic metadata. */
+        uint8_t bad_scan[16]={0};gwq_w32(bad_scan,0x3001);gww_tlv(bad_scan+4,36,8);
+        assert(rx(f,1,bad_scan,16)==GWW_FRAME && f->s.error==GWW_FRAME && f->s.fail_event==0x3001 && f->s.fail_tag==36 && f->s.fail_tlv_len==8);
         free(f);
     }
     puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

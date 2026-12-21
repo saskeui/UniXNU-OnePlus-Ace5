@@ -52,11 +52,11 @@ int main(void){
     f=make();f->regs[0x10/4]=0x40;assert(gwc_init(&f->s,&f->io)==GWC_INHERITED&&!f->writes);free(f);
     f=make();f->lose=0x1b80010;assert(gwc_init(&f->s,&f->io)==GWC_REGISTER);assert(gwc_stop(&f->s,&f->io));free(f);
     f=make();assert(!gwc_init(&f->s,&f->io));gwq_w32(f->ram+f->s.ring[4].remote,3);assert(gwc_poll(&f->s,&f->io)==GWC_POINTER);free(f);
-    /* CE1 rejects >2048 B; CE2 rejects >3520 B. */
+    /* CE1 rejects >2048 B; CE2 rejects >3520 B and populates fail diagnostics. */
     f=make();assert(!gwc_init(&f->s,&f->io));device_rx_len(f,1,0,GWC_BUFFER+1);
-    assert(gwc_poll(&f->s,&f->io)==GWC_LENGTH&&!f->received);free(f);
+    assert(gwc_poll(&f->s,&f->io)==GWC_LENGTH&&!f->received&&f->s.fail_pipe==1&&f->s.fail_len==GWC_BUFFER+1);free(f);
     f=make();assert(!gwc_init(&f->s,&f->io));device_rx_len(f,3,0,GWC_WMI_BUFFER+1);
-    assert(gwc_poll(&f->s,&f->io)==GWC_LENGTH&&!f->received);free(f);
+    assert(gwc_poll(&f->s,&f->io)==GWC_LENGTH&&!f->received&&f->s.fail_pipe==2&&f->s.fail_len==GWC_WMI_BUFFER+1);free(f);
     uint8_t pipes[180],svc[168];gwc_qmi_tables(pipes,svc);assert(gwq_u32(pipes+4)==2&&gwq_u32(pipes+24)==1);
     /* Kiwi target_ce_config: CE2/CE3 max_buf_size=3520 and CE5 nentries=0. */
     assert(gwq_u32(pipes+2*20+12)==GWC_WMI_BUFFER&&gwq_u32(pipes+3*20+12)==GWC_WMI_BUFFER);

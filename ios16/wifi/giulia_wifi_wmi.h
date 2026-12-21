@@ -66,17 +66,42 @@ struct gww_state {
     unsigned mgmt_rx_events,mgmt_rx_beacons,mgmt_rx_drops,mgmt_rx_drop_reason;
     unsigned mgmt_rx_last_len,mgmt_rx_last_freq,mgmt_rx_last_chan,mgmt_rx_last_snr,mgmt_rx_last_status,mgmt_rx_last_fc;
     int mgmt_rx_last_rssi;
+    unsigned first_scan_ev_seen,first_mgmt_rx_seen;
+    struct gww_scan_ev_log first_scan_ev;
+    unsigned first_mgmt_rx_len,first_mgmt_rx_status,first_mgmt_rx_freq,first_mgmt_rx_chan,first_mgmt_rx_snr,first_mgmt_rx_fc,first_mgmt_rx_bss;
+    int first_mgmt_rx_rssi;
+    unsigned fail_event,fail_code,fail_len,fail_tag,fail_tlv_len,fail_reason;
     struct gww_bss bss[GWW_BSS_MAX];
 };
 static inline int gww_service(const struct gww_state *s,unsigned bit) {
     return s && s->services_valid && bit<512 && (s->services[bit/32]&(1u<<(bit%32)))!=0;
 }
-static inline int gww_fail(struct gww_state *s,unsigned e){if(!s->error)s->error=e;return (int)s->error;}
+static inline int gww_fail_at(struct gww_state *s,unsigned e,unsigned event,unsigned len,unsigned tag,unsigned tlv_len,unsigned reason) {
+    if(!s->error){s->error=e;s->fail_event=event;s->fail_code=e;s->fail_len=len;s->fail_tag=tag;s->fail_tlv_len=tlv_len;s->fail_reason=reason;}
+    return (int)s->error;
+}
+static inline int gww_fail(struct gww_state *s,unsigned e){return gww_fail_at(s,e,s->last_event,0,0,0,0);}
 static inline void gww_tlv(void *p,unsigned tag,unsigned bytes){gwq_w32(p,(uint32_t)tag<<16|bytes);}
 static inline const uint8_t *gww_field(const uint8_t *p,size_t n,unsigned wanted,size_t *size) {
     const uint8_t *found=NULL;*size=0;
     while(n){if(n<4)return NULL;unsigned z=gwq_u16(p),tag=gwq_u16(p+2);if(z>n-4)return NULL;
         if(tag==wanted){if(found)return NULL;found=p+4;*size=z;}p+=4+z;n-=4+z;}
+    return found;
+}
+/* Tolerant TLV lookup for untrusted over-the-air events such as WMI_MGMT_RX_EVENTID:
+ * ignores unknown/optional trailing TLVs and duplicate tags (keeping the first
+ * complete occurrence) and stops gracefully on truncated trailing headers. */
+static inline const uint8_t *gww_first_tlv_lenient(const uint8_t *p,size_t n,unsigned wanted,size_t *size,
+    unsigned *bad_tag,unsigned *bad_len,unsigned *stream_err) {
+    const uint8_t *found=NULL;*size=0;
+    if(bad_tag)*bad_tag=0;if(bad_len)*bad_len=0;if(stream_err)*stream_err=0;
+    while(n) {
+        if(n<4){if(stream_err)*stream_err=1;if(bad_len)*bad_len=(unsigned)n;break;}
+        unsigned z=gwq_u16(p),tag=gwq_u16(p+2);
+        if(z>n-4){if(stream_err)*stream_err=2;if(bad_tag)*bad_tag=tag;if(bad_len)*bad_len=z;break;}
+        if(tag==wanted && !found){found=p+4;*size=z;}
+        p+=4+z;n-=4+z;
+    }
     return found;
 }
 /* Some WMI events carry multiple TLVs of the same generic array tag (such as
@@ -199,7 +224,8 @@ static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const 
     b->timestamp=io->now_ms(io->context);b->ie_bytes=(uint16_t)(n-36);gwq_copy(b->ie,frame+36,n-36);
 }
 static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,const uint8_t *p,size_t n) {
-    if(n<4)return gww_fail(s,GWW_FRAME);unsigned event=gwq_u32(p)&0xffffff;s->last_event=event;p+=4;n-=4;
+    if(n<4)return gww_fail_at(s,GWW_FRAME,0,(unsigned)n,0,0,1);
+    unsigned event=gwq_u32(p)&0xffffff;s->last_event=event;p+=4;n-=4;
     size_t z;const uint8_t *v;
     if(event==1) {
         v=gww_field(p,n,32,&z); /* WMI_SERVICE_READY_EVENT */
@@ -262,10 +288,21 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         if(!v || z<36 || !s->initializing || gwq_u32(v+32))return gww_fail(s,GWW_FIRMWARE);
         if(v[24]&1)return gww_fail(s,GWW_FIRMWARE);s->fw_ready=1;
     } else if(event==0x3001) {
-        v=gww_field(p,n,36,&z);if(!v || z<28)return gww_fail(s,GWW_FRAME);
+        unsigned bad_tag=0,bad_len=0,stream_err=0;
+        v=gww_field(p,n,36,&z);
+        if(!v || z<28){
+            (void)gww_first_tlv_lenient(p,n,36,&z,&bad_tag,&bad_len,&stream_err);
+            return gww_fail_at(s,GWW_FRAME,event,(unsigned)n,bad_tag?bad_tag:36u,bad_len?bad_len:(unsigned)z,stream_err?stream_err:2u);
+        }
         unsigned kind=gwq_u32(v),reason=gwq_u32(v+4),ev_freq=gwq_u32(v+8),ev_req=gwq_u32(v+12),ev_id=gwq_u32(v+16),ev_vdev=gwq_u32(v+20);
         if(!s->scanning)return 0;
         s->scan_events++;s->last_scan_event=kind;s->last_scan_reason=reason;
+        if(!s->first_scan_ev_seen) {
+            s->first_scan_ev_seen=1;
+            s->first_scan_ev.event=kind;s->first_scan_ev.reason=reason;
+            s->first_scan_ev.freq=ev_freq;s->first_scan_ev.req_id=ev_req;
+            s->first_scan_ev.scan_id=ev_id;s->first_scan_ev.vdev_id=ev_vdev;
+        }
         if(s->scan_ev_log_count<8u) {
             struct gww_scan_ev_log *le=&s->scan_ev_log[s->scan_ev_log_count++];
             le->event=kind;le->reason=reason;le->freq=ev_freq;le->req_id=ev_req;le->scan_id=ev_id;le->vdev_id=ev_vdev;
@@ -281,7 +318,16 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             gww_complete(s,io,!reason?GWW_OK:reason==3?GWW_TIMEOUT:GWW_FIRMWARE);
         else if(kind==16 || (kind==64 && !s->scan_started))gww_complete(s,io,GWW_FIRMWARE);
     } else if(event==0x7001) {
-        v=gww_field(p,n,44,&z);if(!v || z<68)return gww_fail(s,GWW_FRAME);
+        /* Over-the-air management frames may carry optional/unknown trailing TLVs
+         * or be truncated. Never latch fatal GWW_FRAME and tear down en0 for a
+         * single unexpected management frame: drop it and record diagnostics. */
+        unsigned bad_tag=0,bad_len=0,stream_err=0;
+        v=gww_first_tlv_lenient(p,n,44,&z,&bad_tag,&bad_len,&stream_err);
+        if(!v || z<68) {
+            s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=8u;
+            if(!s->fail_reason){s->fail_event=event;s->fail_len=(unsigned)n;s->fail_tag=bad_tag?bad_tag:44u;s->fail_tlv_len=bad_len?bad_len:(unsigned)z;s->fail_reason=stream_err?10u:8u;}
+            return 0;
+        }
         unsigned chan=gwq_u32(v),snr=gwq_u32(v+4),len=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);
         int rssi=(int32_t)gwq_u32(v+44);
         /* Match Linux v6.12 ath12k_mgmt_rx_event: derive 2.4/5 GHz frequency
@@ -292,8 +338,12 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             else if(chan>=36 && chan<=165)freq=5000u+chan*5u;
         }
         if(rssi>=0 && snr>0 && snr<=95)rssi=(int)snr-95;
-        const uint8_t *bytes=gww_first_field(p,n,17,&z);
-        if(!bytes || len>z)return gww_fail(s,GWW_FRAME);
+        const uint8_t *bytes=gww_first_tlv_lenient(p,n,17,&z,&bad_tag,&bad_len,&stream_err);
+        if(!bytes || len>z) {
+            s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=9u;
+            if(!s->fail_reason){s->fail_event=event;s->fail_len=(unsigned)n;s->fail_tag=bad_tag?bad_tag:17u;s->fail_tlv_len=len>z?len:(bad_len?bad_len:(unsigned)z);s->fail_reason=stream_err?10u:9u;}
+            return 0;
+        }
         if(s->scanning) {
             s->mgmt_rx_events++;s->mgmt_rx_last_len=len;s->mgmt_rx_last_freq=freq;
             s->mgmt_rx_last_chan=chan;s->mgmt_rx_last_snr=snr;s->mgmt_rx_last_rssi=rssi;
@@ -301,6 +351,11 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
         }
         if(!status)gww_beacon(s,io,bytes,len,freq,rssi);
         else if(s->scanning && len && (bytes[0]==0x80 || bytes[0]==0x50)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=7;}
+        if(s->scanning && !s->first_mgmt_rx_seen) {
+            s->first_mgmt_rx_seen=1;s->first_mgmt_rx_len=len;s->first_mgmt_rx_status=status;
+            s->first_mgmt_rx_freq=freq;s->first_mgmt_rx_chan=chan;s->first_mgmt_rx_snr=snr;
+            s->first_mgmt_rx_rssi=rssi;s->first_mgmt_rx_fc=len?bytes[0]:0;s->first_mgmt_rx_bss=s->bss_count;
+        }
     }
     if(event==0x3a001 || event==0x3a003)(void)gwreg_receive(&s->regulatory,event,p,n);
     if(s->event)s->event(s->event_context,event,p,n);
@@ -312,21 +367,21 @@ static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsign
     if(!s || !io || !io->now_ms || !p || n<8 || n>max_frame || (pipe!=1&&pipe!=2))return GWW_ARGUMENT;
     if(s->error)return (int)s->error;
     unsigned endpoint=p[0],flags=p[1],len=gwq_u16(p+2),trailer=p[4];
-    if(len>n-8 || (flags&0xf0))return gww_fail(s,GWW_FRAME);
+    if(len>n-8 || (flags&0xf0))return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,(unsigned)n,flags,len,11u);
     p+=8;
     if(flags&2) {
-        if(trailer<4 || trailer>len)return gww_fail(s,GWW_FRAME);
+        if(trailer<4 || trailer>len)return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,len,flags,trailer,12u);
         const uint8_t *t=p+len-trailer;size_t left=trailer;
         while(left) {
-            if(left<4 || t[1]>left-4)return gww_fail(s,GWW_FRAME);
+            if(left<4 || t[1]>left-4)return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,(unsigned)left,t[0],left>=2?t[1]:0u,13u);
             if(t[0]==1) {
-                if(t[1]%4)return gww_fail(s,GWW_FRAME);
+                if(t[1]%4)return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,(unsigned)left,t[0],t[1],14u);
                 for(unsigned i=4;i<4u+t[1];i+=4)if(t[i]==s->endpoint && s->endpoint) {
                     /* Match Linux ath12k_htc_process_credit_report and OnePlus
                      * qca-wifi-host-cmn htc_process_credit_rpt: firmware may
                      * report credits exceeding initial credit_total (e.g. on
                      * SETUP_COMPLETE_EX); guard only against 8-bit overflow. */
-                    if(s->credits>255u || t[i+1]>255u-s->credits)return gww_fail(s,GWW_CREDITS);
+                    if(s->credits>255u || t[i+1]>255u-s->credits)return gww_fail_at(s,GWW_CREDITS,0xfff100u|endpoint,s->credits,t[i],t[i+1],15u);
                     s->credits+=t[i+1];
                 }
             }
@@ -616,6 +671,13 @@ static inline int gww_scan_begin(struct gww_state *s,const struct gww_io *io,con
     s->mgmt_rx_events=s->mgmt_rx_beacons=s->mgmt_rx_drops=s->mgmt_rx_drop_reason=0;
     s->mgmt_rx_last_len=s->mgmt_rx_last_freq=s->mgmt_rx_last_chan=s->mgmt_rx_last_snr=s->mgmt_rx_last_status=s->mgmt_rx_last_fc=0;
     s->mgmt_rx_last_rssi=0;
+    s->first_scan_ev_seen=0;
+    s->first_scan_ev.event=s->first_scan_ev.reason=s->first_scan_ev.freq=0;
+    s->first_scan_ev.req_id=s->first_scan_ev.scan_id=s->first_scan_ev.vdev_id=0;
+    s->first_mgmt_rx_seen=0;s->first_mgmt_rx_len=s->first_mgmt_rx_status=s->first_mgmt_rx_freq=0;
+    s->first_mgmt_rx_chan=s->first_mgmt_rx_snr=s->first_mgmt_rx_fc=s->first_mgmt_rx_bss=0;
+    s->first_mgmt_rx_rssi=0;
+    s->fail_event=s->fail_code=s->fail_len=s->fail_tag=s->fail_tlv_len=s->fail_reason=0;
     s->bss_count=0;for(unsigned i=0;i<GWW_BSS_MAX;i++)s->bss[i].ssid_len=0;
     s->scanning=1;s->scan_started=0;s->scan_deadline=io->now_ms(io->context)+20000;
     int e=gww_send(s,io,s->endpoint,cmd,off);if(e)gww_complete(s,io,(unsigned)e);return e;

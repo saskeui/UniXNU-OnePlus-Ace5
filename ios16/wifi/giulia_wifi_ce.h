@@ -21,9 +21,13 @@ struct gwc_io {
     uint8_t *memory;uint64_t dma;
 };
 struct gwc_ring { uint32_t reg,ptr,desc,remote,buffers,count,entry,buf_size,head,tail,status_tail,rx_buffer;unsigned pipe,status,active; };
-struct gwc_state { struct gwc_ring ring[7];unsigned active,error,quarantine; };
+struct gwc_state { struct gwc_ring ring[7];unsigned active,error,quarantine,fail_pipe,fail_flags,fail_len,fail_head,fail_tail,fail_code; };
 static inline unsigned gwc_reg(unsigned pipe,int rx) { return 0x1b80000u+pipe*0x2000u+(rx?0x1000:0); }
-static inline int gwc_fail(struct gwc_state *s,unsigned e) { if(!s->error)s->error=e;return (int)s->error; }
+static inline int gwc_fail_at(struct gwc_state *s,unsigned e,unsigned pipe,unsigned flags,unsigned len,unsigned head,unsigned tail) {
+    if(!s->error){s->error=e;s->fail_code=e;s->fail_pipe=pipe;s->fail_flags=flags;s->fail_len=len;s->fail_head=head;s->fail_tail=tail;}
+    return (int)s->error;
+}
+static inline int gwc_fail(struct gwc_state *s,unsigned e) { return gwc_fail_at(s,e,0,0,0,0,0); }
 static inline void gwc_reg64(const struct gwc_io *io,uint32_t reg,uint64_t n) {
     io->write(io->context,reg,(uint32_t)n);io->write(io->context,reg+4,(uint32_t)(n>>32));
 }
@@ -91,7 +95,7 @@ static inline int gwc_stop(struct gwc_state *s,const struct gwc_io *io) {
 }
 static inline int gwc_remote(struct gwc_state *s,const struct gwc_io *io,struct gwc_ring *r,uint32_t *slot) {
     io->sync(io->context,r->remote,4,0);uint32_t v=gwq_u32(io->memory+r->remote);
-    if(v>=r->count*r->entry || v%r->entry)return gwc_fail(s,GWC_POINTER);
+    if(v>=r->count*r->entry || v%r->entry)return gwc_fail_at(s,GWC_POINTER,r->pipe,0,v,r->head,r->tail);
     *slot=v/r->entry;return 0;
 }
 static inline int gwc_send(struct gwc_state *s,const struct gwc_io *io,unsigned pipe,const void *v,size_t n) {
@@ -120,18 +124,18 @@ static inline int gwc_poll(struct gwc_state *s,const struct gwc_io *io) {
         for(unsigned budget=0;status->tail!=head && budget<r->count-1;budget++) {
             unsigned slot=r->rx_buffer;size_t descriptor=status->desc+status->tail*16;
             io->sync(io->context,descriptor,16,0);uint32_t flags=gwq_u32(io->memory+descriptor);unsigned n=flags>>16;
-            if(!n || n>r->buf_size || (flags&0xe00u))return gwc_fail(s,GWC_LENGTH);
+            if(!n || n>r->buf_size || (flags&0xe00u))return gwc_fail_at(s,GWC_LENGTH,r->pipe,flags,n,head,status->tail);
             /* Completion implies this posted buffer was consumed. Never
              * derive a CPU pointer from a firmware descriptor address. */
             size_t buffer=r->buffers+slot*r->buf_size;io->sync(io->context,buffer,n,0);
-            if(io->receive(io->context,r->pipe,io->memory+buffer,n))return gwc_fail(s,GWC_LENGTH);
+            if(io->receive(io->context,r->pipe,io->memory+buffer,n))return gwc_fail_at(s,GWC_LENGTH,r->pipe,flags,n,head,status->tail);
             gwq_w32(io->memory+descriptor,0);io->sync(io->context,descriptor,16,1);
             status->tail=(status->tail+1)&(status->count-1);io->write(io->context,status->ptr+4,status->tail*4);
             /* The recycled buffer moves to the formerly empty ring slot;
              * rx_buffer describes buffer ownership, independently of head. */
             unsigned next=(r->head+1)&(r->count-1);uint32_t consumed;
             if(gwc_remote(s,io,r,&consumed))return (int)s->error;
-            if(next==consumed)return gwc_fail(s,GWC_POINTER);
+            if(next==consumed)return gwc_fail_at(s,GWC_POINTER,r->pipe,flags,n,r->head,consumed);
             gwq_w64(io->memory+r->desc+r->head*8,io->dma+buffer);
             io->sync(io->context,buffer,r->buf_size,1);io->sync(io->context,r->desc+r->head*8,8,1);
             r->head=next;io->write(io->context,r->ptr,r->head*2);

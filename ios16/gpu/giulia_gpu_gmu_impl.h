@@ -1782,6 +1782,56 @@ int GiuliaGPU::a750OfflineCommand()
     return rc;
 }
 
+/* Capture and log GX hang-state diagnostics strictly while GX is powered on,
+ * AHB fence is open (0), SMMU is clean, and GMU FW has no NMI/CM3 fault. */
+static void a750LogGxHangDiag(const struct gg_a750_ring_ops *ops,
+                              struct gg_a750_ring_result *diag,
+                              const char *tag)
+{
+    if(!ops || !diag)
+        return;
+    if(!gg_a750_ring_gx_safe(diag)) {
+        IOLog("GIULIA GPU A750 HANGDIAG[%s]: skipped=gx_unsafe pwr=%#x fnc=%#x gfsr=%#x cb0=%#x cb2=%#x fw=%#x irq=%#x\n",
+              tag ? tag : "?",
+              (unsigned)diag->gmu_gx_pwr_clk, (unsigned)diag->gmu_ahb_fence,
+              (unsigned)diag->smmu_gfsr, (unsigned)diag->cb0_fsr,
+              (unsigned)diag->cb2_fsr, (unsigned)diag->gmu_fw_init,
+              (unsigned)diag->gmu_irq_info);
+        return;
+    }
+
+    uint32_t rbbm = 0u, rbbm3 = 0u, cpInt = 0u, hwFlt = 0u, prot = 0u;
+    uint32_t st1 = 0u, sqeCntl = 0u, sqePc = 0u, ib1Lo = 0u, ib1Hi = 0u, ib1Rem = 0u;
+
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS, &rbbm);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_RBBM_STATUS3, &rbbm3);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_INTERRUPT_STATUS, &cpInt);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_HW_FAULT, &hwFlt);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_PROTECT_STATUS, &prot);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_STATUS_1, &st1);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_SQE_CNTL, &sqeCntl);
+    if(gg_a750_ring_gpu_wr(ops, GG_A750_W_CP_SQE_STAT_ADDR, 0u) == 0 &&
+       (!ops->barrier || ops->barrier(ops->cookie) == 0))
+        (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_SQE_STAT_DATA, &sqePc);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_IB1_BASE_LO, &ib1Lo);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_IB1_BASE_HI, &ib1Hi);
+    (void)gg_a750_ring_gpu_rd(ops, GG_A750_W_CP_IB1_REM_SIZE, &ib1Rem);
+
+    diag->rbbm_status_after = rbbm;
+    diag->rbbm_status3 = rbbm3;
+    diag->cp_int_status = cpInt;
+    diag->cp_hw_fault = hwFlt;
+    diag->cp_protect_status = prot;
+    diag->cp_sqe_pc = sqePc;
+
+    uint64_t ib1Base = ((uint64_t)ib1Hi << 32) | (uint64_t)ib1Lo;
+    IOLog("GIULIA GPU A750 HANGDIAG[%s]: rbbm=%#x rbbm3=%#x cp_int=%#x hw_flt=%#x prot=%#x st1=%#x sqe_cntl=%#x sqe_pc=%#x ib1=0x%llx rem=%#x\n",
+          tag ? tag : "?",
+          (unsigned)rbbm, (unsigned)rbbm3, (unsigned)cpInt, (unsigned)hwFlt,
+          (unsigned)prot, (unsigned)st1, (unsigned)sqeCntl, (unsigned)sqePc,
+          (unsigned long long)ib1Base, (unsigned)ib1Rem);
+}
+
 /* Bounded periodic AO-only watchdog tick (ZERO GX reads; ZERO MMIO when offline). */
 void GiuliaGPU::a750WatchdogTick()
 {
@@ -1799,6 +1849,7 @@ void GiuliaGPU::a750WatchdogTick()
                   (unsigned long long)liveState->lastDiag.cb0_far,
                   (unsigned)liveState->lastDiag.gmu_gx_pwr_clk, (unsigned)liveState->lastDiag.gmu_ahb_fence,
                   (unsigned)liveState->lastDiag.rbbm_int_0_status, (unsigned)liveState->lastDiag.gmu_fw_init);
+            a750LogGxHangDiag(&liveState->ringOps, &liveState->lastDiag, "watchdog");
             (void)a750OfflineLocked(true);
         }
     }
@@ -2709,11 +2760,11 @@ int GiuliaGPU::a750Draw3dCommand()
                         rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
                                                    &flatSub, &flatWait);
                     }
+                    gmuProbeBarrier();
+                    flatBg = rtWords[0];
+                    flatCen = rtWords[GG_A750_D3D_SAMPLE_CEN_Y * GG_A750_D3D_WIDTH +
+                                      GG_A750_D3D_SAMPLE_CEN_X];
                     if(rc == GGU_OK) {
-                        gmuProbeBarrier();
-                        flatBg = rtWords[0];
-                        flatCen = rtWords[GG_A750_D3D_SAMPLE_CEN_Y * GG_A750_D3D_WIDTH +
-                                          GG_A750_D3D_SAMPLE_CEN_X];
                         flatOk = (uint32_t)gg_a750_draw3d_verify_flat_vol(
                             rtWords, &flatLit, &flatInMis, &flatBgMis, &flatCrc);
                         a750RingCheckpoint(NULL, "d3d_flat_done", flatOk, flatLit);
@@ -2735,11 +2786,11 @@ int GiuliaGPU::a750Draw3dCommand()
                         rc = a750LiveSubmitAndWait(this, ctx, ibBo.handle, ibBo.iova, pos,
                                                    &gradSub, &gradWait);
                     }
+                    gmuProbeBarrier();
+                    gradBg = rtWords[0];
+                    gradCen = rtWords[GG_A750_D3D_SAMPLE_CEN_Y * GG_A750_D3D_WIDTH +
+                                      GG_A750_D3D_SAMPLE_CEN_X];
                     if(rc == GGU_OK) {
-                        gmuProbeBarrier();
-                        gradBg = rtWords[0];
-                        gradCen = rtWords[GG_A750_D3D_SAMPLE_CEN_Y * GG_A750_D3D_WIDTH +
-                                          GG_A750_D3D_SAMPLE_CEN_X];
                         gradRV = rtWords[GG_A750_D3D_SAMPLE_RV_Y * GG_A750_D3D_WIDTH +
                                          GG_A750_D3D_SAMPLE_RV_X];
                         gradGV = rtWords[GG_A750_D3D_SAMPLE_GV_Y * GG_A750_D3D_WIDTH +
@@ -2766,6 +2817,8 @@ int GiuliaGPU::a750Draw3dCommand()
                 cb0Far = liveState->lastDiag.cb0_far;
                 rbbmIrq = liveState->lastDiag.rbbm_int_0_status;
                 tlbAfter = liveState->cb0.tlb_flushes;
+                if(rc != GGU_OK)
+                    a750LogGxHangDiag(&liveState->ringOps, &liveState->lastDiag, "draw3d");
             }
             IOLockUnlock(liveLock);
         }

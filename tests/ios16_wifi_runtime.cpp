@@ -73,6 +73,10 @@ static void IOLockLock(IOLock *l) {
     assert(l);if(!l->mutex.try_lock()){++lockWaits;l->mutex.lock();}
     assert(!l->locked);l->locked=true;++l->entries;
 }
+static bool IOLockTryLock(IOLock *l) {
+    assert(l);if(!l->mutex.try_lock())return false;
+    assert(!l->locked);l->locked=true;++l->entries;return true;
+}
 static void IOLockUnlock(IOLock *l) { assert(l && l->locked);l->locked=false;l->mutex.unlock(); }
 static void IOLockFree(IOLock *l) {assert(!l->locked && locks);--locks;delete l;}
 static uint64_t runtimeNow=1000;
@@ -223,8 +227,9 @@ static void gw_qmp_stop(giulia_wifi_runtime *) {}
 #include "wifi_mapping_under_test.inc"
 #include "wifi_runtime_under_test.inc"
 static giulia_wifi_runtime *finishingWorker;
-static unsigned sleepCalls;
+static unsigned sleepCalls,tryLockSleeps;
 static void IOSleep(unsigned milliseconds) {
+    if(!finishingWorker && milliseconds==1){++tryLockSleeps;return;}
     assert(milliseconds==5 && finishingWorker && finishingWorker->stopping);
     ++sleepCalls;finishingWorker->worker_running=0;
 }
@@ -469,6 +474,16 @@ static void allocation_and_shutdown() {
         assert(buffers==2 && maps==1 && descriptors==1 && r.memory && r.dma.cpu);
         r.quarantine=r.mhi.quarantined=0;gw_shutdown(&r);assert(!buffers && !maps && !descriptors);
     }
+    // After gwm_fail() resets MHI (mhi.error!=0, bus_master==0), gw_shutdown() must
+    // quarantine active CE/DP instead of poking UMAC/CE BAR windows mid-reset.
+    {
+        giulia_wifi_runtime r={};assert(gw_allocate(&r));assert(gw_map_region(&r,GWMAP_ROOT));
+        r.mhi.error=GWM_REGISTER;r.mhi.bus_master=0;r.ce.active=1;r.dp.prepared=1;
+        gw_shutdown(&r);
+        assert(r.quarantine==1 && buffers==2 && maps==1 && descriptors==1);
+        r.ce.active=0;r.dp.prepared=0;r.quarantine=0;r.mhi.error=0;
+        gw_shutdown(&r);assert(!buffers && !maps && !descriptors);
+    }
     // Provider destruction reclaims failed startup allocations; asynchronous
     // users/QMP/DMA keep the runtime alive until their ownership is resolved.
     for(unsigned reason=0;reason<6;reason++) {
@@ -582,6 +597,14 @@ static void terminal_scan_and_bss() {
     r.wmi.scan_ev_log[0]={1,0,2412,0xa001,0xa005,0};
     r.wmi.scan_ev_log[1]={2,0,0,0xa001,0xa005,0};
     gw_log_bss_snapshot(&r,"terminal");assert(!f.lock.locked);
+    // When r->lock is held by a stalled worker, bounded IOLockTryLock returns lock-busy (3) without deadlocking.
+    IOLockLock(&f.lock);
+    unsigned priorSleeps=tryLockSleeps;
+    assert(gw_terminal_queue_scan(&r,1)==3 && tryLockSleeps-priorSleeps==200u);
+    priorSleeps=tryLockSleeps;
+    gw_log_bss_snapshot(&r,"stalled");
+    assert(tryLockSleeps-priorSleeps==200u && f.lock.locked);
+    IOLockUnlock(&f.lock);
     gw_notice(&r,0,0xa005);assert(r.scan_dump_pending==1 && r.scan_notice_pending==1);
 }
 

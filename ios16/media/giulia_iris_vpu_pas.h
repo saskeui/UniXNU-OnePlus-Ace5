@@ -659,6 +659,110 @@ static inline void givp_memcpy(void *dst, const void *src, size_t n)
     }
 }
 
+/* Device-nGnRnE (kIOMapInhibitCache) / WriteCombine (Normal-NC) safe DMA
+ * accessors: volatile scalar ops prevent Clang from lowering loops to
+ * bzero/DC ZVA or unaligned NEON stp q instructions (SM8650 ESR=0x96000061). */
+static inline void givp_dma_store64(volatile uint64_t *slot, uint64_t val)
+{
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    __asm__ volatile("str %0, [%1]" :: "r"(val), "r"(slot) : "memory");
+#else
+    *slot = val;
+#endif
+}
+
+static inline void givp_dma_store8(volatile uint8_t *slot, uint8_t val)
+{
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    __asm__ volatile("strb %w0, [%1]" :: "r"((uint32_t)val), "r"(slot) : "memory");
+#else
+    *slot = val;
+#endif
+}
+
+static inline uint8_t givp_dma_load8(const volatile uint8_t *slot)
+{
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    uint32_t v;
+    __asm__ volatile("ldrb %w0, [%1]" : "=r"(v) : "r"(slot) : "memory");
+    return (uint8_t)v;
+#else
+    return *slot;
+#endif
+}
+
+static inline uint32_t givp_dma_rd32(const uint8_t *p)
+{
+    const volatile uint8_t *vp = (const volatile uint8_t *)p;
+    return (uint32_t)givp_dma_load8(vp)
+        | ((uint32_t)givp_dma_load8(vp + 1) << 8u)
+        | ((uint32_t)givp_dma_load8(vp + 2) << 16u)
+        | ((uint32_t)givp_dma_load8(vp + 3) << 24u);
+}
+
+static inline void givp_dma_wr16(uint8_t *p, uint16_t v)
+{
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    givp_dma_store8(vp, (uint8_t)(v & 0xffu));
+    givp_dma_store8(vp + 1, (uint8_t)((v >> 8u) & 0xffu));
+}
+
+static inline void givp_dma_wr32(uint8_t *p, uint32_t v)
+{
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    givp_dma_store8(vp, (uint8_t)(v & 0xffu));
+    givp_dma_store8(vp + 1, (uint8_t)((v >> 8u) & 0xffu));
+    givp_dma_store8(vp + 2, (uint8_t)((v >> 16u) & 0xffu));
+    givp_dma_store8(vp + 3, (uint8_t)((v >> 24u) & 0xffu));
+}
+
+static inline void givp_dma_wr64(uint8_t *p, uint64_t v)
+{
+    givp_dma_wr32(p, (uint32_t)(v & UINT64_C(0xffffffff)));
+    givp_dma_wr32(p + 4, (uint32_t)(v >> 32u));
+}
+
+static inline void givp_dma_memzero(void *dst, size_t n)
+{
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+    size_t i = 0u;
+
+    while (i < n && (((uintptr_t)(p + i) & 7u) != 0u)) {
+        givp_dma_store8(p + i, 0u);
+        ++i;
+    }
+    while (n - i >= 8u) {
+        givp_dma_store64((volatile uint64_t *)(uintptr_t)(p + i), UINT64_C(0));
+        i += 8u;
+    }
+    while (i < n) {
+        givp_dma_store8(p + i, 0u);
+        ++i;
+    }
+}
+
+static inline void givp_dma_memcpy_to(void *dst, const void *src, size_t n)
+{
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t i;
+
+    for (i = 0u; i < n; ++i) {
+        givp_dma_store8(d + i, s[i]);
+    }
+}
+
+static inline void givp_dma_memcpy_from(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const volatile uint8_t *s = (const volatile uint8_t *)src;
+    size_t i;
+
+    for (i = 0u; i < n; ++i) {
+        d[i] = givp_dma_load8(s + i);
+    }
+}
+
 static inline int givp_is_all_zero(const uint8_t *p, size_t n)
 {
     size_t i;
@@ -1868,18 +1972,18 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
         }
     }
 
-    givp_memzero(ring->qtbl_va, (size_t)slab_bytes);
+    givp_dma_memzero(ring->qtbl_va, (size_t)slab_bytes);
 
     /* Populate wire-exact 456-byte Queue Table Header at offset 0 of QTBL page. */
-    givp_wr32(ring->qtbl_va + 0, 0u);                                    /* version */
-    givp_wr32(ring->qtbl_va + 4, (uint32_t)sizeof(struct givp_hfi_queue_table_header)); /* 456 */
-    givp_wr32(ring->qtbl_va + 8, 288u);                                  /* qhdr0_offset */
-    givp_wr32(ring->qtbl_va + 12, (uint32_t)sizeof(struct givp_hfi_queue_header));      /* 56 */
-    givp_wr32(ring->qtbl_va + 16, GIVP_HFI_NUM_QUEUES);                  /* num_q = 3 */
-    givp_wr32(ring->qtbl_va + 20, GIVP_HFI_NUM_QUEUES);                  /* num_active_q = 3 */
-    givp_wr64(ring->qtbl_va + 24, (uint64_t)ring->qtbl_iova);            /* device_addr */
+    givp_dma_wr32(ring->qtbl_va + 0, 0u);                                    /* version */
+    givp_dma_wr32(ring->qtbl_va + 4, (uint32_t)sizeof(struct givp_hfi_queue_table_header)); /* 456 */
+    givp_dma_wr32(ring->qtbl_va + 8, 288u);                                  /* qhdr0_offset */
+    givp_dma_wr32(ring->qtbl_va + 12, (uint32_t)sizeof(struct givp_hfi_queue_header));      /* 56 */
+    givp_dma_wr32(ring->qtbl_va + 16, GIVP_HFI_NUM_QUEUES);                  /* num_q = 3 */
+    givp_dma_wr32(ring->qtbl_va + 20, GIVP_HFI_NUM_QUEUES);                  /* num_active_q = 3 */
+    givp_dma_wr64(ring->qtbl_va + 24, (uint64_t)ring->qtbl_iova);            /* device_addr */
     for (i = 0u; i < (uint32_t)(sizeof(k_qname) - 1u); ++i) {
-        ring->qtbl_va[32u + i] = (uint8_t)k_qname[i];
+        givp_dma_store8((volatile uint8_t *)(ring->qtbl_va + 32u + i), (uint8_t)k_qname[i]);
     }
 
     /* Populate CMD (0), MSG (1), DBG (2) queue headers (56 bytes each at offset 288). */
@@ -1890,26 +1994,26 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
         qh = ring->qtbl_va + 288u + qid * 56u;
         q_iova = ring->qtbl_iova + givp_hfi_queue_offset(qid, ring->queue_bytes);
 
-        givp_wr32(qh + 0, GIVP_HFI_QUEUE_ACTIVE);      /* status */
-        givp_wr32(qh + 4, q_iova);                     /* start_addr */
-        givp_wr16(qh + 8, (uint16_t)qid);              /* queue_type */
-        givp_wr16(qh + 10, GIVP_HFI_QHDR_DEFAULT_TYPE);/* header_type = 0x0101 */
-        givp_wr32(qh + 12, ring->queue_bytes / 4u);    /* q_size in u32 words */
-        givp_wr32(qh + 16, 0u);                        /* pkt_size = 0 (variable) */
-        givp_wr32(qh + 20, 0u);                        /* pkt_drop_cnt */
-        givp_wr32(qh + 24, 1u);                        /* rx_wm */
-        givp_wr32(qh + 28, 1u);                        /* tx_wm */
-        givp_wr32(qh + 32, (qid == GIVP_HFI_QID_DBG) ? 0u : 1u); /* rx_req */
-        givp_wr32(qh + 36, 0u);                        /* tx_req */
-        givp_wr32(qh + 40, 0u);                        /* rx_irq_status */
-        givp_wr32(qh + 44, 0u);                        /* tx_irq_status */
-        givp_wr32(qh + 48, 0u);                        /* read_idx */
-        givp_wr32(qh + 52, 0u);                        /* write_idx */
+        givp_dma_wr32(qh + 0, GIVP_HFI_QUEUE_ACTIVE);      /* status */
+        givp_dma_wr32(qh + 4, q_iova);                     /* start_addr */
+        givp_dma_wr16(qh + 8, (uint16_t)qid);              /* queue_type */
+        givp_dma_wr16(qh + 10, GIVP_HFI_QHDR_DEFAULT_TYPE);/* header_type = 0x0101 */
+        givp_dma_wr32(qh + 12, ring->queue_bytes / 4u);    /* q_size in u32 words */
+        givp_dma_wr32(qh + 16, 0u);                        /* pkt_size = 0 (variable) */
+        givp_dma_wr32(qh + 20, 0u);                        /* pkt_drop_cnt */
+        givp_dma_wr32(qh + 24, 1u);                        /* rx_wm */
+        givp_dma_wr32(qh + 28, 1u);                        /* tx_wm */
+        givp_dma_wr32(qh + 32, (qid == GIVP_HFI_QID_DBG) ? 0u : 1u); /* rx_req */
+        givp_dma_wr32(qh + 36, 0u);                        /* tx_req */
+        givp_dma_wr32(qh + 40, 0u);                        /* rx_irq_status */
+        givp_dma_wr32(qh + 44, 0u);                        /* tx_irq_status */
+        givp_dma_wr32(qh + 48, 0u);                        /* read_idx */
+        givp_dma_wr32(qh + 52, 0u);                        /* write_idx */
     }
 
     if (ring->sfr_va) {
-        givp_memzero(ring->sfr_va, (size_t)GIVP_HFI_SFR_BYTES);
-        givp_wr32(ring->sfr_va, GIVP_HFI_SFR_BYTES);
+        givp_dma_memzero(ring->sfr_va, (size_t)GIVP_HFI_SFR_BYTES);
+        givp_dma_wr32(ring->sfr_va, GIVP_HFI_SFR_BYTES);
         rc = ops->cache_clean(ops->cookie, ring->sfr_phys, ring->sfr_va,
                               (size_t)GIVP_HFI_SFR_BYTES);
         if (rc != 0) {
@@ -1920,9 +2024,9 @@ static inline int givp_hfi_init_queues(const struct givp_ops *ops,
     }
 
     if (ring->mmap_va) {
-        givp_memzero(ring->mmap_va, (size_t)GIVP_HFI_MMAP_BYTES);
+        givp_dma_memzero(ring->mmap_va, (size_t)GIVP_HFI_MMAP_BYTES);
         /* HFI_MMAP_ADDR v1 payload header (OnePlus venus_hfi_queue.c:305). */
-        givp_wr32(ring->mmap_va, UINT32_C(1));
+        givp_dma_wr32(ring->mmap_va, UINT32_C(1));
         rc = ops->cache_clean(ops->cookie, ring->mmap_phys, ring->mmap_va,
                               (size_t)GIVP_HFI_MMAP_BYTES);
         if (rc != 0) {
@@ -1980,14 +2084,14 @@ static inline int givp_hfi_queue_write(const struct givp_ops *ops,
 
     qh = ring->qtbl_va + 288u + qid * 56u;
     qbase = ring->qtbl_va + givp_hfi_queue_offset(qid, ring->queue_bytes);
-    q_words = givp_rd32(qh + 12);
+    q_words = givp_dma_rd32(qh + 12);
     q_bytes = ring->queue_bytes;
     if (q_words != q_bytes / 4u) {
         return GIVP_ERR_HFI_QUEUE;
     }
 
-    rd_idx = givp_rd32(qh + 48);
-    wr_idx = givp_rd32(qh + 52);
+    rd_idx = givp_dma_rd32(qh + 48);
+    wr_idx = givp_dma_rd32(qh + 52);
     if (rd_idx >= q_words || wr_idx >= q_words) {
         return GIVP_ERR_HFI_QUEUE;
     }
@@ -2004,15 +2108,15 @@ static inline int givp_hfi_queue_write(const struct givp_ops *ops,
         return GIVP_ERR_HFI_QUEUE;
     }
 
-    givp_wr32(qh + 36, 0u); /* tx_req = 0 */
+    givp_dma_wr32(qh + 36, 0u); /* tx_req = 0 */
     new_wr_off = wr_off + pkt_bytes;
     if (new_wr_off < q_bytes) {
-        givp_memcpy(qbase + wr_off, pkt, (size_t)pkt_bytes);
+        givp_dma_memcpy_to(qbase + wr_off, pkt, (size_t)pkt_bytes);
     } else {
         first_part = q_bytes - wr_off;
-        givp_memcpy(qbase + wr_off, pkt, (size_t)first_part);
+        givp_dma_memcpy_to(qbase + wr_off, pkt, (size_t)first_part);
         if (pkt_bytes > first_part) {
-            givp_memcpy(qbase, pkt + first_part, (size_t)(pkt_bytes - first_part));
+            givp_dma_memcpy_to(qbase, pkt + first_part, (size_t)(pkt_bytes - first_part));
         }
         new_wr_off -= q_bytes;
     }
@@ -2027,7 +2131,7 @@ static inline int givp_hfi_queue_write(const struct givp_ops *ops,
     }
     ++st->cache_clean_calls;
 
-    givp_wr32(qh + 52, new_wr_off / 4u);
+    givp_dma_wr32(qh + 52, new_wr_off / 4u);
     rc = ops->cache_clean(ops->cookie, ring->qtbl_phys + 288u + (uint64_t)(qid * 56u),
                           qh, 56u);
     if (rc != 0) {
@@ -2069,14 +2173,14 @@ static inline int givp_hfi_queue_read(const struct givp_ops *ops,
 
     qh = ring->qtbl_va + 288u + qid * 56u;
     qbase = ring->qtbl_va + givp_hfi_queue_offset(qid, ring->queue_bytes);
-    q_words = givp_rd32(qh + 12);
+    q_words = givp_dma_rd32(qh + 12);
     q_bytes = ring->queue_bytes;
     if (q_words != q_bytes / 4u) {
         return GIVP_ERR_HFI_QUEUE;
     }
 
-    rd_idx = givp_rd32(qh + 48);
-    wr_idx = givp_rd32(qh + 52);
+    rd_idx = givp_dma_rd32(qh + 48);
+    wr_idx = givp_dma_rd32(qh + 52);
     if (rd_idx >= q_words || wr_idx >= q_words || rd_idx == wr_idx) {
         return GIVP_ERR_HFI_QUEUE;
     }
@@ -2090,7 +2194,7 @@ static inline int givp_hfi_queue_read(const struct givp_ops *ops,
     }
 
     /* First 32-bit word of every HFIv2 message is total packet size in bytes. */
-    pkt_size = givp_rd32(qbase + rd_off);
+    pkt_size = givp_dma_rd32(qbase + rd_off);
     if (pkt_size < (uint32_t)sizeof(struct givp_hfi_header)
         || pkt_size > out_cap
         || pkt_size > avail_bytes
@@ -2100,17 +2204,17 @@ static inline int givp_hfi_queue_read(const struct givp_ops *ops,
 
     new_rd_off = rd_off + pkt_size;
     if (new_rd_off < q_bytes) {
-        givp_memcpy(out_pkt, qbase + rd_off, (size_t)pkt_size);
+        givp_dma_memcpy_from(out_pkt, qbase + rd_off, (size_t)pkt_size);
     } else {
         first_part = q_bytes - rd_off;
-        givp_memcpy(out_pkt, qbase + rd_off, (size_t)first_part);
+        givp_dma_memcpy_from(out_pkt, qbase + rd_off, (size_t)first_part);
         if (pkt_size > first_part) {
-            givp_memcpy(out_pkt + first_part, qbase, (size_t)(pkt_size - first_part));
+            givp_dma_memcpy_from(out_pkt + first_part, qbase, (size_t)(pkt_size - first_part));
         }
         new_rd_off -= q_bytes;
     }
 
-    givp_wr32(qh + 48, new_rd_off / 4u);
+    givp_dma_wr32(qh + 48, new_rd_off / 4u);
     rc = ops->cache_clean(ops->cookie, ring->qtbl_phys + 288u + (uint64_t)(qid * 56u),
                           qh, 56u);
     if (rc != 0) {
@@ -3216,25 +3320,31 @@ static inline int givp_smmu_build_tables(const struct givp_smmu_map_spec *spec,
         sfr_l3_base = (spec->sfr_iova >> 12u) & UINT32_C(0x1ff);
     }
 
+    /* tables is mapped kIOMapInhibitCache (Device-nGnRnE): emit strictly aligned
+     * scalar 64-bit stores so Clang can never vectorize to unaligned stp q or
+     * lower zero-fill to bzero/DC ZVA (Wave 13 live panic: ESR=0x96000061). */
+    volatile uint64_t *vt = (volatile uint64_t *)tables;
     for (i = 0u; i < GIVP_SMMU_TABLES_BYTES / 8u; ++i) {
-        tables[i] = 0u;
+        givp_dma_store64(vt + i, UINT64_C(0));
     }
 
     l1_idx = (spec->qtbl_iova >> 30u) & 3u;
     l2_idx = (spec->qtbl_iova >> 21u) & UINT32_C(0x1ff);
-    tables[l1_idx] = (spec->table_pa + UINT64_C(0x1000)) | GIVP_SMMU_PTE_TABLE_ATTRS;
-    tables[512u + l2_idx] = (spec->table_pa + UINT64_C(0x2000)) | GIVP_SMMU_PTE_TABLE_ATTRS;
+    givp_dma_store64(vt + l1_idx,
+                     (spec->table_pa + UINT64_C(0x1000)) | GIVP_SMMU_PTE_TABLE_ATTRS);
+    givp_dma_store64(vt + 512u + l2_idx,
+                     (spec->table_pa + UINT64_C(0x2000)) | GIVP_SMMU_PTE_TABLE_ATTRS);
 
     pte_attrs = spec->use_wb_pte ? GIVP_SMMU_PTE_L3_WB_ATTRS : GIVP_SMMU_PTE_L3_NC_ATTRS;
     qtbl_pages = spec->qtbl_bytes / GIVP_PAGE_BYTES;
     qtbl_l3_base = (spec->qtbl_iova >> 12u) & UINT32_C(0x1ff);
     for (i = 0u; i < qtbl_pages; ++i) {
-        tables[1024u + qtbl_l3_base + i] =
-            (spec->qtbl_pa + (uint64_t)i * (uint64_t)GIVP_PAGE_BYTES) | pte_attrs;
+        givp_dma_store64(vt + 1024u + qtbl_l3_base + i,
+                         (spec->qtbl_pa + (uint64_t)i * (uint64_t)GIVP_PAGE_BYTES) | pte_attrs);
     }
     for (i = 0u; i < sfr_pages; ++i) {
-        tables[1024u + sfr_l3_base + i] =
-            (spec->sfr_pa + (uint64_t)i * (uint64_t)GIVP_PAGE_BYTES) | pte_attrs;
+        givp_dma_store64(vt + 1024u + sfr_l3_base + i,
+                         (spec->sfr_pa + (uint64_t)i * (uint64_t)GIVP_PAGE_BYTES) | pte_attrs);
     }
     return GIVP_SMMU_OK;
 }
