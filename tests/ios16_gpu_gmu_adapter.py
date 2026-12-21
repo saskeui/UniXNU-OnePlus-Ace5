@@ -108,6 +108,7 @@ struct GiuliaGPU {
     int a750ComputeCommand();
     int a750Draw3dCommand();
     int a750TexCommand();
+    int a750PresentCommand();
     int a750OfflineLocked(bool);
     void a750WatchdogTick();
     bool isLiveOnline() const;
