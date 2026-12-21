@@ -71,6 +71,7 @@ bool gpuHostRangeValid(const void *, uint64_t, uint64_t, size_t);
 #include "giulia_platform_power.h"
 #include "giulia_gpu_control.h"
 #include "giulia_gpu_terminal.h"
+extern "C" int giulia_screen_present_rgba_tile(const uint32_t *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, uint32_t);
 struct GiuliaGPU {
     unsigned mode, reservationCount, firmwarePowerState, hfiIndex;
     bool hostPrepared, firmwareVerified, smmuActive, gmuFaulted;
