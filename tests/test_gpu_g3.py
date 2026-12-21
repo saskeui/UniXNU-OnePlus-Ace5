@@ -1627,9 +1627,10 @@ int main()
         g_logs.clear();
         assert(gpu.a750Draw3dCommand() == 0);
         assert(!gpu.isLiveOnline());
-        assert(has_log("GIULIA GPU A750 DRAW3D: bo ib=0x43a00000 sh=0x43a04000 vb=0x43a08000 rt=0x43a0c000"));
-        assert(has_log("GIULIA GPU A750 DRAW3D: flat ok=1 lit=1128 in_mis=0 bg_mis=0 bg=0xff101820 c0=0xff33aa55 crc=0x91991dd8"));
-        assert(has_log("GIULIA GPU A750 DRAW3D: grad ok=1 lit=1128 mis=0 bg_mis=0 crc=0x8bf9c7e1"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: bo ib=0x43a00000 sh=0x43a04000 vb=0x43a08000 rt=0x43a0c000 bc=0x43a09000"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: bc last="));
+        assert(has_log("GIULIA GPU A750 DRAW3D: flat ok=1 verified=1 lit=1128 in_mis=0 bg_mis=0 bg=0xff101820 c0=0xff33aa55 crc=0x91991dd8"));
+        assert(has_log("GIULIA GPU A750 DRAW3D: grad ok=1 verified=1 lit=1128 mis=0 bg_mis=0 crc=0x8bf9c7e1"));
         assert(has_log("GIULIA GPU A750 DRAW3D: grad_px bg=0xff101820"));
         assert(has_log("kept_online=0"));
         assert(has_log("GIULIA GPU A750 DRAW3D: result=ok err=0 flat_ok=1 grad_ok=1 acceleration=0"));
