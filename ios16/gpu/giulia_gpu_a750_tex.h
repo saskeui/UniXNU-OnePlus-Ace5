@@ -490,7 +490,7 @@ static inline int gg_a750_tex_build_ib1(uint32_t *out, uint32_t cap, uint32_t *p
         return rc;
 
     /* Step 2: FD750 3D static init preamble (sets THREAD_BOTH, PIPE_SET_BR_OFFSET,
-     * switches to BR_NO_CB for RB_UNKNOWN_8E09) + TPL1 bicubic table[0..4] */
+     * switches back to THREAD_BR with bit 27 clear for RB_UNKNOWN_8E09) + TPL1 bicubic table[0..4] */
     if (emit_init) {
         rc = gg_a750_draw3d_build_init_preamble(out, cap, pos);
         if (rc != GGU_OK)

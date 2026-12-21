@@ -243,6 +243,7 @@ struct mock_hw {
     uint32_t reg_ctrl_status;
     uint32_t reg_qtbl_info;
     uint32_t reg_qtbl_addr;
+    uint32_t reg_sciacmdarg3;
     uint32_t reg_mmap_addr;
     uint32_t reg_uc_addr;
     uint32_t reg_uc_size;
@@ -251,12 +252,25 @@ struct mock_hw {
     uint32_t reg_x2rpmh;
     uint32_t reg_core_clk_cfg;
     uint32_t reg_preset_a013c;
+    uint32_t reg_noc_qos[10];
     uint32_t reg_intr_mask;
     uint32_t reg_intr_status;
     uint32_t reg_core_pwr_stat;
     uint32_t reg_vcodec_idle0;
     uint32_t reg_aon_lpi_ctrl;
     uint32_t reg_aon_lpi_stat;
+    uint32_t reg_cpu_lpi_ctrl;
+    uint32_t reg_cpu_lpi_stat;
+    uint32_t reg_dbg_lpi_ctrl;
+    uint32_t reg_dbg_lpi_stat;
+    uint32_t reg_tz_axi_clk;
+    uint32_t reg_tz_qns_reset;
+    uint32_t qns_reset_seq[4];
+    uint32_t qns_reset_writes;
+    uint32_t axi_clk_seq[4];
+    uint32_t axi_clk_writes;
+    uint32_t cpu_lpi_writes;
+    uint32_t dbg_lpi_writes;
     uint32_t lpi_busy_retries;
     uint32_t lpi_ctrl_writes;
     int ctrl_polls;
@@ -564,6 +578,42 @@ static uint32_t mock_mmio_read32(void *cookie, uint32_t offset)
     if (offset == GIVP_REG_UC_REGION_SIZE) {
         return hw->reg_uc_size;
     }
+    if (offset == GIVP_REG_QTBL_INFO) {
+        return hw->reg_qtbl_info;
+    }
+    if (offset == GIVP_REG_QTBL_ADDR) {
+        return hw->reg_qtbl_addr;
+    }
+    if (offset == GIVP_REG_SCIACMDARG3) {
+        return hw->reg_sciacmdarg3;
+    }
+    if (offset == GIVP_REG_SFR_ADDR) {
+        return hw->reg_sfr_addr;
+    }
+    if (offset == GIVP_REG_MMAP_ADDR) {
+        return hw->reg_mmap_addr;
+    }
+    if (offset == GIVP_REG_CPU_CS_PRESET_A013C) {
+        return hw->reg_preset_a013c;
+    }
+    if (offset == GIVP_REG_WRAPPER_CPU_LPI_CTRL) {
+        return hw->reg_cpu_lpi_ctrl;
+    }
+    if (offset == GIVP_REG_WRAPPER_CPU_LPI_STAT) {
+        return hw->reg_cpu_lpi_stat;
+    }
+    if (offset == GIVP_REG_WRAPPER_DBG_LPI_CTRL) {
+        return hw->reg_dbg_lpi_ctrl;
+    }
+    if (offset == GIVP_REG_WRAPPER_DBG_LPI_STAT) {
+        return hw->reg_dbg_lpi_stat;
+    }
+    if (offset == GIVP_REG_WRAPPER_TZ_AXI_CLK) {
+        return hw->reg_tz_axi_clk;
+    }
+    if (offset == GIVP_REG_WRAPPER_TZ_QNS_RESET) {
+        return hw->reg_tz_qns_reset;
+    }
     if (offset == GIVP_REG_WRAPPER_CORE_PWR_STAT) {
         return hw->reg_core_pwr_stat;
     }
@@ -607,6 +657,7 @@ static void mock_mmio_write32(void *cookie, uint32_t offset, uint32_t val)
     else if (offset == GIVP_REG_UC_REGION_SIZE) hw->reg_uc_size = val;
     else if (offset == GIVP_REG_QTBL_ADDR) hw->reg_qtbl_addr = val;
     else if (offset == GIVP_REG_QTBL_INFO) hw->reg_qtbl_info = val;
+    else if (offset == GIVP_REG_SCIACMDARG3) hw->reg_sciacmdarg3 = val;
     else if (offset == GIVP_REG_MMAP_ADDR) hw->reg_mmap_addr = val;
     else if (offset == GIVP_REG_SFR_ADDR) hw->reg_sfr_addr = val;
     else if (offset == GIVP_REG_CTRL_INIT) hw->reg_ctrl_init = val;
@@ -614,6 +665,36 @@ static void mock_mmio_write32(void *cookie, uint32_t offset, uint32_t val)
     else if (offset == GIVP_REG_CPU_CS_X2RPMH) hw->reg_x2rpmh = val;
     else if (offset == GIVP_REG_WRAPPER_CORE_CLK_CFG) hw->reg_core_clk_cfg = val;
     else if (offset == GIVP_REG_CPU_CS_PRESET_A013C) hw->reg_preset_a013c = val;
+    else if (offset == GIVP_REG_NOC_QOS_0_30) hw->reg_noc_qos[0] = val;
+    else if (offset == GIVP_REG_NOC_QOS_0_34) hw->reg_noc_qos[1] = val;
+    else if (offset == GIVP_REG_NOC_QOS_0_38) hw->reg_noc_qos[2] = val;
+    else if (offset == GIVP_REG_NOC_QOS_0_40) hw->reg_noc_qos[3] = val;
+    else if (offset == GIVP_REG_NOC_QOS_0_48) hw->reg_noc_qos[4] = val;
+    else if (offset == GIVP_REG_NOC_QOS_4_30) hw->reg_noc_qos[5] = val;
+    else if (offset == GIVP_REG_NOC_QOS_4_34) hw->reg_noc_qos[6] = val;
+    else if (offset == GIVP_REG_NOC_QOS_4_38) hw->reg_noc_qos[7] = val;
+    else if (offset == GIVP_REG_NOC_QOS_4_40) hw->reg_noc_qos[8] = val;
+    else if (offset == GIVP_REG_NOC_QOS_4_48) hw->reg_noc_qos[9] = val;
+    else if (offset == GIVP_REG_WRAPPER_CPU_LPI_CTRL) {
+        hw->reg_cpu_lpi_ctrl = val;
+        ++hw->cpu_lpi_writes;
+    }
+    else if (offset == GIVP_REG_WRAPPER_DBG_LPI_CTRL) {
+        hw->reg_dbg_lpi_ctrl = val;
+        ++hw->dbg_lpi_writes;
+    }
+    else if (offset == GIVP_REG_WRAPPER_TZ_AXI_CLK) {
+        hw->reg_tz_axi_clk = val;
+        if (hw->axi_clk_writes < 4u) {
+            hw->axi_clk_seq[hw->axi_clk_writes++] = val;
+        }
+    }
+    else if (offset == GIVP_REG_WRAPPER_TZ_QNS_RESET) {
+        hw->reg_tz_qns_reset = val;
+        if (hw->qns_reset_writes < 4u) {
+            hw->qns_reset_seq[hw->qns_reset_writes++] = val;
+        }
+    }
     else if (offset == GIVP_REG_AON_MVP_NOC_LPI_CTRL) {
         hw->reg_aon_lpi_ctrl = val;
         ++hw->lpi_ctrl_writes;
@@ -1437,6 +1518,100 @@ static void test_iris33_mvs0_lpi_quiesce(void)
           "MVS0 LPI quiesce rejects dead 0xffffffff status read");
 }
 
+static void test_iris33_presets_controller_quiesce_and_diag(void)
+{
+    struct mock_hw hw;
+    struct givp_ops ops;
+    struct givp_boot_diag diag;
+    uint32_t cpu_lpi = 0xdeadbeefu;
+    uint32_t dbg_lpi = 0xdeadbeefu;
+    int rc;
+
+    /* 1. Full pineapple_reg_preset_table applied with masked 0xB0088 clear. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.reg_core_clk_cfg = UINT32_C(0x31); /* bit 0x20 must survive mask 0x11 */
+    ops = make_mock_ops(&hw);
+    givp_iris33_apply_presets(&ops);
+    CHECK(hw.reg_core_clk_cfg == UINT32_C(0x20),
+          "presets masked-clear 0x11 on WRAPPER_CORE_CLK_CFG (0xB0088)");
+    CHECK(hw.reg_noc_qos[0] == UINT32_C(0x33332222)
+          && hw.reg_noc_qos[1] == UINT32_C(0x44444444)
+          && hw.reg_noc_qos[2] == UINT32_C(0x00001022)
+          && hw.reg_noc_qos[3] == UINT32_C(0x00000000)
+          && hw.reg_noc_qos[4] == UINT32_C(0x0000ffff),
+          "presets program NOC_QOS 0x13030..0x13048");
+    CHECK(hw.reg_noc_qos[5] == UINT32_C(0x33332222)
+          && hw.reg_noc_qos[6] == UINT32_C(0x44444444)
+          && hw.reg_noc_qos[7] == UINT32_C(0x00001022)
+          && hw.reg_noc_qos[8] == UINT32_C(0x00000000)
+          && hw.reg_noc_qos[9] == UINT32_C(0x0000ffff),
+          "presets program NOC_QOS 0x13430..0x13448");
+    CHECK(hw.reg_preset_a013c == GIVP_PRESET_A013C_VALUE,
+          "presets program CPU_CS_PRESET_A013C = 0x99");
+
+    /* 2. Boot diag snapshots all key Iris v3.3 registers verbatim. */
+    hw.reg_ctrl_status = UINT32_C(0x00000004);
+    hw.reg_ctrl_init   = UINT32_C(0x00000001);
+    hw.reg_tz_cpu      = UINT32_C(0x00000001);
+    hw.reg_intr_status = UINT32_C(0x00000008);
+    hw.reg_core_pwr_stat = GIVP_WRAPPER_CORE_PWR_ON_BIT;
+    hw.reg_sciacmdarg3 = UINT32_C(0x00000001);
+    hw.reg_qtbl_info   = GIVP_QTBL_INFO_ENABLED;
+    hw.reg_qtbl_addr   = GIVP_SMMU_HFI_QTBL_IOVA;
+    hw.reg_sfr_addr    = GIVP_SMMU_HFI_SFR_IOVA | GIVP_HFI_VIDEO_ARCH_LX;
+    hw.reg_mmap_addr   = GIVP_SMMU_HFI_MMAP_IOVA;
+    hw.reg_uc_addr     = GIVP_SMMU_HFI_QTBL_IOVA;
+    hw.reg_uc_size     = UINT32_C(0x00100000);
+    givp_hfi_capture_boot_diag(&ops, &diag);
+    CHECK(diag.ctrl_status == UINT32_C(0x4)
+          && diag.ctrl_init_rb == UINT32_C(0x1)
+          && diag.tz_cpu_status == UINT32_C(0x1)
+          && diag.wrapper_intr_status == UINT32_C(0x8)
+          && diag.wrapper_core_pwr_stat == GIVP_WRAPPER_CORE_PWR_ON_BIT
+          && diag.wrapper_core_clk_cfg == UINT32_C(0x20)
+          && diag.sciacmdarg3_rb == UINT32_C(0x1)
+          && diag.qtbl_info_rb == GIVP_QTBL_INFO_ENABLED
+          && diag.qtbl_addr_rb == GIVP_SMMU_HFI_QTBL_IOVA
+          && diag.sfr_addr_rb == (GIVP_SMMU_HFI_SFR_IOVA | GIVP_HFI_VIDEO_ARCH_LX)
+          && diag.mmap_addr_rb == GIVP_SMMU_HFI_MMAP_IOVA
+          && diag.preset_a013c_rb == GIVP_PRESET_A013C_VALUE
+          && diag.uc_addr_rb == GIVP_SMMU_HFI_QTBL_IOVA
+          && diag.uc_size_rb == UINT32_C(0x00100000),
+          "boot diag captures all Iris v3.3 registers accurately");
+
+    /* 3. Controller quiesce follows HPG 6.1.2 sequence cleanly. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.reg_cpu_lpi_ctrl = UINT32_C(0x0);
+    hw.reg_cpu_lpi_stat = GIVP_CPU_LPI_STATUS_DONE;
+    hw.reg_dbg_lpi_ctrl = UINT32_C(0x1);
+    hw.reg_dbg_lpi_stat = UINT32_C(0x0);
+    ops = make_mock_ops(&hw);
+    rc = givp_iris33_controller_quiesce(&ops, &cpu_lpi, &dbg_lpi);
+    CHECK(rc == GIVP_OK && cpu_lpi == GIVP_CPU_LPI_STATUS_DONE && dbg_lpi == 0u,
+          "controller quiesce succeeds when CPU_NOC_LPI & DBG_LPI settle");
+    CHECK(hw.reg_x2rpmh == (GIVP_X2RPMH_MASK_TENSILICA | GIVP_X2RPMH_MASK_CORE_PWR_ON),
+          "controller quiesce masks X2RPMH=0x3");
+    CHECK(hw.reg_cpu_lpi_ctrl == GIVP_CPU_LPI_REQ_PWR_DOWN && hw.cpu_lpi_writes == 1u,
+          "controller quiesce requests CPU_NOC_LPI power down");
+    CHECK(hw.reg_dbg_lpi_ctrl == 0u && hw.dbg_lpi_writes == 1u,
+          "controller quiesce releases DEBUG_BRIDGE_LPI");
+    CHECK(hw.axi_clk_writes == 2u && hw.axi_clk_seq[0] == GIVP_CTL_AXI_CLK_HALT
+          && hw.axi_clk_seq[1] == 0u,
+          "controller quiesce halts and restores TZ_CTL_AXI_CLOCK_CONFIG");
+    CHECK(hw.qns_reset_writes == 2u && hw.qns_reset_seq[0] == GIVP_QNS_RESET_HIGH
+          && hw.qns_reset_seq[1] == 0u,
+          "controller quiesce pulses QNS4PDXFIFO_RESET 1->0");
+
+    /* 4. Dead 0xffffffff CPU_LPI_CTRL fails closed with zero writes. */
+    mock_hw_init(&hw, NULL, NULL);
+    hw.reg_cpu_lpi_ctrl = UINT32_C(0xffffffff);
+    ops = make_mock_ops(&hw);
+    rc = givp_iris33_controller_quiesce(&ops, &cpu_lpi, &dbg_lpi);
+    CHECK(rc == GIVP_ERR_STATE && hw.cpu_lpi_writes == 0u && hw.dbg_lpi_writes == 0u
+          && hw.qns_reset_writes == 0u && hw.axi_clk_writes == 0u,
+          "controller quiesce rejects dead 0xffffffff CPU_LPI_CTRL read");
+}
+
 int main(int argc, char **argv)
 {
     test_abi_wire_sizes();
@@ -1446,6 +1621,7 @@ int main(int argc, char **argv)
     test_high_pa_and_phased_pas_fallback();
     test_apps_smmu_sid1940_lpae_and_restore();
     test_iris33_mvs0_lpi_quiesce();
+    test_iris33_presets_controller_quiesce_and_diag();
     if (argc > 1 && argv[1] && argv[1][0] != '\0') {
         test_real_pack_file(argv[1]);
     }

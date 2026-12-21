@@ -97,9 +97,9 @@
 #define GG_A750_PM4_RM6_DIRECT_RENDER      0x00000001u
 /* CP_BV_BR_COUNT_OPS word0: PIPE_SET_BR_OFFSET(2) */
 #define GG_A750_PM4_PIPE_SET_BR_OFFSET     0x00000002u
-/* CP_THREAD_CONTROL: CP_SET_THREAD_BOTH(3), CP_SET_THREAD_BR(1) | CONCURRENT_BIN_DISABLE(1<<27) */
+/* CP_THREAD_CONTROL: CP_SET_THREAD_BOTH(3) (keep CONCURRENT_BIN_DISABLE bit 27 clear to
+ * match ring/blit/compute and avoid implicit skipsaverestore sync without CP_SET_AMBLE). */
 #define GG_A750_PM4_THREAD_BOTH            0x00000003u
-#define GG_A750_PM4_THREAD_BR_NO_CB        0x08000001u
 /* CP_SET_DRAW_STATE__0: DISABLE_ALL_GROUPS(1<<18) */
 #define GG_A750_PM4_SDS_DISABLE_ALL        0x00040000u
 /* CP_DRAW_INDX_OFFSET_0: DI_PT_TRILIST(4) | DI_SRC_SEL_AUTO_INDEX(2<<6) | IGNORE_VIS(0<<8) */
@@ -503,7 +503,8 @@ static inline int gg_a750_draw3d_emit_draw(uint32_t *out, uint32_t cap, uint32_t
 /* Cold-start Adreno 750v2 (FD750) 3D direct-render static initialization preamble
  * matching Mesa tu_init_hw + tu6_init_static_regs + tu_init_hw_rp + emit_vpc_attr_buf.
  * Runs invalidations and shared non-ctx/ctx static registers under CP_SET_THREAD_BOTH
- * so BV and BR start coherent, then switches to BR_NO_CB for BR-only RB_UNKNOWN_8E09.
+ * so BV and BR start coherent, then switches back to CP_SET_THREAD_BR (0x1, bit 27 clear)
+ * for BR-only RB_UNKNOWN_8E09 without toggling CONCURRENT_BIN_DISABLE.
  * Optional `bc_iova != 0` emits CP_MEM_WRITE breadcrumbs 2..6 at suspect boundaries. */
 static inline int gg_a750_draw3d_build_init_preamble_bc(uint32_t *out, uint32_t cap,
                                                         uint32_t *pos, uint64_t bc_iova)
@@ -617,7 +618,9 @@ static inline int gg_a750_draw3d_build_init_preamble_bc(uint32_t *out, uint32_t 
         (rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 3u)) != GGU_OK)
         return rc;
 
-    /* Disable all draw state groups, set BV/BR offset, switch to BR_NO_CB,
+    /* Disable all draw state groups, set BV/BR offset, switch back to CP_SET_THREAD_BR
+     * (keeping CONCURRENT_BIN_DISABLE bit 27 = 0 so SQE does not trigger an implicit
+     * skipsaverestore sync with no BIN_PREAMBLE CP_SET_AMBLE — Wave 15C live pinpoint),
      * and program BR-only RB_UNKNOWN_8E09=0x7 (tu_cmd_buffer.cc:2489-2495,2699-2711). */
     if (ggu_pm4_reserve(out, cap, pos, 4u) != GGU_OK)
         return GGU_ERR_NOSPC;
@@ -637,7 +640,7 @@ static inline int gg_a750_draw3d_build_init_preamble_bc(uint32_t *out, uint32_t 
     if (ggu_pm4_reserve(out, cap, pos, 2u) != GGU_OK)
         return GGU_ERR_NOSPC;
     out[(*pos)++] = ggu_pm4_pkt7(GG_A750_PM4_CP_THREAD_CONTROL, 1u);
-    out[(*pos)++] = GG_A750_PM4_THREAD_BR_NO_CB;
+    out[(*pos)++] = GG_A750_PM4_THREAD_BR;
     if ((rc = gg_a750_draw3d_emit_bc(out, cap, pos, bc_iova, 6u)) != GGU_OK)
         return rc;
 

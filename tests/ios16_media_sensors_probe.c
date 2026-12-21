@@ -1125,6 +1125,32 @@ static void test_vpu_live_probe(void)
         assert((mock_live_get(&m, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
         gmsp_vpu_power_release(&io, &lease);
         assert(lease.active == 0u && lease.restore_failed == 0u);
+
+        /* Back-to-back mode=pas -> mode=start re-acquire round-trip stays clean. */
+        seed_live_ace5_cold_state(&m);
+        m.vpu_mvs0c_allow_pwron = 1;
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_OK);
+        gmsp_vpu_power_release(&io, &lease);
+        assert(lease.active == 0u && lease.restore_failed == 0u);
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_OK);
+        assert(gmsp_vpu_mvs0_acquire(&io, &lease) == GMSP_OK);
+        gmsp_vpu_mvs0_release(&io, &lease);
+        gmsp_vpu_power_release(&io, &lease);
+        assert(lease.active == 0u && lease.mvs0_active == 0u && lease.restore_failed == 0u);
+
+        /* Reject dead 0xffffffff VideoCC CBCR reads during MVS0C acquire. */
+        seed_live_ace5_cold_state(&m);
+        mock_set(&m.base, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_AHB_CBCR, 0xffffffffu);
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_E_IO);
+        assert(lease.active == 0u && lease.mvs0c_uncollapsed == 0u);
+        seed_live_ace5_cold_state(&m);
+        mock_set(&m.base, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR, 0xffffffffu);
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_E_IO);
+        assert(lease.active == 0u && lease.mvs0c_uncollapsed == 0u);
+        seed_live_ace5_cold_state(&m);
+        mock_set(&m.base, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, 0xffffffffu);
+        assert(gmsp_vpu_power_acquire(&io, &lease) == GMSP_E_IO);
+        assert(lease.active == 0u && lease.mvs0c_uncollapsed == 0u);
     }
 
     /* 5. Formatter edge cases. */

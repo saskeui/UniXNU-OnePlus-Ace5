@@ -227,9 +227,10 @@ static void gw_qmp_stop(giulia_wifi_runtime *) {}
 #include "wifi_mapping_under_test.inc"
 #include "wifi_runtime_under_test.inc"
 static giulia_wifi_runtime *finishingWorker;
-static unsigned sleepCalls,tryLockSleeps;
+static unsigned sleepCalls,tryLockSleeps,postRxTraceSleeps;
 static void IOSleep(unsigned milliseconds) {
     if(!finishingWorker && milliseconds==1){++tryLockSleeps;return;}
+    if(!finishingWorker && milliseconds==15){++postRxTraceSleeps;return;}
     assert(milliseconds==5 && finishingWorker && finishingWorker->stopping);
     ++sleepCalls;finishingWorker->worker_running=0;
 }
@@ -581,6 +582,12 @@ static void terminal_scan_and_bss() {
     // Passive scan queued cleanly after clearing pending.
     r.scan_pending=0;assert(gw_terminal_queue_scan(&r,0)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0);
+    // 2.4 GHz-only passive scan (wifi.scan_24) locks frequency list to {2412, 2437, 2462}.
+    r.scan_pending=0;assert(gw_terminal_queue_scan_ex(&r,0,2)==1);
+    assert(gw_terminal_queue_scan_ex(&r,0,1)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_request.frequency_count==3 &&
+           r.scan_request.frequencies[0]==2412 && r.scan_request.frequencies[1]==2437 &&
+           r.scan_request.frequencies[2]==2462);
     assert(!f.lock.locked);
     // BSS snapshot handles empty, hidden, non-printable and >16 entries without holding lock or overflowing.
     gw_log_bss_snapshot(&r,"empty");assert(!f.lock.locked);
@@ -606,6 +613,13 @@ static void terminal_scan_and_bss() {
     assert(tryLockSleeps-priorSleeps==200u && f.lock.locked);
     IOLockUnlock(&f.lock);
     gw_notice(&r,0,0xa005);assert(r.scan_dump_pending==1 && r.scan_notice_pending==1);
+    // Immediate post-RX step trace updates scan_step, flushes with IOSleep(15), and caps at 16 lines.
+    r.post_rx_trace_active=0;r.post_rx_trace_lines=0;postRxTraceSleeps=0;
+    gw_post_rx_trace(&r,3u);assert(r.scan_step==3u && !r.post_rx_trace_lines && !postRxTraceSleeps);
+    r.post_rx_trace_active=1;
+    for(unsigned i=0;i<20;i++)gw_post_rx_trace(&r,(i%6u)+1u);
+    assert(r.post_rx_trace_lines==16u && postRxTraceSleeps==16u);
+    r.post_rx_trace_active=0;
 }
 
 #include "ios16_wifi_network_runtime.inc"

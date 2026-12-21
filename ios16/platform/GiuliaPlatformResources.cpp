@@ -1382,14 +1382,31 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         return;
     }
 
+    const struct givp_ops vpuOps = {
+        ctx,
+        giulia_vpu_live_authorize,
+        NULL,
+        NULL,
+        giulia_vpu_live_scm_call,
+        giulia_vpu_live_delay_us,
+        giulia_vpu_live_mdt_alloc,
+        giulia_vpu_live_mdt_free,
+        giulia_vpu_live_wc_write_chunk,
+        giulia_vpu_live_cache_clean,
+        giulia_vpu_live_mmio_read32,
+        giulia_vpu_live_mmio_write32
+    };
+
     if (mvs0Acquired) {
         uint32_t clkPre = giulia_vpu_live_mmio_read32(ctx, GIVP_REG_WRAPPER_CORE_CLK_CFG);
-        if (clkPre != 0u && clkPre != 0xffffffffu) {
-            giulia_vpu_live_mmio_write32(ctx, GIVP_REG_WRAPPER_CORE_CLK_CFG, 0u);
-        }
+        /* Apply full SM8650 Iris v3.3 preset table (0xB0088 mask 0x11, NoC QoS
+         * 0x13030..0x13448, 0xA013C=0x99) before PAS_AUTH_AND_RESET, matching
+         * OnePlusOSS msm_vidc_iris33.c:945 (__set_registers). */
+        givp_iris33_apply_presets(&vpuOps);
         uint32_t clkPost = giulia_vpu_live_mmio_read32(ctx, GIVP_REG_WRAPPER_CORE_CLK_CFG);
-        IOLog("GIULIA VPU: step=core_clk pre=0x%x post=0x%x\n",
-            (unsigned)clkPre, (unsigned)clkPost);
+        uint32_t presetRb = giulia_vpu_live_mmio_read32(ctx, GIVP_REG_CPU_CS_PRESET_A013C);
+        IOLog("GIULIA VPU: step=core_clk pre=0x%x post=0x%x preset=0x%x\n",
+            (unsigned)clkPre, (unsigned)clkPost, (unsigned)presetRb);
         IOSleep(40);
     }
 
@@ -1425,7 +1442,8 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
     if (ctx->sfr_mem) {
         IOByteCount sfrSpan = 0u;
         sfrPa = (uint64_t)ctx->sfr_mem->getPhysicalSegment(0u, &sfrSpan, kIOMemoryMapperNone);
-        sfrVa = (sfrSpan >= 0x1000u) ? (uint8_t *)ctx->sfr_mem->getBytesNoCopy() : NULL;
+        sfrVa = (sfrSpan >= (IOByteCount)(GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES))
+            ? (uint8_t *)ctx->sfr_mem->getBytesNoCopy() : NULL;
     }
     if (ctx->smmu_tbl_mem) {
         IOByteCount tblSpan = 0u;
@@ -1459,18 +1477,22 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         smmuSpec.qtbl_iova  = GIVP_SMMU_HFI_QTBL_IOVA;
         smmuSpec.qtbl_bytes = (uint32_t)slabAlloc;
         smmuSpec.sfr_iova   = GIVP_SMMU_HFI_SFR_IOVA;
-        /* Map only 4 KiB SFR (leave HFI_MMAP_ADDR=0, matching mainline iris_vpu_common.c). */
-        smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES;
+        /* Map 4 KiB SFR (0x25820000) + 4 KiB v1 MMAP_BUF (0x25821000), matching
+         * OnePlusOSS msm_vidc_iris33.c:239-243 & venus_hfi_queue.c:656-704. */
+        smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES;
         smmuSpec.sid        = GIVP_SMMU_NONSEC_SID;
         smmuSpec.use_wb_pte = 0u; /* Normal-NC matches kIOMapWriteCombineCache */
         smmuRc = givp_smmu_attach(&smmuIo, &smmuSpec, tblVa, &ctx->smmu);
         if (smmuRc == GIVP_SMMU_OK) {
             ring.qtbl_va     = hfiVa;
             ring.sfr_va      = sfrVa;
+            ring.mmap_va     = sfrVa + GIVP_HFI_SFR_BYTES;
             ring.qtbl_phys   = hfiPa;
             ring.sfr_phys    = sfrPa;
+            ring.mmap_phys   = sfrPa + GIVP_HFI_SFR_BYTES;
             ring.qtbl_iova   = GIVP_SMMU_HFI_QTBL_IOVA;
             ring.sfr_iova    = GIVP_SMMU_HFI_SFR_IOVA;
+            ring.mmap_iova   = GIVP_SMMU_HFI_MMAP_IOVA;
             ring.queue_bytes = qBytes;
             smmuOk = 1;
         }
@@ -1478,21 +1500,6 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
     IOLog("GIULIA VPU: step=smmu_done ok=%d rc=%d cb=%u slot=%u\n",
         smmuOk, smmuRc, (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot);
     IOSleep(40);
-
-    const struct givp_ops vpuOps = {
-        ctx,
-        giulia_vpu_live_authorize,
-        NULL,
-        NULL,
-        giulia_vpu_live_scm_call,
-        giulia_vpu_live_delay_us,
-        giulia_vpu_live_mdt_alloc,
-        giulia_vpu_live_mdt_free,
-        giulia_vpu_live_wc_write_chunk,
-        giulia_vpu_live_cache_clean,
-        giulia_vpu_live_mmio_read32,
-        giulia_vpu_live_mmio_write32
-    };
 
     /* Phase 1: Always execute PAS 9 cold-boot & TrustZone authentication, even if
      * apps_smmu attach is unavailable, so live silicon independently verifies PAS 9. */
@@ -1503,9 +1510,14 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
     int pcRc = -1;
     int sdRc = -1;
     int lpiRc = -1;
+    int ctrlLpiRc = -1;
     uint32_t lpiStat = 0u;
+    uint32_t cpuLpiStat = 0u;
+    uint32_t dbgLpiStat = 0u;
     uint32_t clkCfgRo = 0u;
     uint32_t hfiPeakReady = 0u, hfiPeakInit = 0u, hfiPeakPc = 0u;
+    struct givp_boot_diag bootDiag;
+    givp_memzero(&bootDiag, sizeof(bootDiag));
     char sfrMsg[49];
     givp_memzero(sfrMsg, sizeof(sfrMsg));
     sfrMsg[0] = '-';
@@ -1568,6 +1580,38 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                     (unsigned)platformVpuLastState.uc_addr_rb,
                     (unsigned)platformVpuLastState.uc_size_rb);
                 IOSleep(40);
+                /* Emit full pre-shutdown diagnostics immediately while USB is alive. */
+                givp_hfi_capture_boot_diag(&vpuOps, &bootDiag);
+                givp_smmu_snapshot_fault(&smmuIo, &ctx->smmu);
+                if (sfrVa && sfrVa[4] != 0u) {
+                    size_t sn = 0u;
+                    for (size_t si = 4u; si < 52u && sfrVa[si] != 0u; si++) {
+                        uint8_t ch = sfrVa[si];
+                        sfrMsg[sn++] = (ch >= 0x20u && ch <= 0x7eu) ? (char)ch : '_';
+                    }
+                    sfrMsg[sn] = '\0';
+                }
+                IOLog("GIULIA VPU: step=hfi_diag ctrl_init=0x%x tz=0x%x intr=0x%x pwr=0x%x clk=0x%x arg3=0x%x preset=0x%x\n",
+                    (unsigned)bootDiag.ctrl_init_rb,
+                    (unsigned)bootDiag.tz_cpu_status,
+                    (unsigned)bootDiag.wrapper_intr_status,
+                    (unsigned)bootDiag.wrapper_core_pwr_stat,
+                    (unsigned)bootDiag.wrapper_core_clk_cfg,
+                    (unsigned)bootDiag.sciacmdarg3_rb,
+                    (unsigned)bootDiag.preset_a013c_rb);
+                IOSleep(40);
+                IOLog("GIULIA VPU: step=hfi_regs qtbl=0x%x/0x%x sfr=0x%x mmap=0x%x fsr=0x%x->0x%x far=0x%llx fsynr=0x%x/0x%x sfr_msg=%s\n",
+                    (unsigned)bootDiag.qtbl_info_rb,
+                    (unsigned)bootDiag.qtbl_addr_rb,
+                    (unsigned)bootDiag.sfr_addr_rb,
+                    (unsigned)bootDiag.mmap_addr_rb,
+                    (unsigned)ctx->smmu.fault_fsr_init,
+                    (unsigned)ctx->smmu.fault_fsr,
+                    (unsigned long long)ctx->smmu.fault_far,
+                    (unsigned)ctx->smmu.fault_fsynr0,
+                    (unsigned)ctx->smmu.fault_fsynr1,
+                    sfrMsg);
+                IOSleep(40);
                 if (hfiRc == GIVP_OK) {
                     IOLog("GIULIA VPU: step=sys_init\n");
                     IOSleep(40);
@@ -1592,6 +1636,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                 hfiPeakReady = platformVpuLastState.hfi_ready;
                 hfiPeakInit  = platformVpuLastState.hfi_sys_init_ack;
                 hfiPeakPc    = platformVpuLastState.hfi_pc_ready;
+                /* Re-snapshot fault/SFR after any post-boot HFI messages. */
                 givp_smmu_snapshot_fault(&smmuIo, &ctx->smmu);
                 if (sfrVa && sfrVa[4] != 0u) {
                     size_t sn = 0u;
@@ -1622,6 +1667,43 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         }
     }
 
+    /* Upstream teardown order (iris_core.c:22-27 / venus_hfi.c:863 / msm_vidc_iris33.c):
+     *   1. PAS_SHUTDOWN(9) (done above while MVS0+MVS0C are ON and SMMU mapped)
+     *   2. MVS0 HPG 6.1.1 MNoC LPI quiesce + AHB bridge reset + MVS0 off
+     *   3. Controller HPG 6.1.2 quiesce (X2RPMH/CPU_NOC_LPI/DBG_LPI/QNS4PDXFIFO)
+     *   4. MVS0C power/clock release
+     *   5. SMMU detach & DMA/page-table free (only after VPU is powered off!) */
+    if (mvs0Acquired && !platformVpuLastState.quarantined) {
+        IOLog("GIULIA VPU: step=mvs0_lpi_off\n");
+        IOSleep(40);
+        lpiRc = givp_iris33_mvs0_lpi_quiesce(&vpuOps, &lpiStat);
+        IOLog("GIULIA VPU: step=mvs0_lpi_done rc=%d lpi=0x%x\n", lpiRc, (unsigned)lpiStat);
+        IOSleep(40);
+        gmsp_vpu_mvs0_release(&pwrIo, &ctx->pwr);
+        IOLog("GIULIA VPU: step=mvs0_off_done\n");
+        IOSleep(40);
+    }
+
+    if (full_hfi && ctx->iris_rw.base && !platformVpuLastState.quarantined) {
+        IOLog("GIULIA VPU: step=ctrl_quiesce\n");
+        IOSleep(40);
+        ctrlLpiRc = givp_iris33_controller_quiesce(&vpuOps, &cpuLpiStat, &dbgLpiStat);
+        IOLog("GIULIA VPU: step=ctrl_quiesce_done rc=%d cpu_lpi=0x%x dbg_lpi=0x%x\n",
+            ctrlLpiRc, (unsigned)cpuLpiStat, (unsigned)dbgLpiStat);
+        IOSleep(40);
+    }
+    giulia_rw_aperture_close(&ctx->iris_rw);
+
+    if (!platformVpuLastState.quarantined) {
+        IOLog("GIULIA VPU: step=pwr_release\n");
+        IOSleep(40);
+        gmsp_vpu_power_release(&pwrIo, &ctx->pwr);
+        IOLog("GIULIA VPU: step=pwr_release_done restore_ok=%u\n",
+            (unsigned)(ctx->pwr.restore_failed ? 0u : 1u));
+        IOSleep(40);
+    }
+    giulia_media_rw_ctx_release(&ctx->rw);
+
     int smmuDetachRc = GIVP_SMMU_OK;
     if (ctx->smmu.changed) {
         IOLog("GIULIA VPU: step=smmu_detach\n");
@@ -1641,27 +1723,6 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         OSSafeReleaseNULL(ctx->mdt_mem);
     }
     giulia_rw_aperture_close(&ctx->smmu_rw);
-
-    /* SM8650 HPG 6.1.1 MNoC LPI quiesce + AHB bridge sync reset BEFORE
-     * disabling MVS0 clock & collapsing MVS0 GDSC (iris_vpu33_power_off_hardware). */
-    if (mvs0Acquired && !platformVpuLastState.quarantined) {
-        IOLog("GIULIA VPU: step=mvs0_lpi_off\n");
-        IOSleep(40);
-        lpiRc = givp_iris33_mvs0_lpi_quiesce(&vpuOps, &lpiStat);
-        giulia_rw_aperture_close(&ctx->iris_rw);
-        gmsp_vpu_mvs0_release(&pwrIo, &ctx->pwr);
-        IOLog("GIULIA VPU: step=mvs0_off_done rc=%d lpi=0x%x\n", lpiRc, (unsigned)lpiStat);
-        IOSleep(40);
-    } else {
-        giulia_rw_aperture_close(&ctx->iris_rw);
-    }
-
-    if (!platformVpuLastState.quarantined) {
-        IOLog("GIULIA VPU: step=pwr_release\n");
-        IOSleep(40);
-        gmsp_vpu_power_release(&pwrIo, &ctx->pwr);
-    }
-    giulia_media_rw_ctx_release(&ctx->rw);
 
     const uint64_t *scmX = (platformVpuLastState.fail_scm_x[0] != 0u ||
                             platformVpuLastState.fail_scm_x[1] != 0u)

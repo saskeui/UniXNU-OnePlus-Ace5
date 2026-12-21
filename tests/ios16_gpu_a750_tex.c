@@ -376,7 +376,7 @@ static void sim_exec_draw(struct sim_a750_tex *s, uint32_t num_inst, uint32_t nu
 
     assert(num_inst == 1u && num_verts == GG_A750_TEX_VERTEX_COUNT);
     assert(s->marker == GG_A750_PM4_RM6_DIRECT_RENDER);
-    assert(s->thread_mode == GG_A750_PM4_THREAD_BR_NO_CB);
+    assert(s->thread_mode == GG_A750_PM4_THREAD_BR);
     assert(s->seen_thread_both == 1u && s->seen_bv_br_offset == 1u);
     assert(s->set_mode_zero == 1u && s->skip_ib2_zero == 1u);
     assert(s->vis_override == 1u && s->draw_states_disabled == 1u);
@@ -540,7 +540,7 @@ static void sim_exec_ib1(struct sim_a750_tex *s, const uint32_t *ib, uint32_t le
                 assert(!reg_is_protected(reg + k));
                 assert(reg + k < 0x10000u);
                 if (reg + k == GG_A750_R_RB_UNKNOWN_8E09)
-                    assert(s->thread_mode == GG_A750_PM4_THREAD_BR_NO_CB);
+                    assert(s->thread_mode == GG_A750_PM4_THREAD_BR);
                 s->regs[reg + k] = ib[pos + 1u + k];
             }
             pos += 1u + cnt;
@@ -552,6 +552,8 @@ static void sim_exec_ib1(struct sim_a750_tex *s, const uint32_t *ib, uint32_t le
             if (op == GG_A750_PM4_CP_SET_MARKER && cnt == 1u) {
                 s->marker = ib[pos + 1u];
             } else if (op == GG_A750_PM4_CP_THREAD_CONTROL && cnt == 1u) {
+                /* Regression guard (Wave 15C live hang): never toggle CONCURRENT_BIN_DISABLE (bit 27). */
+                assert((ib[pos + 1u] & (1u << 27)) == 0u);
                 s->thread_mode = ib[pos + 1u];
                 if (s->thread_mode == GG_A750_PM4_THREAD_BOTH)
                     s->seen_thread_both = 1u;

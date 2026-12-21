@@ -3257,6 +3257,14 @@ static inline void gmsp_vpu_mvs0_release(const struct gmsp_live_io *io,
         if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR,
                 lease->ro_mvs0_cbcr, &lease->writes_videocc) != GMSP_OK) {
             lease->restore_failed = 1u;
+        } else if (!gmsp_cbcr_axi_is_on(lease->ro_mvs0_cbcr)) {
+            for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &cur_val) != GMSP_OK ||
+                    (cur_val & GMSP_CBCR_CLK_OFF) != 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
         }
         lease->voted_mvs0_clk = 0u;
     }
@@ -3375,6 +3383,14 @@ static inline void gmsp_vpu_power_release(const struct gmsp_live_io *io,
         if (gmsp_live_wr32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR,
                 lease->orig_mvs0c_cbcr, &lease->writes_videocc) != GMSP_OK) {
             lease->restore_failed = 1u;
+        } else if (!gmsp_cbcr_is_on(lease->orig_mvs0c_cbcr)) {
+            for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &cur_val) != GMSP_OK ||
+                    (cur_val & GMSP_CBCR_CLK_OFF) != 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
         }
         lease->voted_mvs0c_clk = 0u;
     }
@@ -3493,7 +3509,8 @@ static inline int gmsp_vpu_power_acquire(const struct gmsp_live_io *io,
         gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR, &lease->orig_vcc_xo) != GMSP_OK ||
         gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_GDSCR, &lease->orig_mvs0c_gdscr) != GMSP_OK ||
         gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0C_CBCR, &lease->orig_mvs0c_cbcr) != GMSP_OK ||
-        lease->orig_mvs0c_gdscr == 0xffffffffu) {
+        lease->orig_vcc_ahb == 0xffffffffu || lease->orig_vcc_xo == 0xffffffffu ||
+        lease->orig_mvs0c_gdscr == 0xffffffffu || lease->orig_mvs0c_cbcr == 0xffffffffu) {
         gmsp_vpu_power_release(io, lease);
         return GMSP_E_IO;
     }
