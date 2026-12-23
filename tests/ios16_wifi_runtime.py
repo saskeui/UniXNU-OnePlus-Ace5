@@ -67,6 +67,7 @@ mapping = "".join(function(signature) for signature in [
     "static void gw_post_rx_trace(",
     "static void gc_trace(",
     "static void gw_wmi_event_trace(",
+    "static void gw_wmi_7001_trace(",
     "static __attribute__((noinline)) void gw_log_bss_snapshot(",
 ])
 # Host RAM-only barrier substitution; address validation and loads/stores stay

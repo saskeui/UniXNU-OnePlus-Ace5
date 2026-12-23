@@ -76,7 +76,8 @@ struct gwt_state {
 };
 static inline void gwt_zero(void *p,size_t n) {volatile uint8_t *v=(volatile uint8_t *)p;while(n--)*v++=0;}
 static inline int gwt_equal(const uint8_t *a,const uint8_t *b,size_t n) {
-    unsigned diff=0;for(size_t i=0;i<n;i++)diff|=a[i]^b[i];return !diff;
+    const volatile uint8_t *va=(const volatile uint8_t *)a,*vb=(const volatile uint8_t *)b;
+    unsigned diff=0;for(size_t i=0;i<n;i++)diff|=va[i]^vb[i];return !diff;
 }
 static inline uint64_t gwt_now(const struct gwt_state *s){return s->io->now_ms(s->io->context);}
 static inline void gwt_phase(struct gwt_state *s,unsigned phase) {
@@ -275,9 +276,10 @@ static inline void gwt_peer_map(struct gwt_state *s,unsigned vdev,const uint8_t 
     }
 }
 static inline void gwt_mgmt(struct gwt_state *s,const uint8_t *p,size_t n,unsigned frequency) {
-    if(!s || !s->wmi || !p || n<24 || frequency!=s->request.bss.frequency || (p[1]&0xc7) || (gwq_u16(p+22)&15) ||
+    const volatile uint8_t *vp=(const volatile uint8_t *)p;
+    if(!s || !s->wmi || !p || n<24 || frequency!=s->request.bss.frequency || (vp[1]&0xc7) || (gwq_u16(p+22)&15) ||
        !gwt_equal(p+10,s->request.bss.bssid,6) || !gwt_equal(p+16,s->request.bss.bssid,6))return;
-    unsigned type=p[0]&0xfc;if(p[0]&3)return;
+    unsigned type=vp[0]&0xfc;if(vp[0]&3)return;
     static const uint8_t broadcast[6]={255,255,255,255,255,255};
     unsigned local=gwt_equal(p+4,s->wmi->mac,6);
     if((type==0xc0 || type==0xa0) && n>=26 && s->phase!=GWT_IDLE &&
@@ -295,7 +297,7 @@ static inline void gwt_mgmt(struct gwt_state *s,const uint8_t *p,size_t n,unsign
     } else if(type==0x10 && s->phase==GWT_ASSOC_WAIT) {
         if(n<30)return;if(gwq_u16(p+26)){gwt_abort(s,GWT_REJECTED,gwq_u16(p+26));return;}
         unsigned aid=gwq_u16(p+28)&0x3fff;if(!aid || aid>2007)return;
-        for(size_t at=30;at<n;){if(n-at<2 || p[at+1]>n-at-2)return;at+=2+p[at+1];}
+        for(size_t at=30;at<n;){if(n-at<2 || vp[at+1]>n-at-2)return;at+=2+vp[at+1];}
         s->aid=aid;s->capability=gwq_u16(p+24);s->assoc_confirm=1;
     }
 }

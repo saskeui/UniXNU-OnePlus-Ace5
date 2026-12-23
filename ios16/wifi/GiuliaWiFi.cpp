@@ -105,6 +105,7 @@ struct giulia_wifi_runtime {
     uint32_t scan_ev_logged_id,scan_ev_logged_count,mgmt_rx_logged_id,mgmt_rx_logged_count;
     uint32_t post_rx_trace_id;
     unsigned post_rx_trace_active,post_rx_step_trace_active,post_rx_trace_is_5g,post_rx_trace_lines,post_rx_trace_iters;
+    unsigned wmi_7001_trace_lines;
     unsigned scan_chan_list_req;
     struct gwn_packet rx_deliver_scratch;
     struct gns_packet sec_packet_scratch;
@@ -152,7 +153,7 @@ static bool gw_lock_try(IOLock *lock,unsigned timeout_ms) {
     return false;
 }
 static __attribute__((noinline)) int gw_terminal_queue_scan_band(giulia_wifi_runtime *r,unsigned active,unsigned band) {
-    if(!r || !r->lock || active>1 || band>7u)return 1;
+    if(!r || !r->lock || active>1 || band>9u)return 1;
     int result=1;
     if(!gw_lock_try(r->lock,200u))return 3;
     if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
@@ -161,6 +162,7 @@ static __attribute__((noinline)) int gw_terminal_queue_scan_band(giulia_wifi_run
         else {
             gwn_clear(&r->scan_request,sizeof(r->scan_request));
             r->scan_request.active=active;
+            r->wmi.rx_7001_mode=GWW_7001_NORMAL;
             if(band==1u) {
                 r->scan_request.frequency_count=3u;
                 r->scan_request.frequencies[0]=2412u;
@@ -171,10 +173,12 @@ static __attribute__((noinline)) int gw_terminal_queue_scan_band(giulia_wifi_run
                 r->scan_request.frequency_count=13u;
                 for(unsigned i=0;i<13u;i++)r->scan_request.frequencies[i]=(uint16_t)(2412u+i*5u);
                 r->scan_chan_list_req=1u;
-            } else if(band==3u || band==6u) {
+            } else if(band==3u || band==6u || band==8u || band==9u) {
                 r->scan_request.frequency_count=4u;
                 for(unsigned i=0;i<4u;i++)r->scan_request.frequencies[i]=(uint16_t)(5180u+i*20u);
                 r->scan_chan_list_req=(band==6u)?2u:1u;
+                if(band==8u)r->wmi.rx_7001_mode=GWW_7001_HDR_ONLY;
+                else if(band==9u)r->wmi.rx_7001_mode=GWW_7001_CAP500;
             } else if(band==4u || band==7u) {
                 r->scan_request.frequency_count=5u;
                 for(unsigned i=0;i<5u;i++)r->scan_request.frequencies[i]=(uint16_t)(5745u+i*20u);
@@ -264,7 +268,8 @@ extern "C" int giulia_wifi_terminal(const char *command) {
        strcmp(command,"wifi.scan_24") && strcmp(command,"wifi.scan_24_all") &&
        strcmp(command,"wifi.scan_5g_uni1") && strcmp(command,"wifi.scan_5g_uni3") &&
        strcmp(command,"wifi.scan_5g_ch5180") && strcmp(command,"wifi.scan_5g_uni1_11a") &&
-       strcmp(command,"wifi.scan_5g_uni3_11a") && strcmp(command,"wifi.chan_list_full") &&
+       strcmp(command,"wifi.scan_5g_uni3_11a") && strcmp(command,"wifi.scan_5g_hdr_only") &&
+       strcmp(command,"wifi.scan_5g_cap500") && strcmp(command,"wifi.chan_list_full") &&
        strcmp(command,"wifi.bss"))return 0;
     int enabled=0;PE_parse_boot_argn("giulia_debug",&enabled,sizeof(enabled));
     if(enabled!=1){IOLog("GIULIA WIFI: terminal control requires giulia_debug=1\n");return 1;}
@@ -321,6 +326,8 @@ extern "C" int giulia_wifi_terminal(const char *command) {
             {"wifi.scan_5g_ch5180",0u,5u,"5g-ch5180"},
             {"wifi.scan_5g_uni1_11a",0u,6u,"5g-uni1-11a"},
             {"wifi.scan_5g_uni3_11a",0u,7u,"5g-uni3-11a"},
+            {"wifi.scan_5g_hdr_only",0u,8u,"5g-hdr-only"},
+            {"wifi.scan_5g_cap500",0u,9u,"5g-cap500"},
         };
         int handled=0;
         for(unsigned i=0;i<sizeof(scan_cmds)/sizeof(scan_cmds[0]);i++) {
@@ -795,6 +802,33 @@ static void gw_wmi_event_trace(void *v,unsigned event,size_t len) {
     IOLog("GIULIA WMI: ev_pre=0x%x n=%u\n",event,(unsigned)len);
     IOSleep(5);
 }
+static void gw_wmi_7001_trace(void *v,unsigned step,unsigned a,unsigned b,unsigned c,unsigned d,int e,unsigned f,const uint8_t *hex,unsigned hex_len) {
+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
+    if(!r || !r->post_rx_trace_active || r->wmi_7001_trace_lines>=96u)return;
+    r->wmi_7001_trace_lines++;
+    if(step==GWW_7001_STEP_HDR) {
+        IOLog("GIULIA 7001: hdr chan=%u snr=%u len=%u st=0x%x rssi=%d freq=%u\n",a,b,c,d,e,f);
+    } else if(step==GWW_7001_STEP_FRAME16) {
+        char buf[33];
+        static const char hx[]="0123456789abcdef";
+        unsigned n=hex && hex_len<=16u?hex_len:0u;
+        for(unsigned i=0;i<n;i++){buf[i*2]=hx[(hex[i]>>4)&15u];buf[i*2+1]=hx[hex[i]&15u];}
+        buf[n*2]=0;
+        IOLog("GIULIA 7001: frame[0..%u]=%s\n",n,buf);
+    } else {
+        const char *name=step==GWW_7001_STEP_TLV44_OK?"tlv44_ok":
+            step==GWW_7001_STEP_TLV17_OK?"tlv17_ok":
+            step==GWW_7001_STEP_BCN_IN?"bcn_in":
+            step==GWW_7001_STEP_BCN_OUT?"bcn_out":
+            step==GWW_7001_STEP_LOG_OUT?"log_out":
+            step==GWW_7001_STEP_EVT_IN?"evt_in":
+            step==GWW_7001_STEP_EVT_OUT?"evt_out":
+            step==GWW_7001_STEP_SKIP_HDR?"skip_hdr":
+            step==GWW_7001_STEP_SKIP_CAP?"skip_cap":"unknown";
+        IOLog("GIULIA 7001: step=%s a=%u b=%u c=%u d=%u\n",name,a,b,c,d);
+    }
+    IOSleep(5);
+}
 static int gw_pump(void *v,unsigned us){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
     if(r->mapping_error)return 1;
     gw_post_rx_trace(r,2u);
@@ -933,6 +967,7 @@ static __attribute__((noinline)) int gw_bringup(giulia_wifi_runtime *r) {
     r->wio=(struct gww_io){r,gw_send,gw_pump,gw_now,gw_notice};
     r->wmi.mem_context=r;r->wmi.mem_alloc=gq_allocate;r->wmi.mem_clean=gq_clean;
     r->wmi.event_trace_context=r;r->wmi.event_trace=gw_wmi_event_trace;
+    r->wmi.event_7001_trace_context=r;r->wmi.event_7001_trace=gw_wmi_7001_trace;
     r->stage=4;r->error_domain="MHI";r->operation="mhi-probe";
     e=gwm_probe(&r->mio,&r->mhi);
     IOLog("GIULIA MHI: probe result=%d soc=0x%x major=%u bhi=0x%x bhie=0x%x ee=%u\n",
@@ -1095,6 +1130,7 @@ static void gw_worker(void *v,wait_result_t) {
         if(r->post_rx_trace_id!=r->wmi.scan_id) {
             r->post_rx_trace_id=r->wmi.scan_id;
             r->post_rx_trace_lines=0;r->post_rx_trace_iters=0;
+            r->wmi_7001_trace_lines=0;
             r->post_rx_trace_is_5g=gww_scan_has_5g(&r->wmi.scan_request);
             r->post_rx_trace_active=0;r->post_rx_step_trace_active=0;
         }

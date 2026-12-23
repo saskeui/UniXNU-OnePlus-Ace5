@@ -136,7 +136,7 @@ static inline int gwc_poll(struct gwc_state *s,const struct gwc_io *io) {
              * derive a CPU pointer from a firmware descriptor address. */
             size_t buffer=r->buffers+slot*r->buf_size;io->sync(io->context,buffer,n,0);
             if(io->trace) {
-                unsigned ep=n?io->memory[buffer]:0u,id=0u;
+                unsigned ep=n?((const volatile uint8_t *)io->memory)[buffer]:0u,id=0u;
                 if(ep && n>=12u)id=gwq_u32(io->memory+buffer+8u)&0xffffffu;
                 else if(!ep && n>=10u)id=gwq_u16(io->memory+buffer+8u);
                 io->trace(io->context,GWC_TRACE_CB_ENTER,r->pipe,ep,id,n);

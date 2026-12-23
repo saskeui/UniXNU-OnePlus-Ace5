@@ -288,6 +288,7 @@ class GiuliaGPU : public IOService {
     int a750TexCommand();
     int a750PresentCommand();
     int a750PresentClearCommand();
+    int a750UcSmokeCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     static int gmuProbeRead(void *,unsigned,uint32_t,uint32_t *);
@@ -930,6 +931,7 @@ void GiuliaGPU::worker(void *cookie,wait_result_t)
         if(requests&GGT_A750_TEX)self->a750TexCommand();
         if(requests&GGT_A750_PRESENT)self->a750PresentCommand();
         if(requests&GGT_A750_PRESENT_CLEAR)self->a750PresentClearCommand();
+        if(requests&GGT_A750_UC_SMOKE)self->a750UcSmokeCommand();
         if(requests&GGT_CMDDB)self->cmdDbCommand();
         if(requests&GGT_STACK)self->stackPlan();
         if(requests&GGT_SHARE)self->shareCommand();

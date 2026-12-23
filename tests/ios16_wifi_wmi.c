@@ -5,8 +5,54 @@
 #include <stddef.h>
 #include "fixtures/ath12k_wifi_station_layout.h"
 #include "../ios16/wifi/giulia_wifi_wmi.h"
-struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,chan_list_sent,chan_list_active_chans,expect_5g_11a_only,event_trace_calls,last_trace_event,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;size_t last_trace_len;uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
+struct fixture {struct gww_state s;struct gww_io io;unsigned stage,sent,done,status,drop,fail,country_pending,country_invalid,country_timeout,encap_params,fail_param,chan_list_sent,chan_list_active_chans,expect_5g_11a_only,event_trace_calls,last_trace_event,ready_credits,ready_size,ready_max_ep,ready_num_phy,send_init_credits,multi_hw_modes,ext_country,kiwi_profile,ext2_meta,svc365,svc179,send_mem_reqs,mem_alloc_calls,mem_clean_calls,dup_mem_req,overflow_mem_req;size_t last_trace_len;unsigned s7001_n,s7001_steps[32],s7001_chan,s7001_snr,s7001_len,s7001_st,s7001_freq,s7001_hex_len,evt_calls;int s7001_rssi;uint8_t s7001_hex[16];uint32_t fw_abi[6];uint64_t time,next_iova;uint8_t mem_pool[4096];size_t mem_used;};
 static void mock_event_trace(void *v,unsigned ev,size_t len){struct fixture *f=v;f->event_trace_calls++;f->last_trace_event=ev;f->last_trace_len=len;}
+static void mock_event_7001_trace(void *v,unsigned step,unsigned a,unsigned b,unsigned c,unsigned d,int e,unsigned freq,const uint8_t *hex,unsigned hex_len){
+    struct fixture *f=v;(void)d;
+    if(f->s7001_n<32u)f->s7001_steps[f->s7001_n++]=step;
+    if(step==GWW_7001_STEP_HDR){f->s7001_chan=a;f->s7001_snr=b;f->s7001_len=c;f->s7001_st=d;f->s7001_rssi=e;f->s7001_freq=freq;}
+    else if(step==GWW_7001_STEP_FRAME16){f->s7001_hex_len=hex_len;if(hex && hex_len<=16u)memcpy(f->s7001_hex,hex,hex_len);}
+}
+static void mock_station_event(void *v,unsigned ev,const uint8_t *p,size_t n){struct fixture *f=v;(void)p;(void)n;if(ev==0x7001)f->evt_calls++;}
+static size_t build_5g_7001(uint8_t *ev,size_t cap,unsigned flen,unsigned tail_mode,const char *ssid,uint8_t bssid_last){
+    assert(cap>=600u && flen>=180u && flen<=420u);
+    memset(ev,0,cap);gwq_w32(ev,0x7001);gww_tlv(ev+4,44,68);
+    gwq_w32(ev+8+0,44);gwq_w32(ev+8+4,33);gwq_w32(ev+8+16,flen);
+    gwq_w32(ev+8+20,0);gwq_w32(ev+8+44,(uint32_t)-62);gwq_w32(ev+8+64,5220);
+    gww_tlv(ev+76,17,flen);
+    uint8_t *fr=ev+80;fr[0]=0x80;fr[16]=0x02;fr[20]=0x44;fr[21]=bssid_last;
+    gwq_w16(fr+32,100);gwq_w16(fr+34,0x1111);
+    size_t o=36,sl=strlen(ssid);
+    fr[o++]=0;fr[o++]=(uint8_t)sl;memcpy(fr+o,ssid,sl);o+=sl;
+    fr[o++]=1;fr[o++]=8;for(unsigned i=0;i<8;i++)fr[o++]=(uint8_t)(0x8c+i*2);
+    fr[o++]=3;fr[o++]=1;fr[o++]=44;
+    fr[o++]=45;fr[o++]=26;o+=26; /* HT Cap */
+    fr[o++]=61;fr[o++]=22;o+=22; /* HT Op */
+    fr[o++]=191;fr[o++]=12;o+=12; /* VHT Cap */
+    fr[o++]=192;fr[o++]=5;o+=5; /* VHT Op */
+    fr[o++]=255;fr[o++]=24;fr[o++]=35;o+=23; /* HE Cap */
+    fr[o++]=255;fr[o++]=7;fr[o++]=36;o+=6; /* HE Op */
+    assert(o+2<=flen && flen-o-2<=255);
+    unsigned vlen=(unsigned)(flen-o-2);
+    fr[o++]=221;fr[o++]=(uint8_t)vlen;fr[o++]=0x00;fr[o++]=0x50;fr[o++]=0xf2;fr[o++]=0x02;
+    size_t total=80u+flen;
+    if(tail_mode==1u){
+        /* Match Wave 19 508B rx_desc: 4B WMI id + 496B payload (total 500B). */
+        size_t need=500u-total;assert(need>=4u);
+        gww_tlv(ev+total,17,(unsigned)(need-4u));total+=need;
+    } else if(tail_mode==2u){
+        /* Match Wave 19 520B rx_desc: 4B WMI id + 508B payload (total 512B) with bpcc_bufp(17) + ie_data(17). */
+        gww_tlv(ev+total,17,4u);total+=8u; /* bpcc_bufp */
+        gww_tlv(ev+total,17,12u);total+=16u; /* ie_data */
+        if(total<512u){size_t need=512u-total;assert(need>=4u);gww_tlv(ev+total,44,(unsigned)(need-4u));total+=need;} /* dup tag 44 */
+    } else if(tail_mode==3u){
+        /* Duplicate tag 17 + trailing truncated TLV header (3B). */
+        gww_tlv(ev+total,17,4u);total+=8u;
+        ev[total++]=0x08;ev[total++]=0x00;ev[total++]=0x11;
+    }
+    assert(total<=cap);
+    return total;
+}
 static int mock_alloc(void *v,size_t n,uint64_t *pa,void **va) {
     struct fixture *f=v;if(!n || n>sizeof(f->mem_pool)-f->mem_used)return 1;
     uint8_t *p=f->mem_pool+f->mem_used;memset(p,0xaa,n);
@@ -468,4 +514,53 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         assert(f->event_trace_calls==prev_ev+1 && f->last_trace_event==0x3001 && f->last_trace_len==12u);
         free(f);
     }
-    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391 beacons, 11a-only chan_list toggle, pre-parse event_trace, received BSS parsing, completion, timeout and malformed packets passed");return 0;}
+    /* Wave 20A: 508 B (n=496) and 520 B (n=508) 5 GHz 0x7001 beacons with HT/VHT/HE IEs,
+     * duplicate tag 17 (bpcc_bufp/ie_data), duplicate tag 44, truncated trailing TLV,
+     * breadcrumb sequence verification, and hdr_only / cap500 A/B isolation modes. */
+    {
+        uint8_t ev[600];
+        size_t t508=build_5g_7001(ev,sizeof(ev),388u,1u,"W20_496",0x51);
+        assert(t508==500u); /* 8B HTC + 4B WMI id + 496B payload = 508B rx_desc */
+        f=make();f->s.event_7001_trace_context=f;f->s.event_7001_trace=mock_event_7001_trace;
+        f->s.event_context=f;f->s.event=mock_station_event;
+        assert(!gww_initialize(&f->s,&f->io,mac));assert(!gww_set_country_cn(&f->s,&f->io));
+        assert(!gww_scan(&f->s,&f->io));
+        assert(!rx(f,1,ev,t508) && !f->s.error && f->s.bss_count==1 && f->evt_calls==1);
+        const unsigned expect_norm[9]={GWW_7001_STEP_TLV44_OK,GWW_7001_STEP_TLV17_OK,GWW_7001_STEP_HDR,
+            GWW_7001_STEP_FRAME16,GWW_7001_STEP_BCN_IN,GWW_7001_STEP_BCN_OUT,GWW_7001_STEP_LOG_OUT,
+            GWW_7001_STEP_EVT_IN,GWW_7001_STEP_EVT_OUT};
+        assert(f->s7001_n==9u && !memcmp(f->s7001_steps,expect_norm,sizeof(expect_norm)));
+        assert(f->s7001_chan==44u && f->s7001_snr==33u && f->s7001_len==388u && f->s7001_st==0u && f->s7001_rssi==-62 && f->s7001_freq==5220u);
+        assert(f->s7001_hex_len==16u && f->s7001_hex[0]==0x80u);
+        /* 520 B rx_desc (n=508) with bpcc_bufp + ie_data + duplicate tag 44. */
+        size_t t520=build_5g_7001(ev,sizeof(ev),388u,2u,"W20_508",0x52);
+        assert(t520==512u); /* 8B HTC + 4B WMI id + 508B payload = 520B rx_desc */
+        f->s7001_n=0;
+        assert(!rx(f,1,ev,t520) && !f->s.error && f->s.bss_count==2 && f->evt_calls==2);
+        assert(f->s7001_n==9u && !memcmp(f->s7001_steps,expect_norm,sizeof(expect_norm)));
+        /* Truncated trailing TLV after duplicate tag 17 stays non-fatal. */
+        size_t ttrunc=build_5g_7001(ev,sizeof(ev),388u,3u,"W20_TRN",0x53);
+        f->s7001_n=0;
+        assert(!rx(f,1,ev,ttrunc) && !f->s.error && f->s.bss_count==3 && f->evt_calls==3);
+        assert(f->s7001_n==9u && !memcmp(f->s7001_steps,expect_norm,sizeof(expect_norm)));
+        /* hdr_only mode logs header+hex and returns 0 BEFORE gww_beacon/event. */
+        f->s.rx_7001_mode=GWW_7001_HDR_ONLY;f->s7001_n=0;
+        unsigned prev_bcn=f->s.mgmt_rx_beacons,prev_bss=f->s.bss_count,prev_evt=f->evt_calls;
+        t520=build_5g_7001(ev,sizeof(ev),388u,2u,"W20_HDR",0x54);
+        assert(!rx(f,1,ev,t520) && !f->s.error);
+        assert(f->s.mgmt_rx_beacons==prev_bcn && f->s.bss_count==prev_bss && f->evt_calls==prev_evt);
+        const unsigned expect_hdr[5]={GWW_7001_STEP_TLV44_OK,GWW_7001_STEP_TLV17_OK,GWW_7001_STEP_HDR,GWW_7001_STEP_FRAME16,GWW_7001_STEP_SKIP_HDR};
+        assert(f->s7001_n==5u && !memcmp(f->s7001_steps,expect_hdr,sizeof(expect_hdr)));
+        /* cap500 mode processes n=496 and drops n=508 BEFORE gww_beacon/event. */
+        f->s.rx_7001_mode=GWW_7001_CAP500;f->s7001_n=0;
+        t508=build_5g_7001(ev,sizeof(ev),388u,1u,"W20_C496",0x55);
+        assert(!rx(f,1,ev,t508) && !f->s.error && f->s.bss_count==prev_bss+1 && f->evt_calls==prev_evt+1);
+        assert(f->s7001_n==9u && !memcmp(f->s7001_steps,expect_norm,sizeof(expect_norm)));
+        f->s7001_n=0;
+        t520=build_5g_7001(ev,sizeof(ev),388u,2u,"W20_C508",0x56);
+        assert(!rx(f,1,ev,t520) && !f->s.error && f->s.bss_count==prev_bss+1 && f->evt_calls==prev_evt+1);
+        const unsigned expect_cap[5]={GWW_7001_STEP_TLV44_OK,GWW_7001_STEP_TLV17_OK,GWW_7001_STEP_HDR,GWW_7001_STEP_FRAME16,GWW_7001_STEP_SKIP_CAP};
+        assert(f->s7001_n==5u && !memcmp(f->s7001_steps,expect_cap,sizeof(expect_cap)));
+        free(f);
+    }
+    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391 & 508/520B beacons, 11a-only chan_list toggle, pre-parse event_trace, 0x7001 breadcrumbs & hdr_only/cap500 modes, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

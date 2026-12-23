@@ -1081,6 +1081,7 @@ struct GiuliaVpuLiveCtx {
     IOBufferMemoryDescriptor *mdt_mem;
     IOBufferMemoryDescriptor *hfi_mem;
     IOBufferMemoryDescriptor *sfr_mem;
+    IOBufferMemoryDescriptor *dec_buf_mem;
     IOBufferMemoryDescriptor *smmu_tbl_mem;
     uint64_t last_mdt_pa;
     uint8_t vpu_active;
@@ -1302,7 +1303,8 @@ static void giulia_vpu_session_log_cb(void *cookie, const char *line)
 
 static void giulia_platform_vpu_run_impl(unsigned full_hfi)
 {
-    const char *mode = (full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas");
+    const char *mode = (full_hfi == 3u) ? "h264_decode"
+        : ((full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas"));
     struct GiuliaVpuFwView fw;
     struct givp_mem_policy pol;
     if (giulia_vpu_fw_find_and_verify(&fw, &pol) != 0 || !fw.valid_pack || !fw.pin_matched) {
@@ -1438,10 +1440,18 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
         kIOMemoryMapperNone | kIOMapInhibitCache,
         (size_t)GIVP_SMMU_TABLES_BYTES, 0x4000u);
+    if (full_hfi == 3u) {
+        ctx->dec_buf_mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,
+            kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+            kIOMemoryMapperNone | kIOMapWriteCombineCache,
+            (size_t)GIVP_HFI_DEC_BUF_ALLOC_BYTES, 0x4000u);
+    }
 
-    uint64_t hfiPa = 0u, sfrPa = 0u, tblPa = 0u;
+    uint64_t hfiPa = 0u, sfrPa = 0u, tblPa = 0u, decBufPa = 0u;
     uint8_t *hfiVa = NULL;
     uint8_t *sfrVa = NULL;
+    uint8_t *decBufVa = NULL;
     uint64_t *tblVa = NULL;
     if (ctx->hfi_mem) {
         IOByteCount hfiSpan = 0u;
@@ -1453,6 +1463,19 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         sfrPa = (uint64_t)ctx->sfr_mem->getPhysicalSegment(0u, &sfrSpan, kIOMemoryMapperNone);
         sfrVa = (sfrSpan >= (IOByteCount)(GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES))
             ? (uint8_t *)ctx->sfr_mem->getBytesNoCopy() : NULL;
+    }
+    if (ctx->dec_buf_mem) {
+        IOByteCount decSpan = 0u;
+        decBufPa = (uint64_t)ctx->dec_buf_mem->getPhysicalSegment(0u, &decSpan, kIOMemoryMapperNone);
+        decBufVa = (decSpan >= (IOByteCount)GIVP_HFI_DEC_BUF_ALLOC_BYTES)
+            ? (uint8_t *)ctx->dec_buf_mem->getBytesNoCopy() : NULL;
+        if (decBufVa && decBufPa != 0u) {
+            givp_dma_memzero(decBufVa, (size_t)GIVP_HFI_DEC_BUF_ALLOC_BYTES);
+            givp_dma_memcpy_to(decBufVa + GIVP_HFI_DEC_BITSTREAM_OFF,
+                               givp_hfi_dec_h264_idr_320x240,
+                               (size_t)GIVP_HFI_DEC_H264_IDR_320X240_BYTES);
+            givp_aarch64_cache_clean_va(decBufVa, (size_t)GIVP_HFI_DEC_BUF_ALLOC_BYTES);
+        }
     }
     if (ctx->smmu_tbl_mem) {
         IOByteCount tblSpan = 0u;
@@ -1489,6 +1512,11 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         /* Map 4 KiB SFR (0x25820000) + 4 KiB v1 MMAP_BUF (0x25821000), matching
          * OnePlusOSS msm_vidc_iris33.c:239-243 & venus_hfi_queue.c:656-704. */
         smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES;
+        if (full_hfi == 3u && decBufVa && decBufPa != 0u) {
+            smmuSpec.buf_pa    = decBufPa;
+            smmuSpec.buf_iova  = GIVP_SMMU_HFI_DEC_BUF_IOVA;
+            smmuSpec.buf_bytes = GIVP_HFI_DEC_BUF_ALLOC_BYTES;
+        }
         smmuSpec.sid        = GIVP_SMMU_NONSEC_SID;
         smmuSpec.use_wb_pte = 0u; /* Normal-NC matches kIOMapWriteCombineCache */
         smmuRc = givp_smmu_attach(&smmuIo, &smmuSpec, tblVa, &ctx->smmu);
@@ -1718,6 +1746,44 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                         (void)giulia_iris_vpu_format_session_result(&sres, sbuf, sizeof(sbuf));
                         IOLog("GIULIA VPU: %s\n", sbuf);
                         IOSleep(40);
+                    } else if (full_hfi == 3u) {
+                        if (decBufVa && decBufPa != 0u) {
+                            struct givp_hfi_decode_cfg dcfg;
+                            struct givp_hfi_decode_result dres;
+                            char dbuf[384];
+                            givp_memzero(&dcfg, sizeof(dcfg));
+                            givp_memzero(&dres, sizeof(dres));
+                            dcfg.input_iova       = (uint64_t)GIVP_SMMU_HFI_DEC_BUF_IOVA + (uint64_t)GIVP_HFI_DEC_BITSTREAM_OFF;
+                            dcfg.persist_iova     = (uint64_t)GIVP_SMMU_HFI_DEC_BUF_IOVA + (uint64_t)GIVP_HFI_DEC_PERSIST_OFF;
+                            dcfg.session_id       = GIVP_DEFAULT_SESS_ID;
+                            dcfg.width            = 320u;
+                            dcfg.height           = 240u;
+                            dcfg.color_format     = GIVP_HFI_COLOR_FMT_NV12;
+                            dcfg.input_buf_bytes  = GIVP_HFI_DEC_BITSTREAM_BYTES;
+                            dcfg.input_data_bytes = GIVP_HFI_DEC_H264_IDR_320X240_BYTES;
+                            dcfg.persist_bytes    = GIVP_HFI_H264_PERSIST_BYTES;
+                            dcfg.open_polls       = 2000u;
+                            dcfg.start_polls      = 2000u;
+                            dcfg.dec_polls        = 600u;
+                            dcfg.stop_polls       = 1000u;
+                            dcfg.close_polls      = 2000u;
+                            IOLog("GIULIA VPU: step=dec_buf pa=0x%llx iova=0x%x/0x%x bytes=%u\n",
+                                (unsigned long long)decBufPa,
+                                (unsigned)(GIVP_SMMU_HFI_DEC_BUF_IOVA + GIVP_HFI_DEC_BITSTREAM_OFF),
+                                (unsigned)(GIVP_SMMU_HFI_DEC_BUF_IOVA + GIVP_HFI_DEC_PERSIST_OFF),
+                                (unsigned)GIVP_HFI_DEC_H264_IDR_320X240_BYTES);
+                            IOSleep(40);
+                            (void)givp_hfi_decode_h264_probe(&vpuOps, &ring,
+                                &platformVpuLastState, &dcfg, 0u,
+                                giulia_vpu_session_log_cb, NULL, &dres);
+                            dbuf[0] = '\0';
+                            (void)giulia_iris_vpu_format_decode_result(&dres, dbuf, sizeof(dbuf));
+                            IOLog("GIULIA VPU: %s\n", dbuf);
+                            IOSleep(40);
+                        } else {
+                            IOLog("GIULIA VPU: step=dec_buf_alloc_fail\n");
+                            IOSleep(40);
+                        }
                     }
                     pcRc = givp_hfi_sys_pc_prep(&vpuOps, &ring, &platformVpuLastState, 100u);
                     IOLog("GIULIA VPU: step=pc_prep_done rc=%d\n", pcRc);
@@ -1806,6 +1872,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
     /* Retain DMA/page-table allocations if SMMU or PAS state is quarantined. */
     if (!ctx->smmu.quarantined && !platformVpuLastState.quarantined) {
         OSSafeReleaseNULL(ctx->smmu_tbl_mem);
+        OSSafeReleaseNULL(ctx->dec_buf_mem);
         OSSafeReleaseNULL(ctx->sfr_mem);
         OSSafeReleaseNULL(ctx->hfi_mem);
     }
@@ -1869,7 +1936,8 @@ static void giulia_platform_vpu_worker(void *arg, wait_result_t)
 
 static void giulia_platform_vpu_launch(unsigned full_hfi)
 {
-    const char *mode = (full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas");
+    const char *mode = (full_hfi == 3u) ? "h264_decode"
+        : ((full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas"));
     if (!giulia_platform_media_probe_opted_in()) {
         IOLog("GIULIA VPU: %s disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n", mode);
         return;
@@ -1908,11 +1976,13 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     int is_vpu_pas = !strcmp(cmd, "platform.vpu.pas");
     int is_vpu_start = !strcmp(cmd, "platform.vpu.start");
     int is_vpu_h264 = !strcmp(cmd, "platform.vpu.h264");
+    int is_vpu_h264_dec = !strcmp(cmd, "platform.vpu.h264_decode");
     int is_cam = !strcmp(cmd, "platform.cam.probe");
     if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu &&
-        !is_vpu_status && !is_vpu_pas && !is_vpu_start && !is_vpu_h264 && !is_cam) {
+        !is_vpu_status && !is_vpu_pas && !is_vpu_start && !is_vpu_h264 &&
+        !is_vpu_h264_dec && !is_cam) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.cam.probe writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe writes=0\n");
             return 1;
         }
         return 0;
@@ -1939,6 +2009,8 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         giulia_platform_vpu_launch(1u);
     } else if (is_vpu_h264) {
         giulia_platform_vpu_launch(2u);
+    } else if (is_vpu_h264_dec) {
+        giulia_platform_vpu_launch(3u);
     } else {
         giulia_platform_cam_probe_run();
     }

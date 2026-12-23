@@ -113,6 +113,7 @@ struct GiuliaGPU {
     int a750TexCommand();
     int a750PresentCommand();
     int a750PresentClearCommand();
+    int a750UcSmokeCommand();
     int a750OfflineLocked(bool);
     void a750WatchdogTick();
     bool isLiveOnline() const;

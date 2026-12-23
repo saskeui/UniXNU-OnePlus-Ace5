@@ -29,6 +29,13 @@ struct gww_scan_request {
     uint8_t bssids[GWW_SCAN_BSSID_MAX][6];uint16_t frequencies[GWW_SCAN_FREQ_MAX];
 };
 enum gww_error { GWW_OK,GWW_ARGUMENT,GWW_FRAME,GWW_CREDITS,GWW_TRANSPORT,GWW_TIMEOUT,GWW_STATE,GWW_FIRMWARE,GWW_BUSY };
+enum gww_rx_7001_mode { GWW_7001_NORMAL=0u,GWW_7001_HDR_ONLY=1u,GWW_7001_CAP500=2u };
+enum gww_7001_step {
+    GWW_7001_STEP_TLV44_OK=1u,GWW_7001_STEP_TLV17_OK=2u,GWW_7001_STEP_HDR=3u,
+    GWW_7001_STEP_FRAME16=4u,GWW_7001_STEP_BCN_IN=5u,GWW_7001_STEP_BCN_OUT=6u,
+    GWW_7001_STEP_LOG_OUT=7u,GWW_7001_STEP_EVT_IN=8u,GWW_7001_STEP_EVT_OUT=9u,
+    GWW_7001_STEP_SKIP_HDR=10u,GWW_7001_STEP_SKIP_CAP=11u
+};
 struct gww_bss { uint8_t bssid[6],ssid[32],ssid_len,rates[16],rate_count;
     uint16_t frequency,beacon,capability,ie_bytes;int16_t rssi,noise;uint64_t timestamp;
     uint8_t ie[GWW_IE_MAX]; };
@@ -56,6 +63,9 @@ struct gww_state {
     struct gwreg_state regulatory;
     void *event_context;void (*event)(void *,unsigned,const uint8_t *,size_t);
     void *event_trace_context;void (*event_trace)(void *,unsigned,size_t);
+    void *event_7001_trace_context;
+    void (*event_7001_trace)(void *,unsigned,unsigned,unsigned,unsigned,unsigned,int,unsigned,const uint8_t *,unsigned);
+    unsigned rx_7001_mode;
     void *service_context;
     int (*connect_services)(void *);
     int (*htc_control)(void *,const uint8_t *,size_t);
@@ -171,37 +181,47 @@ static inline void gww_complete(struct gww_state *s,const struct gww_io *io,unsi
     if(!s->scanning)return;s->scanning=0;s->scan_cancel_pending=0;s->scan_status=s->scan_failure?s->scan_failure:status;
     if(io->scan_done)io->scan_done(io->context,s->scan_status,s->scan_id);
 }
-static inline int gww_same_bytes(const uint8_t *a,const uint8_t *b,size_t n) {
+/* Wire pointers may alias kIOMapInhibitCache DMA buffers; keep byte loops
+ * volatile so ARM64 cannot widen them into unaligned multi-byte loads. */
+static inline int gww_same_vbytes(const volatile uint8_t *a,const volatile uint8_t *b,size_t n) {
     for(size_t i=0;i<n;i++)if(a[i]!=b[i])return 0;return 1;
 }
-static inline int gww_scan_match(const struct gww_scan_request *q,unsigned frequency,
-    const uint8_t bssid[6],const uint8_t *ssid,unsigned length) {
+static inline int gww_same_bytes(const uint8_t *a,const uint8_t *b,size_t n) {
+    return gww_same_vbytes(a,b,n);
+}
+static inline int gww_scan_match_v(const struct gww_scan_request *q,unsigned frequency,
+    const volatile uint8_t bssid[6],const volatile uint8_t *ssid,unsigned length) {
     unsigned match=0;for(unsigned i=0;i<q->frequency_count;i++)match|=q->frequencies[i]==frequency;
     if(!match)return 0;
     static const uint8_t broadcast[6]={255,255,255,255,255,255};
     match=!q->bssid_count;
-    for(unsigned i=0;i<q->bssid_count;i++)match|=gww_same_bytes(q->bssids[i],broadcast,6)||gww_same_bytes(q->bssids[i],bssid,6);
+    for(unsigned i=0;i<q->bssid_count;i++)match|=gww_same_vbytes(q->bssids[i],broadcast,6)||gww_same_vbytes(q->bssids[i],bssid,6);
     if(!match)return 0;match=!q->ssid_count;
     for(unsigned i=0;i<q->ssid_count;i++)match|=!q->ssids[i].length ||
-        (q->ssids[i].length==length && gww_same_bytes(q->ssids[i].bytes,ssid,length));
+        (q->ssids[i].length==length && gww_same_vbytes(q->ssids[i].bytes,ssid,length));
     return match!=0;
+}
+static inline int gww_scan_match(const struct gww_scan_request *q,unsigned frequency,
+    const uint8_t bssid[6],const uint8_t *ssid,unsigned length) {
+    return gww_scan_match_v(q,frequency,bssid,ssid,length);
 }
 /* Over-the-air frames are untrusted: bad IE chains cannot partially replace
  * a previously valid BSS. Hidden SSIDs remain hidden until really observed. */
 static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const uint8_t *frame,size_t n,unsigned freq,int rssi) {
     if(!s->scanning || !frame || !n)return;
-    unsigned is_bcn=frame[0]==0x80 || frame[0]==0x50;
+    const volatile uint8_t *f=(const volatile uint8_t *)frame;
+    unsigned is_bcn=f[0]==0x80 || f[0]==0x50;
     if(!is_bcn)return;
     s->mgmt_rx_beacons++;
     if(n<36 || n>36+GWW_IE_MAX){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=1;return;}
     if(!gww_channel(freq)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=2;return;}
-    if((frame[1]&0x40) || (frame[16]&1)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
-    unsigned nonzero=0;for(unsigned i=16;i<22;i++)nonzero|=frame[i];
+    if((f[1]&0x40) || (f[16]&1)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
+    unsigned nonzero=0;for(unsigned i=16;i<22;i++)nonzero|=f[i];
     if(!nonzero){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
-    unsigned ssid_seen=0,ssid_len=0,rate_count=0;const uint8_t *ssid=NULL;uint8_t rates[16]={0};
+    unsigned ssid_seen=0,ssid_len=0,rate_count=0;const volatile uint8_t *ssid=NULL;uint8_t rates[16]={0};
     for(size_t off=36;off<n;) {
-        if(n-off<2 || frame[off+1]>n-off-2){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}
-        unsigned id=frame[off],z=frame[off+1];const uint8_t *v=frame+off+2;
+        if(n-off<2 || f[off+1]>n-off-2){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}
+        unsigned id=f[off],z=f[off+1];const volatile uint8_t *v=f+off+2;
         if(id==0){if(ssid_seen++ || z>32){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}ssid_len=z;ssid=v;}
         if(id==1 || id==50)for(unsigned i=0;i<z && rate_count<16;i++)rates[rate_count++]=v[i];
         off+=2+z;
@@ -211,9 +231,9 @@ static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const 
      * actually observed name or satisfy a directed-name filter. */
     unsigned named=0;for(unsigned i=0;i<ssid_len;i++)named|=ssid[i];
     if(!named)ssid_len=0;
-    if(!ssid_seen || !gww_scan_match(&s->scan_request,freq,frame+16,ssid,ssid_len)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=5;return;}
+    if(!ssid_seen || !gww_scan_match_v(&s->scan_request,freq,f+16,ssid,ssid_len)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=5;return;}
     unsigned index=s->bss_count;
-    for(unsigned i=0;i<s->bss_count;i++) {unsigned same=1;for(unsigned j=0;j<6;j++)same&=s->bss[i].bssid[j]==frame[16+j];
+    for(unsigned i=0;i<s->bss_count;i++) {unsigned same=1;for(unsigned j=0;j<6;j++)same&=s->bss[i].bssid[j]==f[16+j];
         if(same && s->bss[i].frequency==freq){index=i;break;} }
     if(index==GWW_BSS_MAX){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=6;return;}
     if(index==s->bss_count)s->bss_count++;
@@ -293,7 +313,7 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
     } else if(event==2) {
         v=gww_field(p,n,35,&z);
         if(!v || z<36 || !s->initializing || gwq_u32(v+32))return gww_fail(s,GWW_FIRMWARE);
-        if(v[24]&1)return gww_fail(s,GWW_FIRMWARE);s->fw_ready=1;
+        if(((const volatile uint8_t *)v)[24]&1)return gww_fail(s,GWW_FIRMWARE);s->fw_ready=1;
     } else if(event==0x3001) {
         unsigned bad_tag=0,bad_len=0,stream_err=0;
         v=gww_field(p,n,36,&z);
@@ -335,6 +355,7 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             if(!s->fail_reason){s->fail_event=event;s->fail_len=(unsigned)n;s->fail_tag=bad_tag?bad_tag:44u;s->fail_tlv_len=bad_len?bad_len:(unsigned)z;s->fail_reason=stream_err?10u:8u;}
             return 0;
         }
+        if(s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_TLV44_OK,(unsigned)n,(unsigned)z,bad_tag,stream_err,0,0u,NULL,0u);
         unsigned chan=gwq_u32(v),snr=gwq_u32(v+4),len=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);
         int rssi=(int32_t)gwq_u32(v+44);
         /* Match Linux v6.12 ath12k_mgmt_rx_event: derive 2.4/5 GHz frequency
@@ -351,39 +372,64 @@ static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,co
             if(!s->fail_reason){s->fail_event=event;s->fail_len=(unsigned)n;s->fail_tag=bad_tag?bad_tag:17u;s->fail_tlv_len=len>z?len:(bad_len?bad_len:(unsigned)z);s->fail_reason=stream_err?10u:9u;}
             return 0;
         }
+        if(s->event_7001_trace) {
+            uint8_t fhead[16]={0};
+            unsigned hex_n=len<16u?len:16u;
+            const volatile uint8_t *vb=(const volatile uint8_t *)bytes;
+            for(unsigned i=0;i<hex_n;i++)fhead[i]=vb[i];
+            s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_TLV17_OK,(unsigned)n,(unsigned)z,len,stream_err,0,0u,NULL,0u);
+            s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_HDR,chan,snr,len,status,rssi,freq,NULL,0u);
+            s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_FRAME16,0u,0u,0u,0u,0,0u,fhead,hex_n);
+        }
+        /* A/B diagnostic isolation modes: return before gww_beacon/gwt_event. */
+        if(s->rx_7001_mode==GWW_7001_HDR_ONLY) {
+            if(s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_SKIP_HDR,(unsigned)n,len,0u,0u,0,0u,NULL,0u);
+            return 0;
+        }
+        if(s->rx_7001_mode==GWW_7001_CAP500 && n>=500u) {
+            if(s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_SKIP_CAP,(unsigned)n,len,0u,0u,0,0u,NULL,0u);
+            return 0;
+        }
+        unsigned fc=len?((const volatile uint8_t *)bytes)[0]:0u;
         if(s->scanning) {
             s->mgmt_rx_events++;s->mgmt_rx_last_len=len;s->mgmt_rx_last_freq=freq;
             s->mgmt_rx_last_chan=chan;s->mgmt_rx_last_snr=snr;s->mgmt_rx_last_rssi=rssi;
-            s->mgmt_rx_last_status=status;s->mgmt_rx_last_fc=len?bytes[0]:0;
+            s->mgmt_rx_last_status=status;s->mgmt_rx_last_fc=fc;
         }
+        if(s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_BCN_IN,status,s->mgmt_rx_beacons,s->mgmt_rx_drops,s->bss_count,0,0u,NULL,0u);
         if(!status)gww_beacon(s,io,bytes,len,freq,rssi);
-        else if(s->scanning && len && (bytes[0]==0x80 || bytes[0]==0x50)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=7;}
+        else if(s->scanning && len && (fc==0x80 || fc==0x50)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=7;}
+        if(s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_BCN_OUT,status,s->mgmt_rx_beacons,s->mgmt_rx_drops,s->bss_count,0,0u,NULL,0u);
         if(s->scanning && !s->first_mgmt_rx_seen) {
             s->first_mgmt_rx_seen=1;s->first_mgmt_rx_len=len;s->first_mgmt_rx_status=status;
             s->first_mgmt_rx_freq=freq;s->first_mgmt_rx_chan=chan;s->first_mgmt_rx_snr=snr;
-            s->first_mgmt_rx_rssi=rssi;s->first_mgmt_rx_fc=len?bytes[0]:0;s->first_mgmt_rx_bss=s->bss_count;
+            s->first_mgmt_rx_rssi=rssi;s->first_mgmt_rx_fc=fc;s->first_mgmt_rx_bss=s->bss_count;
         }
         if(s->scanning && s->mgmt_rx_log_count<GWW_MGMT_RX_LOG_MAX) {
             struct gww_mgmt_rx_log *ml=&s->mgmt_rx_log[s->mgmt_rx_log_count++];
             ml->len=len;ml->status=status;ml->freq=freq;ml->chan=chan;ml->snr=snr;
-            ml->rssi=rssi;ml->fc=len?bytes[0]:0;ml->bss=s->bss_count;
+            ml->rssi=rssi;ml->fc=fc;ml->bss=s->bss_count;
         }
+        if(s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_LOG_OUT,s->mgmt_rx_log_count,s->bss_count,fc,(unsigned)n,0,0u,NULL,0u);
     }
     if(event==0x3a001 || event==0x3a003)(void)gwreg_receive(&s->regulatory,event,p,n);
+    if(event==0x7001 && s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_EVT_IN,(unsigned)n,s->event?1u:0u,0u,0u,0,0u,NULL,0u);
     if(s->event)s->event(s->event_context,event,p,n);
+    if(event==0x7001 && s->event_7001_trace)s->event_7001_trace(s->event_7001_trace_context,GWW_7001_STEP_EVT_OUT,(unsigned)n,s->event?1u:0u,0u,0u,0,0u,NULL,0u);
     return 0;
 }
 static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsigned pipe,const void *v,size_t n) {
     const uint8_t *p=(const uint8_t *)v;
+    const volatile uint8_t *vp=(const volatile uint8_t *)v;
     size_t max_frame=pipe==1?2048u:GWW_MAX_FRAME;
     if(!s || !io || !io->now_ms || !p || n<8 || n>max_frame || (pipe!=1&&pipe!=2))return GWW_ARGUMENT;
     if(s->error)return (int)s->error;
-    unsigned endpoint=p[0],flags=p[1],len=gwq_u16(p+2),trailer=p[4];
+    unsigned endpoint=vp[0],flags=vp[1],len=gwq_u16(p+2),trailer=vp[4];
     if(len>n-8 || (flags&0xf0))return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,(unsigned)n,flags,len,11u);
-    p+=8;
+    p+=8;vp+=8;
     if(flags&2) {
         if(trailer<4 || trailer>len)return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,len,flags,trailer,12u);
-        const uint8_t *t=p+len-trailer;size_t left=trailer;
+        const volatile uint8_t *t=vp+len-trailer;size_t left=trailer;
         while(left) {
             if(left<4 || t[1]>left-4)return gww_fail_at(s,GWW_FRAME,0xfff000u|endpoint,(unsigned)left,t[0],left>=2?t[1]:0u,13u);
             if(t[0]==1) {
@@ -406,7 +452,7 @@ static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsign
         if(len<8)return gww_fail(s,GWW_FRAME);unsigned msg=gwq_u16(p);
         if(msg==1) {
             if(s->htc_ready)return gww_fail(s,GWW_STATE);
-            s->credit_total=gwq_u16(p+2);s->credit_size=gwq_u16(p+4);s->max_endpoints=p[6];
+            s->credit_total=gwq_u16(p+2);s->credit_size=gwq_u16(p+4);s->max_endpoints=vp[6];
             /* Match Linux ath12k_htc_wait_target and OnePlus htc_wait_target:
              * only zero credit_count or credit_size is invalid. WCN7850/kiwi
              * firmware can advertise credit_size > 2048 (e.g. 2184) and does
@@ -420,8 +466,8 @@ static inline int gww_receive(struct gww_state *s,const struct gww_io *io,unsign
                 if(s->htc_control && s->htc_control(s->service_context,p,len))return gww_fail(s,GWW_TRANSPORT);
                 return 0;
             }
-            if(!s->connecting || p[4] || !p[5] || p[5]>8)return gww_fail(s,GWW_FIRMWARE);
-            s->endpoint=p[5];s->max_message=gwq_u16(p+6);s->connecting=0;
+            if(!s->connecting || vp[4] || !vp[5] || vp[5]>8)return gww_fail(s,GWW_FIRMWARE);
+            s->endpoint=vp[5];s->max_message=gwq_u16(p+6);s->connecting=0;
             if(s->max_message<512)return gww_fail(s,GWW_FIRMWARE);
         }
         return 0;

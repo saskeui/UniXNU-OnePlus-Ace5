@@ -37,6 +37,7 @@ static int gn_begin_scan(giulia_wifi_runtime *r,unsigned kind,struct gww_scan_re
         r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;
         r->post_rx_trace_id=r->wmi.scan_id;
         r->post_rx_trace_lines=0;r->post_rx_trace_iters=0;
+        r->wmi_7001_trace_lines=0;
         r->post_rx_trace_is_5g=gww_scan_has_5g(&r->wmi.scan_request);
         r->post_rx_trace_active=r->post_rx_trace_is_5g;
         r->post_rx_step_trace_active=0;

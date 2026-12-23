@@ -489,4 +489,289 @@ IOReturn GiuliaGPU::newUserClient(task_t owningTask, void *securityID, UInt32 ty
     return kIOReturnSuccess;
 }
 
+static IOReturn gguUcCallStruct(IOUserClient *uc, uint32_t selector,
+                                const void *inBuf, size_t inLen,
+                                void *outBuf, size_t outCap, size_t *outUsed)
+{
+    IOExternalMethodArguments args;
+    memset(&args, 0, sizeof(args));
+    args.structureInput = inBuf;
+    args.structureInputSize = (uint32_t)inLen;
+    args.structureOutput = outBuf;
+    args.structureOutputSize = (uint32_t)outCap;
+    IOReturn ret = uc->externalMethod(selector, &args, NULL, NULL, NULL);
+    if (outUsed)
+        *outUsed = (size_t)args.structureOutputSize;
+    return ret;
+}
+
+static bool gguUcGetParam(IOUserClient *uc, uint32_t param, struct ggu_get_param_rsp *rsp)
+{
+    struct ggu_get_param_req req;
+    size_t used = 0u;
+    memset(&req, 0, sizeof(req));
+    req.param = param;
+    if (gguUcCallStruct(uc, GGU_SEL_GET_PARAM, &req, sizeof(req),
+                        rsp, sizeof(*rsp), &used) != kIOReturnSuccess)
+        return false;
+    return used == sizeof(*rsp) && rsp->param == param;
+}
+
+/* Explicit opt-in COM7 command `gpu.a750.uc_smoke`: exercises the real
+ * GiuliaGPUUserClient IOKit dispatch layer end-to-end against the live
+ * persistent Adreno 750v2 CB0/RB0 epoch (newUserClient -> GET_PARAM ->
+ * GEM_NEW -> GEM_INFO -> clientMemoryForType -> SUBMIT_IB -> WAIT_FENCE ->
+ * CPU readback -> GEM_CLOSE -> clientClose + release). */
+int GiuliaGPU::a750UcSmokeCommand()
+{
+    int debug = 0;
+    PE_parse_boot_argn("giulia_debug", &debug, sizeof(debug));
+    if (!debug) {
+        IOLog("GIULIA GPU A750 UC_SMOKE: rejected reason=debug-bootarg-required\n");
+        return 1;
+    }
+    if (!hostPrepared || !firmwareVerified || !firmwareMap || !gpuTableMemory || !gpuRoot ||
+        mode < 3 || firmwarePowerState != GGPH_PREPARED) {
+        IOLog("GIULIA GPU A750 UC_SMOKE: rejected reason=power-or-host-not-prepared mode=%u prep=%u\n",
+              mode, (unsigned)(firmwarePowerState == GGPH_PREPARED));
+        return 1;
+    }
+    if (gmuFaulted || platformPoisoned) {
+        IOLog("GIULIA GPU A750 UC_SMOKE: rejected reason=faulted-or-poisoned flt=%u psn=%u\n",
+              (unsigned)gmuFaulted, (unsigned)platformPoisoned);
+        return 1;
+    }
+
+    bool wasOnline = isLiveOnline();
+    if (!wasOnline) {
+        if (a750OnlineCommand() != 0 || !isLiveOnline()) {
+            IOLog("GIULIA GPU A750 UC_SMOKE: result=fail chip=0x0 epoch=0 w0=0x0 w1=0x0 fence=0 bos=0 err=-8\n");
+            return 1;
+        }
+    }
+
+    uint32_t epoch = liveEpoch();
+    uint32_t chipId = 0u, gmemSize = 0u, pageSize = 0u, maxBos = 0u;
+    uint64_t vaStart = 0u, vaSize = 0u;
+    uint32_t w0 = 0u, w1 = 0u, fence32 = 0u, elapsedUs = 0u;
+    uint32_t bosAfter = 0u, tlbAfter = 0u;
+    uint32_t smmuGfsr = 0u, cb0Fsr = 0u, rbbmIrq = 0u;
+    uint64_t cb0Far = 0u;
+    uint32_t smokeOk = 0u;
+    int err = 0;
+
+    IOUserClient *uc = NULL;
+    struct ggu_gem_new_rsp ibBo, resBo;
+    memset(&ibBo, 0, sizeof(ibBo));
+    memset(&resBo, 0, sizeof(resBo));
+    IOMemoryDescriptor *ibMem = NULL;
+    IOMemoryDescriptor *resMem = NULL;
+
+    IOReturn kr = newUserClient(kernel_task, NULL, 0u, &uc);
+    if (kr != kIOReturnSuccess || !uc) {
+        err = (int)kr;
+        uc = NULL;
+    }
+
+    if (uc && err == 0) {
+        struct ggu_get_param_rsp pAbi, pChip, pGmem, pVaStart, pVaSize, pReady, pPage, pMaxBos;
+        if (!gguUcGetParam(uc, GGU_PARAM_ABI_VERSION, &pAbi) ||
+            !gguUcGetParam(uc, GGU_PARAM_CHIP_ID, &pChip) ||
+            !gguUcGetParam(uc, GGU_PARAM_GMEM_SIZE, &pGmem) ||
+            !gguUcGetParam(uc, GGU_PARAM_VA_START, &pVaStart) ||
+            !gguUcGetParam(uc, GGU_PARAM_VA_SIZE, &pVaSize) ||
+            !gguUcGetParam(uc, GGU_PARAM_RING_READY, &pReady) ||
+            !gguUcGetParam(uc, GGU_PARAM_PAGE_SIZE, &pPage) ||
+            !gguUcGetParam(uc, GGU_PARAM_MAX_BOS, &pMaxBos)) {
+            err = GGU_ERR_IO;
+        } else {
+            chipId = (uint32_t)pChip.value;
+            gmemSize = (uint32_t)pGmem.value;
+            vaStart = pVaStart.value;
+            vaSize = pVaSize.value;
+            pageSize = (uint32_t)pPage.value;
+            maxBos = (uint32_t)pMaxBos.value;
+            if (pAbi.value != (uint64_t)GGU_ABI_VERSION ||
+                chipId != GGU_CHIP_ID ||
+                epoch == 0u ||
+                gmemSize != GGU_GMEM_SIZE_BYTES ||
+                vaStart != GG_A750_LIVE_VA_START ||
+                vaSize != GG_A750_LIVE_VA_SIZE ||
+                pReady.value != 1u ||
+                pageSize != GGU_PAGE_SIZE ||
+                maxBos != GGU_MAX_BOS) {
+                err = GGU_ERR_FAULT;
+            }
+        }
+    }
+
+    if (uc && err == 0) {
+        struct ggu_gem_new_req nreq;
+        size_t used = 0u;
+        memset(&nreq, 0, sizeof(nreq));
+        nreq.size = GGU_PAGE_SIZE;
+        nreq.flags = GGU_BO_WC;
+        if (gguUcCallStruct(uc, GGU_SEL_GEM_NEW, &nreq, sizeof(nreq),
+                            &ibBo, sizeof(ibBo), &used) != kIOReturnSuccess ||
+            used != sizeof(ibBo) || ibBo.handle == 0u ||
+            ibBo.iova < GG_A750_LIVE_VA_START ||
+            ibBo.iova + ibBo.aligned_size > GG_A750_LIVE_VA_END) {
+            err = GGU_ERR_NOMEM;
+        } else if (gguUcCallStruct(uc, GGU_SEL_GEM_NEW, &nreq, sizeof(nreq),
+                                   &resBo, sizeof(resBo), &used) != kIOReturnSuccess ||
+                   used != sizeof(resBo) || resBo.handle == 0u ||
+                   resBo.iova < GG_A750_LIVE_VA_START ||
+                   resBo.iova + resBo.aligned_size > GG_A750_LIVE_VA_END) {
+            err = GGU_ERR_NOMEM;
+        }
+    }
+
+    if (uc && err == 0) {
+        struct ggu_gem_info_req ireq;
+        struct ggu_gem_info_rsp irsp;
+        size_t used = 0u;
+        memset(&ireq, 0, sizeof(ireq));
+        memset(&irsp, 0, sizeof(irsp));
+        ireq.handle = resBo.handle;
+        if (gguUcCallStruct(uc, GGU_SEL_GEM_INFO, &ireq, sizeof(ireq),
+                            &irsp, sizeof(irsp), &used) != kIOReturnSuccess ||
+            used != sizeof(irsp) || irsp.iova != resBo.iova || irsp.size != resBo.aligned_size) {
+            err = GGU_ERR_FAULT;
+        }
+    }
+
+    if (uc && err == 0) {
+        IOOptionBits ibOpts = 0u, resOpts = 0u;
+        if (uc->clientMemoryForType(ibBo.handle, &ibOpts, &ibMem) != kIOReturnSuccess || !ibMem ||
+            uc->clientMemoryForType(resBo.handle, &resOpts, &resMem) != kIOReturnSuccess || !resMem) {
+            err = GGU_ERR_NOMEM;
+        } else {
+            uint32_t *ibWords = (uint32_t *)ibMem->getBytesNoCopy();
+            volatile uint32_t *resWords = (volatile uint32_t *)resMem->getBytesNoCopy();
+            if (!ibWords || !resWords ||
+                ibMem->getLength() < (uint64_t)GGU_PAGE_SIZE ||
+                resMem->getLength() < (uint64_t)GGU_PAGE_SIZE) {
+                err = GGU_ERR_NOMEM;
+            } else {
+                uint32_t pos = 0u;
+                resWords[0] = GG_A750_UABI_SMOKE_SENTINEL0;
+                resWords[1] = GG_A750_UABI_SMOKE_SENTINEL1;
+                if (ggu_pm4_emit_mem_write32(ibWords, 64u, &pos,
+                                             resBo.iova + 0u, GG_A750_UABI_SMOKE_MAGIC0) != GGU_OK ||
+                    ggu_pm4_emit_mem_write32(ibWords, 64u, &pos,
+                                             resBo.iova + 4u, GG_A750_UABI_SMOKE_MAGIC1) != GGU_OK ||
+                    ggu_pm4_emit_wait_mem_writes(ibWords, 64u, &pos) != GGU_OK) {
+                    err = GGU_ERR_INVAL;
+                } else if (!giulia_gpu_cache_publish((const void *)resWords, GGU_PAGE_SIZE) ||
+                           !giulia_gpu_cache_publish(ibWords, GGU_PAGE_SIZE)) {
+                    err = GGU_ERR_IO;
+                } else {
+                    gmuProbeBarrier();
+                    struct ggu_submit_ib_req sreq;
+                    struct ggu_submit_ib_rsp srsp;
+                    size_t used = 0u;
+                    memset(&sreq, 0, sizeof(sreq));
+                    memset(&srsp, 0, sizeof(srsp));
+                    sreq.nr_ibs = 1u;
+                    sreq.flags = GGU_SUBMIT_FLAG_WAIT_IDLE;
+                    sreq.ibs[0].iova = ibBo.iova;
+                    sreq.ibs[0].bo_handle = ibBo.handle;
+                    sreq.ibs[0].dwords = pos;
+                    if (gguUcCallStruct(uc, GGU_SEL_SUBMIT_IB, &sreq, sizeof(sreq),
+                                        &srsp, sizeof(srsp), &used) != kIOReturnSuccess ||
+                        used != sizeof(srsp)) {
+                        err = GGU_ERR_IO;
+                    } else {
+                        fence32 = srsp.fence_seq32;
+                        struct ggu_wait_fence_req wreq;
+                        struct ggu_wait_fence_rsp wrsp;
+                        memset(&wreq, 0, sizeof(wreq));
+                        memset(&wrsp, 0, sizeof(wrsp));
+                        wreq.fence_seq64 = srsp.fence_seq64;
+                        wreq.fence_seq32 = srsp.fence_seq32;
+                        wreq.timeout_ns = UINT64_C(2000000000);
+                        used = 0u;
+                        if (gguUcCallStruct(uc, GGU_SEL_WAIT_FENCE, &wreq, sizeof(wreq),
+                                            &wrsp, sizeof(wrsp), &used) != kIOReturnSuccess ||
+                            used != sizeof(wrsp) || wrsp.signaled == 0u || wrsp.hung != 0u) {
+                            err = GGU_ERR_TIMEOUT;
+                        } else {
+                            elapsedUs = wrsp.elapsed_us;
+                            gmuProbeBarrier();
+                            w0 = resWords[0];
+                            w1 = resWords[1];
+                            smokeOk = (w0 == GG_A750_UABI_SMOKE_MAGIC0 &&
+                                       w1 == GG_A750_UABI_SMOKE_MAGIC1) ? 1u : 0u;
+                            if (!smokeOk)
+                                err = GGU_ERR_FAULT;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    OSSafeReleaseNULL(resMem);
+    OSSafeReleaseNULL(ibMem);
+
+    if (uc) {
+        if (resBo.handle != 0u) {
+            struct ggu_gem_close_req creq;
+            size_t used = 0u;
+            memset(&creq, 0, sizeof(creq));
+            creq.handle = resBo.handle;
+            if (gguUcCallStruct(uc, GGU_SEL_GEM_CLOSE, &creq, sizeof(creq),
+                                NULL, 0u, &used) != kIOReturnSuccess && err == 0)
+                err = GGU_ERR_IO;
+        }
+        if (ibBo.handle != 0u) {
+            struct ggu_gem_close_req creq;
+            size_t used = 0u;
+            memset(&creq, 0, sizeof(creq));
+            creq.handle = ibBo.handle;
+            if (gguUcCallStruct(uc, GGU_SEL_GEM_CLOSE, &creq, sizeof(creq),
+                                NULL, 0u, &used) != kIOReturnSuccess && err == 0)
+                err = GGU_ERR_IO;
+        }
+        (void)uc->clientClose();
+        uc->release();
+        uc = NULL;
+    }
+
+    if (liveLock) {
+        IOLockLock(liveLock);
+        if (liveState && liveState->online) {
+            (void)gg_a750_ring_capture_ao(&liveState->ringOps, &liveState->lastDiag);
+            smmuGfsr = liveState->lastDiag.smmu_gfsr;
+            cb0Fsr = liveState->lastDiag.cb0_fsr;
+            cb0Far = liveState->lastDiag.cb0_far;
+            rbbmIrq = liveState->lastDiag.rbbm_int_0_status;
+            bosAfter = liveState->cb0.mapped_bos;
+            tlbAfter = liveState->cb0.tlb_flushes;
+        }
+        IOLockUnlock(liveLock);
+    }
+
+    if (err == 0 && bosAfter != 0u)
+        err = GGU_ERR_FAULT;
+
+    if (!wasOnline && isLiveOnline())
+        (void)a750OfflineCommand();
+
+    IOLog("GIULIA GPU A750 UC_SMOKE: param chip=0x%x epoch=%u gmem=0x%x va=0x%llx+0x%llx page=%u max_bos=%u ib=0x%llx res=0x%llx\n",
+          (unsigned)chipId, (unsigned)epoch, (unsigned)gmemSize,
+          (unsigned long long)vaStart, (unsigned long long)vaSize,
+          (unsigned)pageSize, (unsigned)maxBos,
+          (unsigned long long)ibBo.iova, (unsigned long long)resBo.iova);
+    IOLog("GIULIA GPU A750 UC_SMOKE: status smmu=0x%x cb0=0x%x far=0x%llx irq=0x%x tlb=%u elapsed=%uus kept_online=%u\n",
+          (unsigned)smmuGfsr, (unsigned)cb0Fsr, (unsigned long long)cb0Far,
+          (unsigned)rbbmIrq, (unsigned)tlbAfter, (unsigned)elapsedUs,
+          (unsigned)(wasOnline && isLiveOnline()));
+    IOLog("GIULIA GPU A750 UC_SMOKE: result=%s chip=0x%x epoch=%u w0=0x%x w1=0x%x fence=%u bos=%u err=%d\n",
+          (err == 0 && smokeOk) ? "ok" : "fail",
+          (unsigned)chipId, (unsigned)epoch, (unsigned)w0, (unsigned)w1,
+          (unsigned)fence32, (unsigned)bosAfter, err);
+    return (err == 0 && smokeOk) ? 0 : 1;
+}
+
 #endif

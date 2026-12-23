@@ -584,7 +584,7 @@ static void terminal_scan_and_bss() {
     assert(r.scan_pending==1 && r.scan_request.active==0);
     // Band-isolated passive scans partition the 22-channel list exactly (3/13/4/5)
     // and Wave 19A adds single-channel 5180, 11a-only 5 GHz modes, and chan_list_full.
-    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,8)==1);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,10)==1);
     assert(gw_terminal_queue_scan_band(&r,0,1)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
            r.scan_request.frequency_count==3 &&
@@ -615,8 +615,26 @@ static void terminal_scan_and_bss() {
            r.scan_request.frequencies[3]==5240);
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,7)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==2u &&
+           r.wmi.rx_7001_mode==GWW_7001_NORMAL &&
            r.scan_request.frequency_count==5 && r.scan_request.frequencies[0]==5745 &&
            r.scan_request.frequencies[4]==5825);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,8)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.wmi.rx_7001_mode==GWW_7001_HDR_ONLY &&
+           r.scan_request.frequency_count==4 && r.scan_request.frequencies[0]==5180 &&
+           r.scan_request.frequencies[3]==5240);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,9)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.wmi.rx_7001_mode==GWW_7001_CAP500 &&
+           r.scan_request.frequency_count==4 && r.scan_request.frequencies[0]==5180 &&
+           r.scan_request.frequencies[3]==5240);
+    // Normal scan commands reset rx_7001_mode cleanly back to GWW_7001_NORMAL.
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,3)==0 && r.wmi.rx_7001_mode==GWW_7001_NORMAL);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,8)==0 && r.wmi.rx_7001_mode==GWW_7001_HDR_ONLY);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,1)==0 && r.wmi.rx_7001_mode==GWW_7001_NORMAL);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,9)==0 && r.wmi.rx_7001_mode==GWW_7001_CAP500);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,2)==0 && r.wmi.rx_7001_mode==GWW_7001_NORMAL);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,10)==1);
     r.scan_pending=0;r.scan_chan_list_req=0u;assert(gw_terminal_queue_chan_list_full(&r)==0);
     assert(!r.scan_pending && r.scan_chan_list_req==1u);
     r.scan_pending=1;assert(gw_terminal_queue_chan_list_full(&r)==2);
@@ -663,6 +681,18 @@ static void terminal_scan_and_bss() {
     assert(r.post_rx_trace_lines==3u && traceSleeps==3u);
     for(unsigned i=0;i<80;i++)gc_trace(&r,(i%7u)+1u,2u,i,i+1u,388u);
     assert(r.post_rx_trace_lines==64u && traceSleeps==64u);
+    // Dedicated 0x7001 step trace respects post_rx_trace_active and caps at 96 lines
+    // without consuming the shared 64-line post_rx_trace_lines budget.
+    uint8_t sample16[16]={0x80,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x02,0x11,0x22,0x33,0x44,0x55};
+    r.post_rx_trace_active=0;r.wmi_7001_trace_lines=0;traceSleeps=0;
+    gw_wmi_7001_trace(&r,GWW_7001_STEP_HDR,44u,32u,388u,0u,-64,5220u,NULL,0u);
+    assert(!r.wmi_7001_trace_lines && !traceSleeps);
+    r.post_rx_trace_active=1;
+    gw_wmi_7001_trace(&r,GWW_7001_STEP_HDR,44u,32u,388u,0u,-64,5220u,NULL,0u);
+    gw_wmi_7001_trace(&r,GWW_7001_STEP_FRAME16,0u,0u,0u,0u,0,0u,sample16,16u);
+    assert(r.wmi_7001_trace_lines==2u && traceSleeps==2u && r.post_rx_trace_lines==64u);
+    for(unsigned i=0;i<120;i++)gw_wmi_7001_trace(&r,GWW_7001_STEP_TLV44_OK,508u,68u,0u,0u,0,0u,NULL,0u);
+    assert(r.wmi_7001_trace_lines==96u && traceSleeps==96u && r.post_rx_trace_lines==64u);
     r.post_rx_trace_active=0;r.post_rx_step_trace_active=0;
 }
 
