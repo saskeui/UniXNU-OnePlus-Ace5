@@ -36,14 +36,15 @@ on:
         required: false
         default: ''
       runner:
-        description: Hosted macOS runner label (default macos-15-intel; use macos-15 if Intel pool is congested)
+        description: Hosted macOS runner label (default macos-15-intel; use macos-26-intel or macos-26 if macos-15 pool is congested)
         type: choice
         required: false
         default: macos-15-intel
         options:
           - macos-15-intel
           - macos-15
-          - macos-14
+          - macos-26-intel
+          - macos-26
 permissions:
   contents: read
 env:
