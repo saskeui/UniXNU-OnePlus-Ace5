@@ -468,8 +468,8 @@ static inline int gast_convert_s32le_to_s16le(const uint8_t *in_s32le, uint8_t *
     for (i = 0u; i < frames; i++) {
         int32_t sl = gast_rd_s32le(in_s32le + (size_t)i * 8u);
         int32_t sr = gast_rd_s32le(in_s32le + (size_t)i * 8u + 4u);
-        int16_t ol = (int16_t)(sl >> 16);
-        int16_t or_v = (int16_t)(sr >> 16);
+        int16_t ol = (int16_t)(uint16_t)((uint32_t)sl >> 16);
+        int16_t or_v = (int16_t)(uint16_t)((uint32_t)sr >> 16);
         gspf_put16(out_s16le + (size_t)i * 4u, (uint16_t)ol);
         gspf_put16(out_s16le + (size_t)i * 4u + 2u, (uint16_t)or_v);
     }
@@ -534,14 +534,22 @@ static inline int gast_ring_init(void *shm_base, size_t shm_bytes)
 
 static inline int gast_ring_hdr_valid(const struct gast_ring_hdr *h, size_t shm_bytes)
 {
+    uint32_t magic;
+    uint32_t abi;
+    uint32_t ring_frames;
+    uint32_t data_offset;
     if (!h || shm_bytes < GAST_RING_SHM_BYTES) {
         return 0;
     }
-    return (h->magic == GAST_RING_MAGIC &&
-            h->abi_version == GAST_ABI_VERSION &&
-            h->ring_frames == GAST_RING_FRAMES &&
-            h->data_offset == GAST_RING_DATA_OFFSET &&
-            (size_t)h->data_offset + (size_t)h->ring_frames * GAST_RING_FRAME_BYTES <= shm_bytes) ? 1 : 0;
+    magic = __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE);
+    abi = __atomic_load_n(&h->abi_version, __ATOMIC_ACQUIRE);
+    ring_frames = __atomic_load_n(&h->ring_frames, __ATOMIC_ACQUIRE);
+    data_offset = __atomic_load_n(&h->data_offset, __ATOMIC_ACQUIRE);
+    return (magic == GAST_RING_MAGIC &&
+            abi == GAST_ABI_VERSION &&
+            ring_frames == GAST_RING_FRAMES &&
+            data_offset == GAST_RING_DATA_OFFSET &&
+            (size_t)GAST_RING_DATA_OFFSET + (size_t)GAST_RING_FRAMES * GAST_RING_FRAME_BYTES <= shm_bytes) ? 1 : 0;
 }
 
 static inline uint32_t gast_ring_available(const void *shm_base, size_t shm_bytes)
@@ -558,7 +566,7 @@ static inline uint32_t gast_ring_available(const void *shm_base, size_t shm_byte
     }
     w = __atomic_load_n(&h->write_frame, __ATOMIC_ACQUIRE);
     r = __atomic_load_n(&h->read_frame, __ATOMIC_ACQUIRE);
-    if (w < r || (w - r) > (uint64_t)h->ring_frames) {
+    if (w < r || (w - r) > (uint64_t)GAST_RING_FRAMES) {
         return 0u;
     }
     return (uint32_t)(w - r);
@@ -587,12 +595,12 @@ static inline int gast_ring_write(void *shm_base, size_t shm_bytes,
     }
     w = __atomic_load_n(&h->write_frame, __ATOMIC_RELAXED);
     r = __atomic_load_n(&h->read_frame, __ATOMIC_ACQUIRE);
-    if (w < r || (w - r) > (uint64_t)h->ring_frames) {
+    if (w < r || (w - r) > (uint64_t)GAST_RING_FRAMES) {
         __atomic_fetch_add(&h->overruns, 1ULL, __ATOMIC_RELAXED);
         return GAST_E_FAULT;
     }
     used = (uint32_t)(w - r);
-    free_f = h->ring_frames - used;
+    free_f = GAST_RING_FRAMES - used;
     if (free_f == 0u) {
         __atomic_fetch_add(&h->overruns, 1ULL, __ATOMIC_RELAXED);
         return GAST_E_FULL;
@@ -601,9 +609,9 @@ static inline int gast_ring_write(void *shm_base, size_t shm_bytes,
     if (to_write < frames) {
         __atomic_fetch_add(&h->overruns, 1ULL, __ATOMIC_RELAXED);
     }
-    data = (uint8_t *)shm_base + h->data_offset;
-    pos = (uint32_t)(w % (uint64_t)h->ring_frames);
-    first = h->ring_frames - pos;
+    data = (uint8_t *)shm_base + GAST_RING_DATA_OFFSET;
+    pos = (uint32_t)(w % (uint64_t)GAST_RING_FRAMES);
+    first = GAST_RING_FRAMES - pos;
     if (first > to_write) {
         first = to_write;
     }
@@ -645,7 +653,7 @@ static inline int gast_ring_read_period(void *shm_base, size_t shm_bytes,
     }
     r = __atomic_load_n(&h->read_frame, __ATOMIC_RELAXED);
     w = __atomic_load_n(&h->write_frame, __ATOMIC_ACQUIRE);
-    if (w < r || (w - r) > (uint64_t)h->ring_frames) {
+    if (w < r || (w - r) > (uint64_t)GAST_RING_FRAMES) {
         /* Defensive guard against corrupt userspace write_frame: emit silence. */
         gast_zero(out_pcm, (size_t)period_frames * GAST_RING_FRAME_BYTES);
         return GAST_E_FAULT;
@@ -653,9 +661,9 @@ static inline int gast_ring_read_period(void *shm_base, size_t shm_bytes,
     avail = (uint32_t)(w - r);
     take = avail < period_frames ? avail : period_frames;
     if (take > 0u) {
-        data = (const uint8_t *)shm_base + h->data_offset;
-        pos = (uint32_t)(r % (uint64_t)h->ring_frames);
-        first = h->ring_frames - pos;
+        data = (const uint8_t *)shm_base + GAST_RING_DATA_OFFSET;
+        pos = (uint32_t)(r % (uint64_t)GAST_RING_FRAMES);
+        first = GAST_RING_FRAMES - pos;
         if (first > take) {
             first = take;
         }
@@ -775,7 +783,7 @@ static inline int gast_uc_dispatch(const struct gast_uc_ops *ops, uint32_t selec
             return GAST_E_INVAL;
         }
         frame_bytes = (hdr4[1] == GAST_PUSH_FMT_S32LE) ? 8u : 4u;
-        if ((size_t)hdr4[0] * (size_t)frame_bytes > GAST_PUSH_MAX_BYTES) {
+        if (hdr4[0] > (GAST_PUSH_MAX_BYTES / frame_bytes)) {
             return GAST_E_INVAL;
         }
         gast_zero(&rsp, sizeof(rsp));
