@@ -370,7 +370,7 @@ static void ipc_leaves(GiuliaGPU &s,uint32_t flags) {
     assert(gpu[middle*512+((0x67000000u>>21)&511)]==0); // No GPU page table branch.
 }
 static void ipc() {
-    unsigned qmp,audio;
+    unsigned qmp=0,audio=0;
     for(unsigned flags:{8u,0x18u,0x28u,0x38u,0x48u,0x58u,0x68u,0x78u}) {
         GiuliaGPU s;prepare(s,true);ipc_leaves(s,0);unsigned before=allocated;
         assert(ggi_claim(&gpuIpcOwner,GGI_HOST_QMP,&qmp));
