@@ -17,7 +17,7 @@ from ios16_screen import ScreenWire, ScreenStore, ScreenViewer, ScreenControl
 
 DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
-                   'wifi.start','wifi.status','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','wifi.bss','reboot.fastboot','reboot.status',
+                   'wifi.start','wifi.status','wifi.link','wifi.leave','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','wifi.bss','reboot.fastboot','reboot.status',
                    'haptics.status',
                    'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.cdev.enable','bt.cdev.status','bt.cdev.disable','bt.stop',
                    'gpu.status','gpu.observe',
@@ -53,6 +53,8 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   info uptime memory ps bootargs display usb ufs features
   help / ping / status / replay / sample (GUI sampler)
   wifi.status / wifi.start   inspect/release an opted-in pre-DMA wait
+  wifi.link / wifi.leave     inspect link/RSN/DP state or queue disconnect (giulia_debug=1)
+  wifi.join <ssid> [pass]    opt-in WCN7850 open/WPA2/WPA3 association (giulia_debug=1; passphrase redacted)
   wifi.scan / wifi.scan_passive / wifi.scan_5g_hdr_only / wifi.scan_5g_cap500 / wifi.scan_5g_all / wifi.scan_dual / wifi.bss  opt-in WCN7850 live OTA scan & cached BSS dump (giulia_debug=1)
   gpu.status              retained GPU preparation/last-observation state
   gpu.observe             queue gated read-only power/SMMU observation
@@ -159,12 +161,26 @@ Up/Down: command history. Ctrl+C exits only outside shell.
 '''
 
 
+def redact_command(line):
+    words = line.split()
+    if len(words) >= 3 and words[0] == 'wifi.join':
+        return f'wifi.join {words[1]} <redacted>'
+    return line
+
+
 def wire_command(line):
     words = line.split()
     register_arity = {'reg.map': 2, 'reg.maps': 0, 'reg.unmap': 1,
                       'reg.read': 2, 'reg.write': 3, 'reg.rmw': 4, 'reg.dump': 3,
                       'shell.size': 2}
-    if words and words[0] == 'haptics.buzz':
+    if words and words[0] == 'wifi.join':
+        if len(words) not in (2, 3):
+            raise ValueError('Usage: wifi.join <ssid> [passphrase]')
+        if not 1 <= len(words[1]) <= 32:
+            raise ValueError('SSID length must be 1..32 ASCII bytes.')
+        if len(words) == 3 and not 8 <= len(words[2]) <= 63:
+            raise ValueError('Passphrase length must be 8..63 ASCII bytes.')
+    elif words and words[0] == 'haptics.buzz':
         valid = len(words) in (2, 3) and all(re.fullmatch(r'[0-9]{1,5}', w) for w in words[1:])
         if valid:
             ms = int(words[1])
@@ -427,7 +443,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uc_smoke','gpu.a750.uc_compute','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','wifi.leave','wifi.join','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uc_smoke','gpu.a750.uc_compute','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:
@@ -474,7 +490,7 @@ class Commands:
             data = wire_command(command)
             if serial.write(data) != len(data):
                 raise OSError('Incomplete command write; reconnect before retrying.')
-            self.capture.events.append({'time': datetime.now().isoformat(), 'sent': command})
+            self.capture.events.append({'time': datetime.now().isoformat(), 'sent': redact_command(command)})
             if command == 'shell':
                 self.shell_deadline = now + 5
                 self.screen_started = False
@@ -496,7 +512,7 @@ class Commands:
                 # Movement is transient; retaining every pointer/heartbeat would
                 # grow session metadata for the entire duration of mirroring.
                 if not command.startswith('input.'):
-                    self.capture.events.append({'time': datetime.now().isoformat(), 'sent': command})
+                    self.capture.events.append({'time': datetime.now().isoformat(), 'sent': redact_command(command)})
                 if command == 'screen.start':
                     self.screen_started = True
                 elif command == 'screen.stop':
@@ -683,7 +699,7 @@ def run(args, serial_module, ports):
                         print()
                         command, line = line.strip(), ''
                         if command:
-                            history.append(command)
+                            history.append(redact_command(command))
                             history = history[-100:]
                             history_index = len(history)
                         if command == 'clear':

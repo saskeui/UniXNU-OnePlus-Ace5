@@ -12,12 +12,13 @@ static void gd_sync(void *v,size_t offset,size_t bytes,int) {
 }
 static int gd_receive(void *v,const void *data,size_t bytes) {
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;const uint8_t *p=(const uint8_t *)data;
+    const volatile uint8_t *vp=(const volatile uint8_t *)data;
     if(!p || bytes<14 || bytes>GWN_FRAME_BYTES || !r->powered || r->disconnect_pending ||
        __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
-    if(p[12]==0x88 && p[13]==0x8e) {
+    if(vp[12]==0x88 && vp[13]==0x8e) {
         if(!r->station.request.security || !r->station.peer_mapped || !gwd_same(p,r->mac) || !gwd_same(p+6,r->station.request.bss.bssid))return 1;
         if(gwn_enqueue(&r->eapol_queue,p,bytes)){r->idle_clean=0;return 0;}
-    } else if(r->dp.authorized && r->interface && ((p[0]&1) || gwd_same(p,r->mac))) {
+    } else if(r->dp.authorized && r->interface && ((vp[0]&1) || gwd_same(p,r->mac))) {
         if(gwn_enqueue(&r->rx_queue,p,bytes)){r->idle_clean=0;return 0;}
     }
     r->net_rx_drops++;return 1;

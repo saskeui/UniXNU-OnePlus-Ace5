@@ -69,6 +69,13 @@ mapping = "".join(function(signature) for signature in [
     "static void gw_wmi_event_trace(",
     "static void gw_wmi_7001_trace(",
     "static __attribute__((noinline)) void gw_log_bss_snapshot(",
+    "static __attribute__((noinline)) int gw_pbkdf2_sha1(",
+    "static __attribute__((noinline)) int gw_terminal_parse_join(",
+    "static int gw_terminal_bss_security(",
+    "static int gw_terminal_pick_bss(",
+    "static __attribute__((noinline)) void gw_terminal_log_link(",
+    "static __attribute__((noinline)) int gw_terminal_queue_leave(",
+    "static __attribute__((noinline)) int gw_terminal_queue_join(",
 ])
 # Host RAM-only barrier substitution; address validation and loads/stores stay
 # unchanged. The real kernel keeps its AArch64 device barriers.

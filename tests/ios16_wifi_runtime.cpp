@@ -750,6 +750,108 @@ static void gc_offset_window_cache() {
     assert(!r.bar_window_valid && !r.bar_window_cached && !maps && !descriptors);
 }
 
+static void terminal_join_leave_and_link() {
+    // IEEE 802.11i PBKDF2-HMAC-SHA1 test vector: password="password", salt="IEEE", 4096 rounds.
+    const uint8_t ieee_pass[8]={'p','a','s','s','w','o','r','d'};
+    const uint8_t ieee_salt[4]={'I','E','E','E'};
+    const uint8_t ieee_expected[32]={
+        0xf4,0x2c,0x6f,0xc5,0x2d,0xf0,0xeb,0xef,0x9e,0xbb,0x4b,0x90,0xb3,0x8a,0x5f,0x90,
+        0x2e,0x83,0xfe,0x1b,0x13,0x5a,0x70,0xe2,0x3a,0xed,0x76,0x2e,0x97,0x10,0xa1,0x2e
+    };
+    uint8_t pmk[32]={};
+    assert(gw_pbkdf2_sha1(ieee_pass,8,ieee_salt,4,4096,pmk)==0);
+    assert(memcmp(pmk,ieee_expected,32)==0);
+    assert(gw_pbkdf2_sha1(ieee_pass,7,ieee_salt,4,4096,pmk)==-1);
+    assert(gw_pbkdf2_sha1(ieee_pass,8,ieee_salt,0,4096,pmk)==-1);
+
+    // Parse bounds: SSID 1..32, optional passphrase 8..63 printable ASCII, max 2 args.
+    uint8_t ssid[32]={},pass[63]={};unsigned sl=0,pl=0,hp=0;
+    assert(gw_terminal_parse_join("wifi.join OpenNet",ssid,&sl,pass,&pl,&hp)==0);
+    assert(sl==7 && !hp && !pl && !memcmp(ssid,"OpenNet",7));
+    assert(gw_terminal_parse_join("wifi.join HomeWiFi supersecret",ssid,&sl,pass,&pl,&hp)==0);
+    assert(sl==8 && hp && pl==11 && !memcmp(ssid,"HomeWiFi",8) && !memcmp(pass,"supersecret",11));
+    assert(gw_terminal_parse_join("wifi.join",ssid,&sl,pass,&pl,&hp)==-1);
+    assert(gw_terminal_parse_join("wifi.join   ",ssid,&sl,pass,&pl,&hp)==-1);
+    assert(gw_terminal_parse_join("wifi.join HomeWiFi short",ssid,&sl,pass,&pl,&hp)==-1);
+    assert(gw_terminal_parse_join("wifi.join HomeWiFi secret123 extra",ssid,&sl,pass,&pl,&hp)==-1);
+    assert(gw_terminal_parse_join("wifi.join 123456789012345678901234567890123",ssid,&sl,pass,&pl,&hp)==-1);
+    assert(gw_terminal_parse_join("wifi.join A\x01""B",ssid,&sl,pass,&pl,&hp)==-1);
+    assert(gw_terminal_parse_join("wifi.join HomeWiFi 1234567890123456789012345678901234567890123456789012345678901234",ssid,&sl,pass,&pl,&hp)==-1);
+
+    // Runtime fixture with CN regulatory channels and four test BSS entries.
+    Fixture f;auto &r=f.runtime;
+    r.ready=1;r.powered=1;r.network_available=1;r.station.phase=GWT_IDLE;
+    r.wmi.regulatory={};r.wmi.regulatory.valid=1;r.wmi.regulatory.count=2;
+    r.wmi.regulatory.min_bw[0]=20;r.wmi.regulatory.max_bw[0]=160;
+    r.wmi.regulatory.min_bw[1]=20;r.wmi.regulatory.max_bw[1]=160;
+    r.wmi.regulatory.rules[0]={2402,2482,20,20,0,0};
+    r.wmi.regulatory.rules[1]={5170,5835,20,20,0,0};
+    runtimeNow=10000;
+    const uint8_t rates_ie[10]={1,8,0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24};
+    // RSN IE: WPA2-PSK (CCMP-128, AKM 00-0f-ac:2, MFPC=1).
+    const uint8_t rsn_wpa2[22]={48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0x80,0};
+    // RSN IE: WPA3-SAE (CCMP-128, AKM 00-0f-ac:8, MFPC=1|MFPR=1).
+    const uint8_t rsn_sae[22]={48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,8,0xc0,0};
+    // RSN IE: WPA2/WPA3 transition (CCMP-128, AKM 2 + AKM 8, MFPC=1).
+    const uint8_t rsn_trans[26]={48,24,1,0,0,15,172,4,1,0,0,15,172,4,2,0,0,15,172,2,0,15,172,8,0x80,0};
+    r.wmi.bss_count=4;
+    auto init_bss=[&](unsigned idx,const char *name,uint16_t freq,uint16_t cap,int16_t rssi,uint64_t ts,const uint8_t *rsn,size_t rsn_n) {
+        auto &b=r.wmi.bss[idx];b={};b.frequency=freq;b.beacon=100;b.capability=cap;b.rssi=rssi;b.timestamp=ts;
+        b.bssid[0]=0x02;b.bssid[5]=(uint8_t)(idx+1);
+        b.ssid_len=(uint8_t)strlen(name);memcpy(b.ssid,name,b.ssid_len);
+        b.rate_count=8;memcpy(b.rates,rates_ie+2,8);
+        size_t at=0;b.ie[at++]=0;b.ie[at++]=b.ssid_len;memcpy(b.ie+at,b.ssid,b.ssid_len);at+=b.ssid_len;
+        memcpy(b.ie+at,rates_ie,sizeof(rates_ie));at+=sizeof(rates_ie);
+        if(rsn && rsn_n){memcpy(b.ie+at,rsn,rsn_n);at+=rsn_n;}
+        b.ie_bytes=(uint16_t)at;
+    };
+    init_bss(0,"OpenNet",2412,0x01,-55,9500,nullptr,0);
+    init_bss(1,"Wpa2Net",2437,0x11,-48,9500,rsn_wpa2,sizeof(rsn_wpa2));
+    init_bss(2,"SaeNet",5180,0x11,-60,9500,rsn_sae,sizeof(rsn_sae));
+    init_bss(3,"TransNet",2462,0x11,-50,100,rsn_trans,sizeof(rsn_trans)); // stale > 30s if now=40000
+
+    unsigned sec=99;
+    // Missing BSS returns 4.
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"Ghost",5,nullptr,0,0,&sec)==4);
+    // Open join queues GWT_OPEN with fresh join_request.
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"OpenNet",7,nullptr,0,0,&sec)==0);
+    assert(sec==GWT_OPEN && r.join_pending==GWN_JOIN_SELECT && r.join.security==GWT_OPEN &&
+           r.join_deadline==runtimeNow+45000 && r.net_result==GWN_RESULT_PENDING && !r.join_automatic);
+    assert(r.join_request.bss.frequency==2412 && !r.lock->locked);
+    // Busy returns 2.
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"OpenNet",7,nullptr,0,0,&sec)==2);
+    // WPA2-PSK join derives PMK outside lock and sets has_pmk=1.
+    r.join_pending=0;
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"Wpa2Net",7,(const uint8_t *)"pass1234",8,1,&sec)==0);
+    assert(sec==GWT_WPA2_CCMP && r.join_pending==GWN_JOIN_SELECT && r.join.has_pmk==1 && !r.join.password_bytes);
+    uint8_t exp_wpa2[32]={};
+    assert(gw_pbkdf2_sha1((const uint8_t *)"pass1234",8,(const uint8_t *)"Wpa2Net",7,4096,exp_wpa2)==0);
+    assert(memcmp(r.join.pmk,exp_wpa2,32)==0);
+    // WPA3-SAE join stores password for SAE and does not set has_pmk.
+    r.join_pending=0;
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"SaeNet",6,(const uint8_t *)"sae-pass!",9,1,&sec)==0);
+    assert(sec==GWT_WPA3_SAE && !r.join.has_pmk && r.join.password_bytes==9 && !memcmp(r.join.password,"sae-pass!",9));
+    // Stale transition BSS still detects WPA2-PSK so worker can run directed scan.
+    r.join_pending=0;runtimeNow=40000;
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"TransNet",8,(const uint8_t *)"transpass",9,1,&sec)==0);
+    assert(sec==GWT_WPA2_CCMP && r.join_pending==GWN_JOIN_SELECT && r.join.has_pmk==1);
+    // wifi.leave sets disconnect_pending=3, forgets profile, clears tx_queue.
+    r.profile_valid=1;r.tx_queue.count=1;r.dp.authorized=1;r.dp.peer_mapped=1;
+    assert(gw_terminal_queue_leave(&r)==0);
+    assert(r.disconnect_pending==3u && !r.profile_valid && !r.tx_queue.count && !r.dp.authorized && !r.lock->locked);
+    // wifi.link logs cleanly both unlocked and when lock is busy.
+    gw_terminal_log_link(&r);assert(!r.lock->locked);
+    IOLockLock(r.lock);
+    unsigned priorSleeps=tryLockSleeps;
+    assert(gw_terminal_queue_leave(&r)==3 && tryLockSleeps-priorSleeps==200u);
+    priorSleeps=tryLockSleeps;
+    assert(gw_terminal_queue_join(&r,(const uint8_t *)"OpenNet",7,nullptr,0,0,&sec)==3 && tryLockSleeps-priorSleeps==200u);
+    priorSleeps=tryLockSleeps;
+    gw_terminal_log_link(&r);
+    assert(tryLockSleeps-priorSleeps==200u && r.lock->locked);
+    IOLockUnlock(r.lock);
+}
+
 int main() {
     mapping_ownership_and_boundaries();gc_offset_window_cache();allocation_and_shutdown();
     mhi_aperture();
@@ -761,5 +863,6 @@ int main() {
     network_security_bridge();
     network_session_paths();
     network_traffic_bridge();
+    terminal_join_leave_and_link();
     puts("Actual Wi-Fi runtime passed: mapping/lifecycle/query/concurrency, station sessions, BSD TX/RX, EAPOL isolation, RSN/key-ACK/TCL, SAE/PMF and secret/queue teardown");
 }

@@ -272,8 +272,217 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
             (unsigned)snap[i].bssid[3],(unsigned)snap[i].bssid[4],(unsigned)snap[i].bssid[5],name);
     }
 }
+static uint64_t gw_now(void *);
+static int gt_port(void *,unsigned,unsigned);
+static void gn_forget_profile(giulia_wifi_runtime *);
+static const struct gww_bss *gn_choose(giulia_wifi_runtime *,const struct gwn_join *);
+/* PBKDF2-HMAC-SHA1 for WPA2-PSK PMK derivation (IEEE 802.11i, 4096 rounds, 32 B DK).
+ * Caller MUST NOT hold r->lock and MUST zero passphrase/out buffers on exit. */
+static __attribute__((noinline)) int gw_pbkdf2_sha1(const uint8_t *pass,unsigned pass_len,
+    const uint8_t *salt,unsigned salt_len,unsigned iterations,uint8_t out[32]) {
+    if(!pass || pass_len<8u || pass_len>63u || !salt || !salt_len || salt_len>32u || !iterations || !out)return -1;
+    uint8_t block[36],u[20],t[20],dk[40];
+    int status=-1;
+    gwq_copy(block,salt,salt_len);
+    for(unsigned bi=1u;bi<=2u;bi++) {
+        block[salt_len]=0;block[salt_len+1u]=0;block[salt_len+2u]=0;block[salt_len+3u]=(uint8_t)bi;
+        if(gwr_crypto_hmac_sha1(NULL,pass,pass_len,block,(size_t)salt_len+4u,u))goto done;
+        gwq_copy(t,u,20u);
+        for(unsigned iter=1u;iter<iterations;iter++) {
+            uint8_t next[20];
+            if(gwr_crypto_hmac_sha1(NULL,pass,pass_len,u,20u,next)){gwn_clear(next,sizeof(next));goto done;}
+            for(unsigned k=0;k<20u;k++){u[k]=next[k];t[k]^=next[k];}
+            gwn_clear(next,sizeof(next));
+        }
+        gwq_copy(dk+(bi-1u)*20u,t,20u);
+    }
+    gwq_copy(out,dk,32u);
+    status=0;
+done:
+    gwn_clear(block,sizeof(block));
+    gwn_clear(u,sizeof(u));
+    gwn_clear(t,sizeof(t));
+    gwn_clear(dk,sizeof(dk));
+    return status;
+}
+/* Whitespace-delimited syntax: wifi.join <ssid> [passphrase].
+ * Enforces SSID 1..32 and optional passphrase 8..63 printable ASCII bytes. */
+static __attribute__((noinline)) int gw_terminal_parse_join(const char *command,
+    uint8_t ssid[32],unsigned *ssid_len,uint8_t pass[63],unsigned *pass_len,unsigned *has_pass) {
+    if(!command || !ssid || !ssid_len || !pass || !pass_len || !has_pass)return -1;
+    *ssid_len=0;*pass_len=0;*has_pass=0;
+    if(strncmp(command,"wifi.join ",10))return -1;
+    const char *p=command+10;
+    while(*p==' ')p++;
+    unsigned sl=0;
+    while(*p && *p!=' ') {
+        unsigned char c=(unsigned char)*p++;
+        if(c<0x21u || c>0x7eu || sl>=32u){gwn_clear(ssid,32u);gwn_clear(pass,63u);return -1;}
+        ssid[sl++]=(uint8_t)c;
+    }
+    if(!sl){gwn_clear(ssid,32u);gwn_clear(pass,63u);return -1;}
+    while(*p==' ')p++;
+    if(!*p){*ssid_len=sl;return 0;}
+    unsigned pl=0;
+    while(*p && *p!=' ') {
+        unsigned char c=(unsigned char)*p++;
+        if(c<0x21u || c>0x7eu || pl>=63u){gwn_clear(ssid,32u);gwn_clear(pass,63u);return -1;}
+        pass[pl++]=(uint8_t)c;
+    }
+    while(*p==' ')p++;
+    if(*p || pl<8u){gwn_clear(ssid,32u);gwn_clear(pass,63u);return -1;}
+    *ssid_len=sl;*pass_len=pl;*has_pass=1u;
+    return 0;
+}
+static int gw_terminal_bss_security(const struct gww_bss *b,unsigned has_pass,unsigned *security_out) {
+    if(!b || !security_out || b->ie_bytes>GWW_IE_MAX)return 0;
+    if(!has_pass) {
+        if(b->capability&0x10u)return 0;
+        *security_out=GWT_OPEN;return 1;
+    }
+    if(!(b->capability&0x10u))return 0;
+    const uint8_t *ap_rsn=NULL;size_t ap_bytes=0;
+    for(size_t at=0;at<b->ie_bytes;) {
+        if(b->ie_bytes-at<2u || b->ie[at+1]>b->ie_bytes-at-2u)return 0;
+        unsigned tag=b->ie[at],n=b->ie[at+1];
+        if(tag==48u){if(ap_rsn)return 0;ap_rsn=b->ie+at;ap_bytes=n+2u;}
+        at+=n+2u;
+    }
+    if(!ap_rsn)return 0;
+    if(gwr_rsn_valid_secure(ap_rsn,ap_bytes,0u,0u,1u) || gwr_rsn_valid_secure(ap_rsn,ap_bytes,0u,0u,0u)) {
+        *security_out=GWT_WPA2_CCMP;return 1;
+    }
+    if(gwr_rsn_valid_secure(ap_rsn,ap_bytes,0u,1u,2u)) {
+        *security_out=GWT_WPA3_SAE;return 1;
+    }
+    return 0;
+}
+static int gw_terminal_pick_bss(const giulia_wifi_runtime *r,const uint8_t *ssid,unsigned ssid_len,
+    unsigned has_pass,uint64_t now,unsigned *security_out) {
+    if(!r || !ssid || !ssid_len || ssid_len>32u || !security_out || r->wmi.bss_count>GWW_BSS_MAX)return 0;
+    const struct gww_bss *fresh_best=NULL,*stale_best=NULL;
+    unsigned fresh_sec=0,stale_sec=0;
+    for(unsigned i=0;i<r->wmi.bss_count;i++) {
+        const struct gww_bss *b=&r->wmi.bss[i];
+        struct gwt_channel channel;unsigned sec=0;
+        if(b->ssid_len!=ssid_len || !gwt_equal(b->ssid,ssid,ssid_len))continue;
+        if(gwt_channel_allowed(&r->wmi,b->frequency,&channel))continue;
+        if(!gw_terminal_bss_security(b,has_pass,&sec))continue;
+        int is_fresh=now>=b->timestamp && now-b->timestamp<=30000u;
+        if(is_fresh) {
+            if(!fresh_best || b->rssi>fresh_best->rssi){fresh_best=b;fresh_sec=sec;}
+        } else {
+            if(!stale_best || b->rssi>stale_best->rssi){stale_best=b;stale_sec=sec;}
+        }
+    }
+    if(fresh_best){*security_out=fresh_sec;return 1;}
+    if(stale_best){*security_out=stale_sec;return 1;}
+    return 0;
+}
+static __attribute__((noinline)) void gw_terminal_log_link(giulia_wifi_runtime *r) {
+    if(!r || !r->lock)return;
+    if(!gw_lock_try(r->lock,200u)) {
+        IOLog("GIULIA WIFI LINK: lock-busy timeout_ms=200\n");
+        return;
+    }
+    unsigned phase=r->station.phase,err=r->station.error,st=r->station.status;
+    unsigned peer_created=r->station.peer_created,peer_mapped=r->station.peer_mapped,authorized=r->station.authorized;
+    unsigned rsn_started=r->rsn_started,rsn_state=r->rsn.phase;
+    unsigned security=r->station.request.security,pmf=r->station.request.pmf;
+    unsigned freq=r->station.request.bss.frequency;
+    int rssi=r->station.request.bss.rssi;
+    uint8_t bssid[6];gwq_copy(bssid,r->station.request.bss.bssid,6u);
+    char ssid[33];unsigned sl=r->station.request.bss.ssid_len>32u?32u:r->station.request.bss.ssid_len;
+    for(unsigned i=0;i<sl;i++){uint8_t ch=r->station.request.bss.ssid[i];ssid[i]=(ch>=0x20u && ch<=0x7eu)?(char)ch:'?';}
+    ssid[sl]=0;
+    unsigned net_result=r->net_result,net_status=r->net_status;
+    unsigned tx_ok=r->dp.tx_packets,tx_err=r->net_tx_errors;
+    unsigned rx_ok=r->dp.rx_packets,rx_drop=r->dp.rx_dropped+r->net_rx_drops;
+    unsigned eapol_queued=r->eapol_queue.count;
+    unsigned dp_active=r->dp.active,dp_queues=r->dp.queues,dp_tx_pending=r->dp.tx_pending;
+    unsigned dp_peer_id=r->dp.peer_id,dp_peer_mapped=r->dp.peer_mapped,dp_authorized=r->dp.authorized;
+    unsigned dp_error=r->dp.error,mapping_error=r->mapping_error;
+    IOLockUnlock(r->lock);
+    IOLog("GIULIA WIFI LINK: phase=%u error=%u status=%u peer_created=%u peer_mapped=%u authorized=%u "
+          "rsn_started=%u rsn_state=%u security=%u pmf=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%s\" "
+          "ch=%u freq=%u rssi=%d net_result=%u net_status=%u tx_ok/tx_err=%u/%u rx_ok/rx_drop=%u/%u "
+          "eapol_queued=%u dp_active=%u dp_queues=0x%x dp_tx_pending=%u dp_peer_id=%u dp_peer_mapped=%u "
+          "dp_authorized=%u dp_error=%u mapping_error=%u\n",
+        phase,err,st,peer_created,peer_mapped,authorized,
+        rsn_started,rsn_state,security,pmf,
+        (unsigned)bssid[0],(unsigned)bssid[1],(unsigned)bssid[2],
+        (unsigned)bssid[3],(unsigned)bssid[4],(unsigned)bssid[5],
+        sl?ssid:"<none>",
+        gww_channel(freq),freq,rssi,net_result,net_status,
+        tx_ok,tx_err,rx_ok,rx_drop,
+        eapol_queued,dp_active,dp_queues,dp_tx_pending,
+        dp_peer_id,dp_peer_mapped,dp_authorized,dp_error,mapping_error);
+}
+static __attribute__((noinline)) int gw_terminal_queue_leave(giulia_wifi_runtime *r) {
+    if(!r || !r->lock)return 1;
+    if(!gw_lock_try(r->lock,200u))return 3;
+    int result=1;
+    if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
+        r->disconnect_pending=3u;r->idle_clean=0;
+        gn_forget_profile(r);
+        (void)gt_port(r,r->dp.peer_id,0);
+        gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
+        result=0;
+    }
+    IOLockUnlock(r->lock);
+    return result;
+}
+/* Queue association through the exact GWN_ASSOCIATE state-machine path.
+ * Return: 0 queued, 1 not-ready, 2 busy, 3 lock-busy, 4 bss-not-found, 5 crypto-error, 6 bad-arg. */
+static __attribute__((noinline)) int gw_terminal_queue_join(giulia_wifi_runtime *r,
+    const uint8_t *ssid,unsigned ssid_len,const uint8_t *pass,unsigned pass_len,
+    unsigned has_pass,unsigned *security_out) {
+    if(security_out)*security_out=0;
+    if(!r || !r->lock)return 1;
+    if(!ssid || !ssid_len || ssid_len>32u || (has_pass && (!pass || pass_len<8u || pass_len>63u)))return 6;
+    unsigned security=0;
+    int result=1;
+    if(!gw_lock_try(r->lock,200u))return 3;
+    if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
+        if(r->join_pending || r->disconnect_pending || r->scan_pending || r->wmi.scanning ||
+           (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN))result=2;
+        else if(!gw_terminal_pick_bss(r,ssid,ssid_len,has_pass,gw_now(r),&security))result=4;
+        else result=0;
+    }
+    IOLockUnlock(r->lock);
+    if(result)return result;
+    struct gwn_join join;gwn_clear(&join,sizeof(join));
+    join.security=security;join.ssid_bytes=ssid_len;gwq_copy(join.ssid,ssid,ssid_len);
+    if(security==GWT_WPA2_CCMP) {
+        if(gw_pbkdf2_sha1(pass,pass_len,ssid,ssid_len,4096u,join.pmk)){gwn_clear(&join,sizeof(join));return 5;}
+        join.has_pmk=1u;
+    } else if(security==GWT_WPA3_SAE) {
+        gwq_copy(join.password,pass,pass_len);join.password_bytes=pass_len;
+    }
+    if(!gw_lock_try(r->lock,200u)){gwn_clear(&join,sizeof(join));return 3;}
+    result=1;
+    if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
+        if(r->join_pending || r->disconnect_pending || r->scan_pending || r->wmi.scanning ||
+           (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN))result=2;
+        else if(r->wmi.bss_count>GWW_BSS_MAX)result=6;
+        else {
+            const struct gww_bss *peer=gn_choose(r,&join);
+            r->join=join;r->join_automatic=0;r->retry_count=0;r->retry_at=0;r->idle_clean=0;
+            r->join_pending=GWN_JOIN_SELECT;r->join_deadline=gw_now(r)+45000u;
+            r->net_result=GWN_RESULT_PENDING;r->net_status=0;
+            if(peer)(void)gwn_station_request(&r->join_request,&r->join,peer);
+            if(security_out)*security_out=security;
+            result=0;
+        }
+    }
+    IOLockUnlock(r->lock);
+    gwn_clear(&join,sizeof(join));
+    return result;
+}
 extern "C" int giulia_wifi_terminal(const char *command) {
-    if(strcmp(command,"wifi.start") && strcmp(command,"wifi.status") &&
+    int is_join=!strcmp(command,"wifi.join") || !strncmp(command,"wifi.join ",10);
+    if(!is_join && strcmp(command,"wifi.start") && strcmp(command,"wifi.status") &&
+       strcmp(command,"wifi.link") && strcmp(command,"wifi.leave") &&
        strcmp(command,"wifi.scan") && strcmp(command,"wifi.scan_passive") &&
        strcmp(command,"wifi.scan_24") && strcmp(command,"wifi.scan_24_all") &&
        strcmp(command,"wifi.scan_5g_uni1") && strcmp(command,"wifi.scan_5g_uni3") &&
@@ -321,8 +530,31 @@ extern "C" int giulia_wifi_terminal(const char *command) {
         return 1;
     }
     giulia_wifi_runtime *r=gw_terminal_acquire();
-    if(!r){IOLog("GIULIA WIFI: terminal command=%s unavailable (no active runtime)\n",command);return 1;}
-    if(!strcmp(command,"wifi.bss")) {
+    if(!r){IOLog("GIULIA WIFI: terminal command=%s unavailable (no active runtime)\n",is_join?"wifi.join":command);return 1;}
+    if(!strcmp(command,"wifi.link")) {
+        gw_terminal_log_link(r);
+    } else if(!strcmp(command,"wifi.leave")) {
+        int qres=gw_terminal_queue_leave(r);
+        IOLog("GIULIA WIFI: terminal command=wifi.leave result=%d (%s)\n",qres,
+            qres==0?"queued":qres==3?"lock-busy":"not-ready");
+    } else if(is_join) {
+        uint8_t ssid[32],pass[63];unsigned ssid_len=0,pass_len=0,has_pass=0,sec=0;
+        gwn_clear(ssid,sizeof(ssid));gwn_clear(pass,sizeof(pass));
+        if(gw_terminal_parse_join(command,ssid,&ssid_len,pass,&pass_len,&has_pass)) {
+            IOLog("GIULIA WIFI: terminal command=wifi.join result=6 (bad-arg: usage wifi.join <ssid> [passphrase])\n");
+        } else {
+            int qres=gw_terminal_queue_join(r,ssid,ssid_len,pass,pass_len,has_pass,&sec);
+            char safe_ssid[33];
+            for(unsigned i=0;i<ssid_len;i++){uint8_t ch=ssid[i];safe_ssid[i]=(ch>=0x20u && ch<=0x7eu)?(char)ch:'?';}
+            safe_ssid[ssid_len]=0;
+            IOLog("GIULIA WIFI: terminal command=wifi.join ssid=\"%s\" sec=%u has_pass=%u result=%d (%s)\n",
+                safe_ssid,sec,has_pass,qres,
+                qres==0?"queued":qres==2?"busy":qres==3?"lock-busy":qres==4?"bss-not-found":qres==5?"crypto-error":qres==6?"bad-arg":"not-ready");
+            gwn_clear(safe_ssid,sizeof(safe_ssid));
+        }
+        gwn_clear(pass,sizeof(pass));
+        gwn_clear(ssid,sizeof(ssid));
+    } else if(!strcmp(command,"wifi.bss")) {
         gw_log_bss_snapshot(r,"terminal");
     } else if(!strcmp(command,"wifi.chan_list_full")) {
         int qres=gw_terminal_queue_chan_list_full(r);

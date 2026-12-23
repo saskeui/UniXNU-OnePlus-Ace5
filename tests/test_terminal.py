@@ -309,6 +309,10 @@ class Terminal(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     commands.accept('watch wifi.start 1')
                 with self.assertRaises(ValueError):
+                    commands.accept('watch wifi.leave 1')
+                with self.assertRaises(ValueError):
+                    commands.accept('watch wifi.join 1')
+                with self.assertRaises(ValueError):
                     commands.accept('watch reboot.fastboot 1')
                 commands.accept('collect')
                 with self.assertRaises(ValueError):
@@ -329,7 +333,8 @@ class Terminal(unittest.TestCase):
     def test_register_validation_and_pcie_aperture(self):
         valid=('reg.map 0x60000000 0x4000', 'reg.maps', 'reg.read 0x60000000 32',
                'reg.write 0x60000000 32 0xffffffff', 'reg.rmw 0x60000000 32 3 2',
-               'reg.dump 0x60000000 32 64','reg.unmap 15','shell','shell.size 120 40','wifi.status','wifi.start')
+               'reg.dump 0x60000000 32 64','reg.unmap 15','shell','shell.size 120 40','wifi.status','wifi.start',
+               'wifi.link','wifi.leave','wifi.join OpenNet','wifi.join HomeWiFi supersecret')
         for cmd in valid:self.assertEqual(terminal.wire_command(cmd),(cmd+'\n').encode())
         invalid=('reg.map 0x80000000 0x4000', 'reg.map 0x60000001 0x4000',
                  'reg.map 0x60000000 0x20000','reg.read 0x60000001 32',
@@ -338,9 +343,28 @@ class Terminal(unittest.TestCase):
                  'reg.rmw 0x60000000 32 1 2','reg.dump 0x60000000 32 65',
                  'reg.dump 0xfffffffffffffff8 64 2','reg.unmap 16',
                  'reg.read 0x60000000 32\nshell','reg.read 0x60000000 32;reboot',
-                 'shell.size 0 24','shell.size 0x80 24')
+                 'shell.size 0 24','shell.size 0x80 24',
+                 'wifi.join','wifi.join HomeWiFi short','wifi.join HomeWiFi secret123 extra',
+                 'wifi.join ' + 'A'*33, 'wifi.join HomeWiFi ' + 'p'*64)
         for cmd in invalid:
             with self.subTest(cmd=cmd),self.assertRaises(ValueError):terminal.wire_command(cmd)
+
+    def test_wifi_join_passphrase_redacted_in_events(self):
+        self.assertEqual(terminal.redact_command('wifi.join HomeWiFi supersecret'), 'wifi.join HomeWiFi <redacted>')
+        self.assertEqual(terminal.redact_command('wifi.join OpenNet'), 'wifi.join OpenNet')
+        self.assertEqual(terminal.redact_command('wifi.link'), 'wifi.link')
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                commands = terminal.Commands(capture, 'fake')
+                commands.accept('wifi.join HomeWiFi supersecret')
+                writes = []
+                commands.tick(SimpleNamespace(write=lambda data: writes.append(data) or len(data)))
+                self.assertEqual(writes, [b'wifi.join HomeWiFi supersecret\n'])
+                self.assertEqual(capture.events[-1]['sent'], 'wifi.join HomeWiFi <redacted>')
+                self.assertNotIn('supersecret', str(capture.events))
+            finally:
+                capture.close()
 
     def test_screen_and_input_wire_commands_validate_device_bounds(self):
         valid = ('screen.configure 160 1', 'screen.configure 2780 30',

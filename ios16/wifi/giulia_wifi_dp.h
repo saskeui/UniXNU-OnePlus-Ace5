@@ -78,7 +78,7 @@ static inline int gwd_valid(const struct gwd_io *io) {
         !(io->dma&0x3fff) && io->dma<=UINT64_C(0x100000000)-GWD_BYTES &&
         (uintptr_t)io->memory<=UINTPTR_MAX-GWD_BYTES;
 }
-static inline void gwd_zero(void *out,size_t n) {uint8_t *p=(uint8_t *)out;while(n--)*p++=0;}
+static inline void gwd_zero(void *out,size_t n) {volatile uint8_t *p=(volatile uint8_t *)out;while(n--)*p++=0;}
 static inline uint32_t gwd_legacy_rate_kbps(unsigned packet_type,unsigned code,unsigned bw) {
     /* Linux hw.h enum ath12k_hw_rate_{ofdm,cck}, resolved through mac.c's
      * ath12k_legacy_rates. CCK codes 4..6 select the short preamble. */
@@ -98,7 +98,8 @@ static inline void gwd_rate_reset(struct gwd_state *s) {
     gwd_zero(&s->tx_rate,sizeof(s->tx_rate));gwd_zero(&s->rx_rate,sizeof(s->rx_rate));
 }
 static inline int gwd_same(const uint8_t *a,const uint8_t *b) {
-    unsigned different=0;for(unsigned i=0;i<6;i++)different|=a[i]^b[i];return !different;
+    const volatile uint8_t *va=(const volatile uint8_t *)a,*vb=(const volatile uint8_t *)b;
+    unsigned different=0;for(unsigned i=0;i<6;i++)different|=va[i]^vb[i];return !different;
 }
 static inline int gwd_write_mask(struct gwd_state *s,const struct gwd_io *io,uint32_t a,uint32_t n,uint32_t mask) {
     unsigned i;for(i=0;i<s->saved_count;i++)if(s->saved[i].address==a)break;
@@ -189,9 +190,10 @@ static inline int gwd_prepare(struct gwd_state *s,const struct gwd_io *io) {
 /* HTC control body, already separated from the outer header by WMI router. */
 static inline int gwd_htc_control(struct gwd_state *s,const void *v,size_t n) {
     const uint8_t *p=(const uint8_t *)v;
+    const volatile uint8_t *vp=(const volatile uint8_t *)v;
     if(!s || !p || n<12 || gwq_u16(p)!=3 || gwq_u16(p+2)!=0x300 || !s->connecting ||
-       p[4] || !p[5] || p[5]>8 || gwq_u16(p+6)<68)return s?gwd_fail(s,GWD_FIRMWARE):GWD_ARGUMENT;
-    s->endpoint=p[5];s->max_message=gwq_u16(p+6);s->connecting=0;return 0;
+       vp[4] || !vp[5] || vp[5]>8 || gwq_u16(p+6)<68)return s?gwd_fail(s,GWD_FIRMWARE):GWD_ARGUMENT;
+    s->endpoint=vp[5];s->max_message=gwq_u16(p+6);s->connecting=0;return 0;
 }
 static inline int gwd_wire(struct gwd_state *s,const struct gwd_io *io,unsigned endpoint,const void *v,size_t n) {
     if(n>248 || (endpoint && (!s->endpoint || n>s->max_message)))return GWD_ARGUMENT;
@@ -358,7 +360,9 @@ static inline int gwd_rx_frame(struct gwd_state *s,const struct gwd_io *io,unsig
        length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad || !s->peer_mapped ||
        (mpdu&9)!=9 || (mpdu&0x7c00) || /* valid FC/ADDR2, no fragments */
        gwq_u16(p+194)!=s->peer_id || !gwd_same(p+218,s->bssid))return 0;
-    const uint8_t *frame=p+GWD_RX_DESC_BYTES+pad;int eapol=frame[12]==0x88 && frame[13]==0x8e;
+    const uint8_t *frame=p+GWD_RX_DESC_BYTES+pad;
+    const volatile uint8_t *vf=(const volatile uint8_t *)frame;
+    int eapol=vf[12]==0x88 && vf[13]==0x8e;
     if(!s->authorized && !eapol)return 0;
     if(s->encrypted && (mpdu&(1u<<18))) {
         /* WCN7850 hal.c reconstructs the IV as 0x20 | (KEY_ID << 6):

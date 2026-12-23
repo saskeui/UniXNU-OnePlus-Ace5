@@ -181,7 +181,7 @@ static inline size_t gwt_assoc_frame(struct gwt_state *s,uint8_t p[GWT_ASSOC_MAX
     gwq_copy(p+at,s->request.bss.ssid,s->request.bss.ssid_len);at+=s->request.bss.ssid_len;
     unsigned first=s->rate_count>8?8:s->rate_count;p[at++]=1;p[at++]=(uint8_t)first;
     gwq_copy(p+at,s->rates,first);at+=first;
-    if(s->rate_count>8){p[at++]=50;p[at++]=s->rate_count-8;gwq_copy(p+at,s->rates+8,s->rate_count-8);at+=s->rate_count-8;}
+    if(s->rate_count>8){p[at++]=50;p[at++]=(uint8_t)(s->rate_count-8);gwq_copy(p+at,s->rates+8,s->rate_count-8);at+=s->rate_count-8;}
     if(s->request.security) {
         uint8_t rsn[44]={48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0,0,0,0,15,172,6};
         if(s->request.security==GWT_WPA3_SAE)rsn[19]=8;
