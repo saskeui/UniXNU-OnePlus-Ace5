@@ -35,6 +35,15 @@ on:
         type: string
         required: false
         default: ''
+      runner:
+        description: Hosted macOS runner label (default macos-15-intel; use macos-15 if Intel pool is congested)
+        type: choice
+        required: false
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-14
 permissions:
   contents: read
 env:
@@ -47,7 +56,7 @@ env:
 jobs:
   build:
     if: ${{ github.repository_owner == 'saskeui' }}
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -205,19 +214,20 @@ jobs:
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
       - name: Select compatible Xcode and dependencies
         run: |
-          # Avoid 30-min Intel Homebrew source builds (bottles deprecated Sep 2026):
-          # jq, cmake, ninja and openssl@3 are preinstalled; provide a lightweight gum shim.
+          # Avoid long Homebrew source builds; jq, cmake, ninja and openssl@3 are normally preinstalled.
+          SHIM_DIR="$(brew --prefix)/bin"
+          sudo mkdir -p "$SHIM_DIR"
           if ! command -v gum >/dev/null 2>&1; then
-            printf '#!/bin/sh\necho "$*"\n' | sudo tee /usr/local/bin/gum >/dev/null
-            sudo chmod +x /usr/local/bin/gum
+            printf '#!/bin/sh\necho "$*"\n' | sudo tee "$SHIM_DIR/gum" >/dev/null
+            sudo chmod +x "$SHIM_DIR/gum"
           fi
           for pkg in jq cmake ninja; do
             if ! command -v "$pkg" >/dev/null 2>&1; then
               brew install "$pkg"
             fi
           done
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          printf '#!/bin/sh\nexit 0\n' | sudo tee "$SHIM_DIR/xcodes" >/dev/null
+          sudo chmod +x "$SHIM_DIR/xcodes"
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
