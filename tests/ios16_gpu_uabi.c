@@ -766,6 +766,7 @@ static void test_userclient_dispatch(void)
     assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
                            GGU_SEL_GET_PARAM, &preq, sizeof(preq) - 1u,
                            &prsp, sizeof(prsp), &used) == GGU_ERR_INVAL);
+    ggu_zero_mem(&creq, sizeof(creq));
     assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
                            GGU_SEL_GEM_CLOSE, &creq, sizeof(creq),
                            &prsp, 4u, &used) == GGU_ERR_INVAL);
@@ -774,7 +775,6 @@ static void test_userclient_dispatch(void)
                            &prsp, sizeof(prsp), &used) == GGU_ERR_INVAL);
 
     /* 6. GEM_CLOSE via dispatcher frees backing cleanly */
-    ggu_zero_mem(&creq, sizeof(creq));
     creq.handle = nrsp.handle;
     assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, &bo_ops, &sops,
                            GGU_SEL_GEM_CLOSE, &creq, sizeof(creq),
