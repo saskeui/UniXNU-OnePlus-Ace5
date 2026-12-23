@@ -646,8 +646,10 @@ int GiuliaGPU::a750UcSmokeCommand()
             uc->clientMemoryForType(resBo.handle, &resOpts, &resMem) != kIOReturnSuccess || !resMem) {
             err = GGU_ERR_NOMEM;
         } else {
-            uint32_t *ibWords = (uint32_t *)ibMem->getBytesNoCopy();
-            volatile uint32_t *resWords = (volatile uint32_t *)resMem->getBytesNoCopy();
+            IOBufferMemoryDescriptor *ibBuf = OSDynamicCast(IOBufferMemoryDescriptor, ibMem);
+            IOBufferMemoryDescriptor *resBuf = OSDynamicCast(IOBufferMemoryDescriptor, resMem);
+            uint32_t *ibWords = ibBuf ? (uint32_t *)ibBuf->getBytesNoCopy() : NULL;
+            volatile uint32_t *resWords = resBuf ? (volatile uint32_t *)resBuf->getBytesNoCopy() : NULL;
             if (!ibWords || !resWords ||
                 ibMem->getLength() < (uint64_t)GGU_PAGE_SIZE ||
                 resMem->getLength() < (uint64_t)GGU_PAGE_SIZE) {
