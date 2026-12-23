@@ -213,19 +213,29 @@ static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const 
     unsigned is_bcn=f[0]==0x80 || f[0]==0x50;
     if(!is_bcn)return;
     s->mgmt_rx_beacons++;
-    if(n<36 || n>36+GWW_IE_MAX){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=1;return;}
+    if(n<36 || n>GWW_MAX_FRAME){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=1;return;}
     if(!gww_channel(freq)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=2;return;}
     if((f[1]&0x40) || (f[16]&1)){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
     unsigned nonzero=0;for(unsigned i=16;i<22;i++)nonzero|=f[i];
     if(!nonzero){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=3;return;}
-    unsigned ssid_seen=0,ssid_len=0,rate_count=0;const volatile uint8_t *ssid=NULL;uint8_t rates[16]={0};
+    unsigned ssid_seen=0,ssid_len=0,rate_count=0,ie_capped=0,sec_past_cap=0;
+    size_t ie_keep=0;
+    const volatile uint8_t *ssid=NULL;uint8_t rates[16]={0};
     for(size_t off=36;off<n;) {
         if(n-off<2 || f[off+1]>n-off-2){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}
         unsigned id=f[off],z=f[off+1];const volatile uint8_t *v=f+off+2;
         if(id==0){if(ssid_seen++ || z>32){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=4;return;}ssid_len=z;ssid=v;}
         if(id==1 || id==50)for(unsigned i=0;i<z && rate_count<16;i++)rates[rate_count++]=v[i];
-        off+=2+z;
+        size_t next_off=off+2+z;
+        if(!ie_capped && next_off-36<=GWW_IE_MAX)ie_keep=next_off-36;
+        else {
+            ie_capped=1;
+            /* Never silently hide RSN/WPA security IEs past the 1024 B storage cap. */
+            if(id==48 || (id==221 && z>=4 && v[0]==0 && v[1]==0x50 && v[2]==0xf2 && v[3]==1))sec_past_cap=1;
+        }
+        off=next_off;
     }
+    if(sec_past_cap){s->mgmt_rx_drops++;s->mgmt_rx_drop_reason=1;return;}
     /* APs hide the name with either a zero-length or a zero-filled SSID IE.
      * Keep the original IE bytes, but never let either form overwrite an
      * actually observed name or satisfy a directed-name filter. */
@@ -247,7 +257,7 @@ static inline void gww_beacon(struct gww_state *s,const struct gww_io *io,const 
     b->rate_count=(uint8_t)rate_count;gwq_copy(b->rates,rates,16);b->frequency=(uint16_t)freq;
     b->beacon=gwq_u16(frame+32);b->capability=gwq_u16(frame+34);b->rssi=(int16_t)(rssi<=0&&rssi>=-127?rssi:-127);
     b->noise=-127; /* No noise-floor measurement in this management event. */
-    b->timestamp=io->now_ms(io->context);b->ie_bytes=(uint16_t)(n-36);gwq_copy(b->ie,frame+36,n-36);
+    b->timestamp=io->now_ms(io->context);b->ie_bytes=(uint16_t)ie_keep;gwq_copy(b->ie,frame+36,ie_keep);
 }
 static inline int gww_wmi_receive(struct gww_state *s,const struct gww_io *io,const uint8_t *p,size_t n) {
     if(n<4)return gww_fail_at(s,GWW_FRAME,0,(unsigned)n,0,0,1);

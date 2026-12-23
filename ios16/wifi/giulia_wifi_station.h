@@ -312,9 +312,13 @@ static inline void gwt_event(void *context,unsigned event,const uint8_t *p,size_
             if(status && s->phase!=GWT_STOPPING)gwt_abort(s,GWT_TRANSPORT,status);
         }
     } else if(event==0x7001) {
-        v=gww_field(p,n,44,&z);if(!v || z<68)return;
-        unsigned bytes=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);
-        const uint8_t *frame=gww_first_field(p,n,17,&z);if(!frame || bytes>z)return;
+        v=gww_first_tlv_lenient(p,n,44,&z,NULL,NULL,NULL);if(!v || z<68)return;
+        unsigned chan=gwq_u32(v),bytes=gwq_u32(v+16),status=gwq_u32(v+20),freq=gwq_u32(v+64);
+        if(!freq) {
+            if(chan>=1 && chan<=13)freq=2407u+chan*5u;
+            else if(chan>=36 && chan<=165)freq=5000u+chan*5u;
+        }
+        const uint8_t *frame=gww_first_tlv_lenient(p,n,17,&z,NULL,NULL,NULL);if(!frame || bytes>z)return;
         if(s->request.pmf && s->security_ops.mgmt_rx) {
             uint8_t normalized[GWT_MGMT_MAX];size_t used=sizeof(normalized);
             if(!s->security_ops.mgmt_rx(s->security_ops.context,frame,bytes,status,freq,normalized,&used) && used<=sizeof(normalized))

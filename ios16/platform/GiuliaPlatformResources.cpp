@@ -1081,11 +1081,105 @@ struct GiuliaVpuLiveCtx {
     IOBufferMemoryDescriptor *mdt_mem;
     IOBufferMemoryDescriptor *hfi_mem;
     IOBufferMemoryDescriptor *sfr_mem;
-    IOBufferMemoryDescriptor *dec_buf_mem;
+    IOBufferMemoryDescriptor *dec_bs_mem;
+    IOBufferMemoryDescriptor *dec_persist_mem;
+    IOBufferMemoryDescriptor *dec_comv_mem;
+    IOBufferMemoryDescriptor *dec_non_comv_mem;
+    IOBufferMemoryDescriptor *dec_line_mem;
+    IOBufferMemoryDescriptor *dec_bin_mem;
+    IOBufferMemoryDescriptor *dec_dpb_mem[GIVP_HFI_DEC_DPB_POOL_MAX];
+    IOBufferMemoryDescriptor *dec_raw_mem[GIVP_HFI_DEC_RAW_POOL_MAX];
     IOBufferMemoryDescriptor *smmu_tbl_mem;
+    struct givp_smmu_region *smmu_extra;
+    uint32_t smmu_extra_count;
+    uint32_t smmu_tbl_bytes;
     uint64_t last_mdt_pa;
     uint8_t vpu_active;
 };
+
+static int giulia_vpu_alloc_dec_buf(IOBufferMemoryDescriptor **out_mem,
+    uint8_t **out_va,
+    uint32_t bytes,
+    uint32_t iova,
+    const uint8_t *init_data,
+    uint32_t init_bytes,
+    struct givp_smmu_region *extra,
+    uint32_t extra_cap,
+    uint32_t *extra_count)
+{
+    if (!out_mem || !out_va || bytes == 0u || (bytes & 0xfffu) != 0u
+        || !extra || !extra_count || init_bytes > bytes) {
+        return -1;
+    }
+    *out_mem = NULL;
+    *out_va = NULL;
+
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+        kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        (size_t)bytes, 0x4000u);
+    if (!mem) {
+        mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task,
+            kIODirectionInOut | kIOMemoryMapperNone | kIOMapWriteCombineCache,
+            (size_t)bytes, 0x1000u);
+    }
+    if (!mem) {
+        return -1;
+    }
+    uint8_t *va = (uint8_t *)mem->getBytesNoCopy();
+    if (!va) {
+        OSSafeReleaseNULL(mem);
+        return -1;
+    }
+    givp_dma_memzero(va, (size_t)bytes);
+    if (init_data && init_bytes > 0u) {
+        givp_dma_memcpy_to(va, init_data, (size_t)init_bytes);
+    }
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+    givp_aarch64_cache_clean_va(va, (size_t)bytes);
+#endif
+
+    uint32_t off = 0u;
+    while (off < bytes) {
+        IOByteCount segLen = 0u;
+        uint64_t segPa = (uint64_t)mem->getPhysicalSegment(
+            (IOByteCount)off, &segLen, kIOMemoryMapperNone);
+        uint32_t rem = bytes - off;
+        uint32_t chunk = (segLen > (IOByteCount)rem) ? rem : (uint32_t)segLen;
+        chunk &= ~UINT32_C(0xfff);
+        if (segPa == 0u || (segPa & UINT64_C(0xfff)) != 0u || chunk == 0u
+            || segPa > GIVP_SMMU_PA_LIMIT - (uint64_t)chunk) {
+            OSSafeReleaseNULL(mem);
+            return -1;
+        }
+        uint32_t curIova = iova + off;
+        if (*extra_count > 0u) {
+            struct givp_smmu_region *prev = &extra[*extra_count - 1u];
+            if (prev->pa + (uint64_t)prev->bytes == segPa
+                && prev->iova + prev->bytes == curIova
+                && prev->bytes <= UINT32_C(0x10000000) - chunk) {
+                prev->bytes += chunk;
+                off += chunk;
+                continue;
+            }
+        }
+        if (*extra_count >= extra_cap) {
+            OSSafeReleaseNULL(mem);
+            return -1;
+        }
+        extra[*extra_count].pa = segPa;
+        extra[*extra_count].iova = curIova;
+        extra[*extra_count].bytes = chunk;
+        ++(*extra_count);
+        off += chunk;
+    }
+
+    *out_mem = mem;
+    *out_va = va;
+    return 0;
+}
 
 static int giulia_vpu_live_authorize(void *cookie, uint32_t op_tag)
 {
@@ -1435,23 +1529,90 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
         kIOMemoryMapperNone | kIOMapWriteCombineCache,
         0x4000u, 0x4000u);
+    const size_t smmuTblBytes = (full_hfi == 3u)
+        ? (size_t)GIVP_SMMU_DEC_TABLES_BYTES : (size_t)GIVP_SMMU_TABLES_BYTES;
+    ctx->smmu_tbl_bytes = (uint32_t)smmuTblBytes;
     ctx->smmu_tbl_mem = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task,
         kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
         kIOMemoryMapperNone | kIOMapInhibitCache,
-        (size_t)GIVP_SMMU_TABLES_BYTES, 0x4000u);
+        smmuTblBytes, 0x4000u);
+
+    uint8_t *decRawVa[GIVP_HFI_DEC_RAW_POOL_MAX];
+    uint32_t decDpbCount = 0u;
+    uint32_t decRawCount = 0u;
+    int decBufsOk = 0;
+    givp_memzero(decRawVa, sizeof(decRawVa));
     if (full_hfi == 3u) {
-        ctx->dec_buf_mem = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task,
-            kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
-            kIOMemoryMapperNone | kIOMapWriteCombineCache,
-            (size_t)GIVP_HFI_DEC_BUF_ALLOC_BYTES, 0x4000u);
+        const size_t extraBytes = (size_t)GIVP_HFI_DEC_SMMU_EXTRA_MAX
+            * sizeof(struct givp_smmu_region);
+        ctx->smmu_extra = (struct givp_smmu_region *)IOMalloc(extraBytes);
+        if (ctx->smmu_extra) {
+            givp_memzero(ctx->smmu_extra, extraBytes);
+            uint8_t *tmpVa = NULL;
+            const uint32_t dpbStride = givp_hfi_dpb_qc08c_bytes(320u, 240u);
+            const uint32_t rawStride = givp_hfi_raw_nv12_bytes(320u, 240u);
+            int aRc = 0;
+            aRc |= giulia_vpu_alloc_dec_buf(
+                &ctx->dec_bs_mem, &tmpVa, GIVP_HFI_DEC_BITSTREAM_BYTES,
+                GIVP_SMMU_HFI_DEC_BS_IOVA,
+                givp_hfi_dec_h264_idr_320x240, GIVP_HFI_DEC_H264_IDR_320X240_BYTES,
+                ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
+            aRc |= giulia_vpu_alloc_dec_buf(
+                &ctx->dec_persist_mem, &tmpVa, GIVP_HFI_H264_PERSIST_PAGES,
+                GIVP_SMMU_HFI_DEC_PERSIST_IOVA, NULL, 0u,
+                ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
+            aRc |= giulia_vpu_alloc_dec_buf(
+                &ctx->dec_comv_mem, &tmpVa, GIVP_SMMU_HFI_DEC_COMV_PAGES,
+                GIVP_SMMU_HFI_DEC_COMV_IOVA, NULL, 0u,
+                ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
+            aRc |= giulia_vpu_alloc_dec_buf(
+                &ctx->dec_non_comv_mem, &tmpVa, GIVP_SMMU_HFI_DEC_NONCOMV_PAGES,
+                GIVP_SMMU_HFI_DEC_NONCOMV_IOVA, NULL, 0u,
+                ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
+            aRc |= giulia_vpu_alloc_dec_buf(
+                &ctx->dec_line_mem, &tmpVa, GIVP_SMMU_HFI_DEC_LINE_PAGES,
+                GIVP_SMMU_HFI_DEC_LINE_IOVA, NULL, 0u,
+                ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
+            aRc |= giulia_vpu_alloc_dec_buf(
+                &ctx->dec_bin_mem, &tmpVa, GIVP_SMMU_HFI_DEC_BIN_PAGES,
+                GIVP_SMMU_HFI_DEC_BIN_IOVA, NULL, 0u,
+                ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
+            if (aRc == 0) {
+                uint32_t bi;
+                for (bi = 0u; bi < GIVP_HFI_DEC_DPB_POOL_MAX; ++bi) {
+                    if (giulia_vpu_alloc_dec_buf(
+                            &ctx->dec_dpb_mem[bi], &tmpVa, dpbStride,
+                            GIVP_SMMU_HFI_DEC_DPB_BASE_IOVA + bi * GIVP_SMMU_HFI_DEC_DPB_STRIDE,
+                            NULL, 0u, ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX,
+                            &ctx->smmu_extra_count) != 0) {
+                        break;
+                    }
+                    ++decDpbCount;
+                }
+                for (bi = 0u; bi < GIVP_HFI_DEC_RAW_POOL_MAX; ++bi) {
+                    if (giulia_vpu_alloc_dec_buf(
+                            &ctx->dec_raw_mem[bi], &decRawVa[bi], rawStride,
+                            GIVP_SMMU_HFI_DEC_RAW_BASE_IOVA + bi * GIVP_SMMU_HFI_DEC_RAW_STRIDE,
+                            NULL, 0u, ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX,
+                            &ctx->smmu_extra_count) != 0) {
+                        break;
+                    }
+                    ++decRawCount;
+                }
+                decBufsOk = (decDpbCount >= GIVP_HFI_DEC_DEFAULT_MIN_OUT
+                             && decRawCount >= GIVP_HFI_DEC_DEFAULT_MIN_OUT) ? 1 : 0;
+            }
+            IOLog("GIULIA VPU: step=dec_alloc ok=%d segs=%u dpb=%u raw=%u\n",
+                decBufsOk, (unsigned)ctx->smmu_extra_count,
+                (unsigned)decDpbCount, (unsigned)decRawCount);
+            IOSleep(20);
+        }
     }
 
-    uint64_t hfiPa = 0u, sfrPa = 0u, tblPa = 0u, decBufPa = 0u;
+    uint64_t hfiPa = 0u, sfrPa = 0u, tblPa = 0u;
     uint8_t *hfiVa = NULL;
     uint8_t *sfrVa = NULL;
-    uint8_t *decBufVa = NULL;
     uint64_t *tblVa = NULL;
     if (ctx->hfi_mem) {
         IOByteCount hfiSpan = 0u;
@@ -1464,23 +1625,10 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         sfrVa = (sfrSpan >= (IOByteCount)(GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES))
             ? (uint8_t *)ctx->sfr_mem->getBytesNoCopy() : NULL;
     }
-    if (ctx->dec_buf_mem) {
-        IOByteCount decSpan = 0u;
-        decBufPa = (uint64_t)ctx->dec_buf_mem->getPhysicalSegment(0u, &decSpan, kIOMemoryMapperNone);
-        decBufVa = (decSpan >= (IOByteCount)GIVP_HFI_DEC_BUF_ALLOC_BYTES)
-            ? (uint8_t *)ctx->dec_buf_mem->getBytesNoCopy() : NULL;
-        if (decBufVa && decBufPa != 0u) {
-            givp_dma_memzero(decBufVa, (size_t)GIVP_HFI_DEC_BUF_ALLOC_BYTES);
-            givp_dma_memcpy_to(decBufVa + GIVP_HFI_DEC_BITSTREAM_OFF,
-                               givp_hfi_dec_h264_idr_320x240,
-                               (size_t)GIVP_HFI_DEC_H264_IDR_320X240_BYTES);
-            givp_aarch64_cache_clean_va(decBufVa, (size_t)GIVP_HFI_DEC_BUF_ALLOC_BYTES);
-        }
-    }
     if (ctx->smmu_tbl_mem) {
         IOByteCount tblSpan = 0u;
         tblPa = (uint64_t)ctx->smmu_tbl_mem->getPhysicalSegment(0u, &tblSpan, kIOMemoryMapperNone);
-        tblVa = (tblSpan >= (IOByteCount)GIVP_SMMU_TABLES_BYTES)
+        tblVa = (tblSpan >= (IOByteCount)smmuTblBytes)
             ? (uint64_t *)ctx->smmu_tbl_mem->getBytesNoCopy() : NULL;
     }
 
@@ -1512,10 +1660,10 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         /* Map 4 KiB SFR (0x25820000) + 4 KiB v1 MMAP_BUF (0x25821000), matching
          * OnePlusOSS msm_vidc_iris33.c:239-243 & venus_hfi_queue.c:656-704. */
         smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES;
-        if (full_hfi == 3u && decBufVa && decBufPa != 0u) {
-            smmuSpec.buf_pa    = decBufPa;
-            smmuSpec.buf_iova  = GIVP_SMMU_HFI_DEC_BUF_IOVA;
-            smmuSpec.buf_bytes = GIVP_HFI_DEC_BUF_ALLOC_BYTES;
+        smmuSpec.tables_bytes = ctx->smmu_tbl_bytes;
+        if (full_hfi == 3u && decBufsOk && ctx->smmu_extra && ctx->smmu_extra_count > 0u) {
+            smmuSpec.extra_regions = ctx->smmu_extra;
+            smmuSpec.extra_region_count = ctx->smmu_extra_count;
         }
         smmuSpec.sid        = GIVP_SMMU_NONSEC_SID;
         smmuSpec.use_wb_pte = 0u; /* Normal-NC matches kIOMapWriteCombineCache */
@@ -1747,35 +1895,77 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                         IOLog("GIULIA VPU: %s\n", sbuf);
                         IOSleep(40);
                     } else if (full_hfi == 3u) {
-                        if (decBufVa && decBufPa != 0u) {
+                        if (decBufsOk) {
                             struct givp_hfi_decode_cfg dcfg;
                             struct givp_hfi_decode_result dres;
-                            char dbuf[384];
+                            char dbuf[512];
+                            const uint32_t dpbStride = givp_hfi_dpb_qc08c_bytes(320u, 240u);
+                            const uint32_t rawStride = givp_hfi_raw_nv12_bytes(320u, 240u);
                             givp_memzero(&dcfg, sizeof(dcfg));
                             givp_memzero(&dres, sizeof(dres));
-                            dcfg.input_iova       = (uint64_t)GIVP_SMMU_HFI_DEC_BUF_IOVA + (uint64_t)GIVP_HFI_DEC_BITSTREAM_OFF;
-                            dcfg.persist_iova     = (uint64_t)GIVP_SMMU_HFI_DEC_BUF_IOVA + (uint64_t)GIVP_HFI_DEC_PERSIST_OFF;
+                            dcfg.input_iova       = (uint64_t)GIVP_SMMU_HFI_DEC_BS_IOVA;
+                            dcfg.persist_iova     = (uint64_t)GIVP_SMMU_HFI_DEC_PERSIST_IOVA;
+                            dcfg.bin_iova         = (uint64_t)GIVP_SMMU_HFI_DEC_BIN_IOVA;
+                            dcfg.comv_iova        = (uint64_t)GIVP_SMMU_HFI_DEC_COMV_IOVA;
+                            dcfg.non_comv_iova    = (uint64_t)GIVP_SMMU_HFI_DEC_NONCOMV_IOVA;
+                            dcfg.line_iova        = (uint64_t)GIVP_SMMU_HFI_DEC_LINE_IOVA;
+                            dcfg.dpb_base_iova    = (uint64_t)GIVP_SMMU_HFI_DEC_DPB_BASE_IOVA;
+                            dcfg.raw_base_iova    = (uint64_t)GIVP_SMMU_HFI_DEC_RAW_BASE_IOVA;
                             dcfg.session_id       = GIVP_DEFAULT_SESS_ID;
                             dcfg.width            = 320u;
                             dcfg.height           = 240u;
                             dcfg.color_format     = GIVP_HFI_COLOR_FMT_NV12;
                             dcfg.input_buf_bytes  = GIVP_HFI_DEC_BITSTREAM_BYTES;
                             dcfg.input_data_bytes = GIVP_HFI_DEC_H264_IDR_320X240_BYTES;
-                            dcfg.persist_bytes    = GIVP_HFI_H264_PERSIST_BYTES;
+                            dcfg.persist_bytes    = givp_hfi_h264_persist_bytes();
+                            dcfg.bin_bytes        = givp_hfi_h264_bin_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
+                            dcfg.comv_bytes       = givp_hfi_h264_comv_bytes(320u, 240u, GIVP_HFI_DEC_DEFAULT_MIN_OUT);
+                            dcfg.comv_count       = GIVP_HFI_DEC_DEFAULT_MIN_OUT;
+                            dcfg.non_comv_bytes   = givp_hfi_h264_non_comv_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
+                            dcfg.line_bytes       = givp_hfi_h264_line_bytes(320u, 240u, 1u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
+                            dcfg.dpb_stride_bytes = dpbStride;
+                            dcfg.dpb_pool_count   = decDpbCount;
+                            dcfg.raw_stride_bytes = rawStride;
+                            dcfg.raw_pool_count   = decRawCount;
                             dcfg.open_polls       = 2000u;
                             dcfg.start_polls      = 2000u;
-                            dcfg.dec_polls        = 600u;
+                            dcfg.dec_polls        = 1000u;
+                            dcfg.output_polls     = 1000u;
                             dcfg.stop_polls       = 1000u;
                             dcfg.close_polls      = 2000u;
-                            IOLog("GIULIA VPU: step=dec_buf pa=0x%llx iova=0x%x/0x%x bytes=%u\n",
-                                (unsigned long long)decBufPa,
-                                (unsigned)(GIVP_SMMU_HFI_DEC_BUF_IOVA + GIVP_HFI_DEC_BITSTREAM_OFF),
-                                (unsigned)(GIVP_SMMU_HFI_DEC_BUF_IOVA + GIVP_HFI_DEC_PERSIST_OFF),
-                                (unsigned)GIVP_HFI_DEC_H264_IDR_320X240_BYTES);
+                            IOLog("GIULIA VPU: step=dec_buf bs=0x%x/%u persist=0x%x/%u bin=0x%x/%u comv=0x%x/%u noncomv=0x%x/%u line=0x%x/%u dpb=0x%x/%u raw=0x%x/%u\n",
+                                (unsigned)GIVP_SMMU_HFI_DEC_BS_IOVA,
+                                (unsigned)GIVP_HFI_DEC_H264_IDR_320X240_BYTES,
+                                (unsigned)GIVP_SMMU_HFI_DEC_PERSIST_IOVA,
+                                (unsigned)dcfg.persist_bytes,
+                                (unsigned)GIVP_SMMU_HFI_DEC_BIN_IOVA,
+                                (unsigned)dcfg.bin_bytes,
+                                (unsigned)GIVP_SMMU_HFI_DEC_COMV_IOVA,
+                                (unsigned)dcfg.comv_bytes,
+                                (unsigned)GIVP_SMMU_HFI_DEC_NONCOMV_IOVA,
+                                (unsigned)dcfg.non_comv_bytes,
+                                (unsigned)GIVP_SMMU_HFI_DEC_LINE_IOVA,
+                                (unsigned)dcfg.line_bytes,
+                                (unsigned)GIVP_SMMU_HFI_DEC_DPB_BASE_IOVA,
+                                (unsigned)dcfg.dpb_stride_bytes,
+                                (unsigned)GIVP_SMMU_HFI_DEC_RAW_BASE_IOVA,
+                                (unsigned)dcfg.raw_stride_bytes);
                             IOSleep(40);
                             (void)givp_hfi_decode_h264_probe(&vpuOps, &ring,
                                 &platformVpuLastState, &dcfg, 0u,
                                 giulia_vpu_session_log_cb, NULL, &dres);
+                            if (dres.out_buf_done > 0u) {
+                                uint32_t outIdx = (dres.out_buf_done_idx < decRawCount)
+                                    ? dres.out_buf_done_idx : 0u;
+                                uint8_t *outVa = decRawVa[outIdx];
+                                if (outVa) {
+#if defined(__aarch64__) && !defined(GIVP_HOST_TEST)
+                                    givp_aarch64_cache_clean_va(outVa, (size_t)rawStride);
+#endif
+                                    givp_nv12_compute_stats(outVa, rawStride,
+                                        320u, 240u, givp_align_up_u32(320u, 128u), &dres);
+                                }
+                            }
                             dbuf[0] = '\0';
                             (void)giulia_iris_vpu_format_decode_result(&dres, dbuf, sizeof(dbuf));
                             IOLog("GIULIA VPU: %s\n", dbuf);
@@ -1871,10 +2061,27 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
 
     /* Retain DMA/page-table allocations if SMMU or PAS state is quarantined. */
     if (!ctx->smmu.quarantined && !platformVpuLastState.quarantined) {
+        uint32_t ri;
         OSSafeReleaseNULL(ctx->smmu_tbl_mem);
-        OSSafeReleaseNULL(ctx->dec_buf_mem);
+        for (ri = 0u; ri < GIVP_HFI_DEC_RAW_POOL_MAX; ++ri) {
+            OSSafeReleaseNULL(ctx->dec_raw_mem[ri]);
+        }
+        for (ri = 0u; ri < GIVP_HFI_DEC_DPB_POOL_MAX; ++ri) {
+            OSSafeReleaseNULL(ctx->dec_dpb_mem[ri]);
+        }
+        OSSafeReleaseNULL(ctx->dec_bin_mem);
+        OSSafeReleaseNULL(ctx->dec_line_mem);
+        OSSafeReleaseNULL(ctx->dec_non_comv_mem);
+        OSSafeReleaseNULL(ctx->dec_comv_mem);
+        OSSafeReleaseNULL(ctx->dec_persist_mem);
+        OSSafeReleaseNULL(ctx->dec_bs_mem);
         OSSafeReleaseNULL(ctx->sfr_mem);
         OSSafeReleaseNULL(ctx->hfi_mem);
+    }
+    if (ctx->smmu_extra) {
+        IOFree(ctx->smmu_extra,
+            (size_t)GIVP_HFI_DEC_SMMU_EXTRA_MAX * sizeof(struct givp_smmu_region));
+        ctx->smmu_extra = NULL;
     }
     if (!platformVpuLastState.quarantined) {
         OSSafeReleaseNULL(ctx->mdt_mem);

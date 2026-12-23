@@ -1119,6 +1119,7 @@ struct GiuliaGPU : public IOService {
     int a750PresentCommand();
     int a750PresentClearCommand();
     int a750UcSmokeCommand();
+    int a750UcComputeCommand();
     int a750OfflineLocked(bool fromWatchdog);
     void a750WatchdogTick();
     using IOService::newUserClient;
@@ -2061,6 +2062,50 @@ int main()
         assert(gpu.a750OfflineCommand() == 0);
         assert(!gpu.isLiveOnline());
 
+        /* 21. Wave 21C: gpu.a750.uc_compute executes the 64-thread ir3 core compute
+         *     shader exclusively through GiuliaGPUUserClient (CRC 0xc5355dc9). */
+        g_logs.clear();
+        g_debug_bootarg = 0;
+        assert(gpu.a750UcComputeCommand() == 1);
+        assert(has_log("GIULIA GPU A750 UC_COMPUTE: rejected reason=debug-bootarg-required"));
+        assert(g_live_ucs == 0);
+
+        g_debug_bootarg = 1;
+        g_logs.clear();
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        assert(gpu.a750UcComputeCommand() == 0);
+        assert(!gpu.isLiveOnline());
+        assert(has_log("GIULIA GPU A750 UC_COMPUTE: param chip=0x43051401"));
+        assert(has_log("va=0x40100000+0x3b00000 page=16384 max_bos=256"));
+        assert(has_log("GIULIA GPU A750 UC_COMPUTE: status smmu=0x0 cb0=0x0 far=0x0"));
+        assert(has_log("kept_online=0"));
+        assert(has_log("GIULIA GPU A750 UC_COMPUTE: result=ok chip=0x43051401"));
+        assert(has_log("ok=1 mis=0 w0=0xb750c0de wN=0xbefefbe4 crc=0xc5355dc9 fence=1 bos=0 err=0"));
+        assert(g_live_ucs == 0 && g_live_bufs == 0 && g_live_descs == 0 &&
+               g_live_maps == 0 && g_live_allocs == 0 && g_live_bytes == 0);
+
+        /* Already online: stays online with 0 leaked BOs and clean teardown on offline. */
+        g_a750_smmu[(cb0 + 0x58u) / 4u] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_RPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_RB_WPTR] = 0u;
+        g_a750_gpu[GG_A750_W_CP_SQE_CNTL] = 0u;
+        g_a750_gpu[GG_A750_W_RBBM_CGC_P2S_STATUS] = 0u;
+        assert(gpu.a750OnlineCommand() == 0);
+        g_logs.clear();
+        assert(gpu.a750UcComputeCommand() == 0);
+        assert(gpu.isLiveOnline());
+        assert(gpu.liveState && gpu.liveState->ring.total_submits == 1u);
+        assert(gpu.liveState->cb0.mapped_bos == 0u && gpu.liveState->cb0.mapped_pages == 0u);
+        assert(has_log("kept_online=1"));
+        assert(has_log("GIULIA GPU A750 UC_COMPUTE: result=ok chip=0x43051401"));
+        assert(has_log("ok=1 mis=0 w0=0xb750c0de wN=0xbefefbe4 crc=0xc5355dc9 fence=1 bos=0 err=0"));
+        assert(gpu.a750OfflineCommand() == 0);
+        assert(!gpu.isLiveOnline());
+
         g_smoke_gpu = nullptr;
         IOLockFree(gpu.liveLock);
         gpu.liveLock = nullptr;
@@ -2295,6 +2340,7 @@ class GpuG3Hooks(unittest.TestCase):
         self.assertNotIn('a750PresentCommand', start_body)
         self.assertNotIn('a750PresentClearCommand', start_body)
         self.assertNotIn('a750UcSmokeCommand', start_body)
+        self.assertNotIn('a750UcComputeCommand', start_body)
 
 
 if __name__ == '__main__':

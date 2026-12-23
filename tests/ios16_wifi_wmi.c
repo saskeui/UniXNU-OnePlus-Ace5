@@ -563,4 +563,100 @@ int main(void){uint8_t mac[6]={2,1,2,3,4,5};struct fixture *f=make();assert(!gww
         assert(f->s7001_n==5u && !memcmp(f->s7001_steps,expect_cap,sizeof(expect_cap)));
         free(f);
     }
-    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391 & 508/520B beacons, 11a-only chan_list toggle, pre-parse event_trace, 0x7001 breadcrumbs & hdr_only/cap500 modes, received BSS parsing, completion, timeout and malformed packets passed");return 0;}
+    /* Wave 21A: Large 1024 B+ 5 GHz / Wi-Fi 7 beacons (up to 1500+ B within CE buffer)
+     * validate the entire IE chain, store a complete IE prefix <= GWW_IE_MAX without
+     * splitting any IE mid-TLV, and drop frames whose RSN/WPA IE lies past 1024 B. */
+    {
+        f=make();assert(!gww_initialize(&f->s,&f->io,mac));assert(!gww_set_country_cn(&f->s,&f->io));
+        assert(!gww_scan(&f->s,&f->io));
+        /* Case 1: exact 1060 B frame (1024 B of IEs) stored completely. */
+        uint8_t ev[2048];
+        memset(ev,0,sizeof(ev));
+        unsigned flen=36u+GWW_IE_MAX; /* 1060 B */
+        gwq_w32(ev,0x7001);gww_tlv(ev+4,44,68);
+        gwq_w32(ev+8+0,44);gwq_w32(ev+8+4,38);gwq_w32(ev+8+16,flen);
+        gwq_w32(ev+8+20,0);gwq_w32(ev+8+44,(uint32_t)-57);gwq_w32(ev+8+64,5220);
+        gww_tlv(ev+76,17,flen);
+        uint8_t *fr=ev+80;fr[0]=0x80;fr[16]=0x02;fr[20]=0x55;fr[21]=0x01;
+        gwq_w16(fr+32,100);gwq_w16(fr+34,0x1111);
+        size_t o=36;
+        fr[o++]=0;fr[o++]=7;memcpy(fr+o,"W21_EXA",7);o+=7;
+        fr[o++]=1;fr[o++]=8;for(unsigned i=0;i<8;i++)fr[o++]=(uint8_t)(0x8c+i*2);
+        fr[o++]=3;fr[o++]=1;fr[o++]=44;
+        fr[o++]=48;fr[o++]=20;o+=20; /* RSN within first 1024 B */
+        while(flen-o>257u){fr[o++]=221;fr[o++]=255;o+=255;}
+        assert(flen-o>=2u && flen-o<=257u);
+        {unsigned vlen=(unsigned)(flen-o-2u);fr[o++]=221;fr[o++]=(uint8_t)vlen;}o=flen;
+        assert(!rx(f,1,ev,80u+flen) && !f->s.error && f->s.bss_count==1);
+        assert(f->s.bss[0].ie_bytes==GWW_IE_MAX && f->s.bss[0].frequency==5220 && f->s.bss[0].rssi==-57);
+        assert(f->s.bss[0].ssid_len==7 && !memcmp(f->s.bss[0].ssid,"W21_EXA",7));
+        /* Case 2: 1500 B Wi-Fi 7 beacon (1464 B of IEs, RSN early, vendor/EHT tail past 1024 B). */
+        memset(ev,0,sizeof(ev));
+        flen=1500u;
+        gwq_w32(ev,0x7001);gww_tlv(ev+4,44,68);
+        gwq_w32(ev+8+0,149);gwq_w32(ev+8+4,35);gwq_w32(ev+8+16,flen);
+        gwq_w32(ev+8+20,0);gwq_w32(ev+8+44,(uint32_t)-60);gwq_w32(ev+8+64,5745);
+        gww_tlv(ev+76,17,flen);
+        fr=ev+80;fr[0]=0x50;fr[16]=0x02;fr[20]=0x55;fr[21]=0x02;
+        gwq_w16(fr+32,100);gwq_w16(fr+34,0x1111);
+        o=36;
+        fr[o++]=0;fr[o++]=7;memcpy(fr+o,"W21_BIG",7);o+=7;
+        fr[o++]=1;fr[o++]=8;for(unsigned i=0;i<8;i++)fr[o++]=(uint8_t)(0x8c+i*2);
+        fr[o++]=3;fr[o++]=1;fr[o++]=149;
+        fr[o++]=48;fr[o++]=20;o+=20; /* RSN within first 1024 B */
+        fr[o++]=255;fr[o++]=24;fr[o++]=35;o+=23; /* HE Cap */
+        fr[o++]=255;fr[o++]=20;fr[o++]=108;o+=19; /* EHT Cap */
+        while(o-36u+257u<=GWW_IE_MAX){fr[o++]=221;fr[o++]=255;o+=255;}
+        /* Add a vendor IE that intentionally straddles the 1024 B boundary. */
+        size_t remain_cap=GWW_IE_MAX-(o-36u);
+        assert(remain_cap>20u);
+        fr[o++]=221;fr[o++]=200;o+=200; /* crosses GWW_IE_MAX cleanly */
+        while(flen-o>257u){fr[o++]=221;fr[o++]=255;o+=255;}
+        {unsigned vlen=(unsigned)(flen-o-2u);fr[o++]=221;fr[o++]=(uint8_t)vlen;}o=flen;
+        assert(!rx(f,1,ev,80u+flen) && !f->s.error && f->s.bss_count==2);
+        assert(f->s.bss[1].ie_bytes<=GWW_IE_MAX && f->s.bss[1].ie_bytes==GWW_IE_MAX-remain_cap);
+        assert(f->s.bss[1].frequency==5745 && f->s.bss[1].rssi==-60);
+        assert(f->s.bss[1].ssid_len==7 && !memcmp(f->s.bss[1].ssid,"W21_BIG",7));
+        /* Verify stored IE prefix ends on an exact IE boundary. */
+        for(size_t at=0;at<f->s.bss[1].ie_bytes;){
+            assert(f->s.bss[1].ie_bytes-at>=2u);
+            unsigned ilen=f->s.bss[1].ie[at+1];
+            assert(ilen<=f->s.bss[1].ie_bytes-at-2u);
+            at+=2u+ilen;
+        }
+        /* Case 3: 1200 B beacon with RSN IE hidden past 1024 B drops safely (drop_reason=1). */
+        memset(ev,0,sizeof(ev));
+        flen=1200u;
+        gwq_w32(ev,0x7001);gww_tlv(ev+4,44,68);
+        gwq_w32(ev+8+0,149);gwq_w32(ev+8+4,30);gwq_w32(ev+8+16,flen);
+        gwq_w32(ev+8+20,0);gwq_w32(ev+8+44,(uint32_t)-65);gwq_w32(ev+8+64,5745);
+        gww_tlv(ev+76,17,flen);
+        fr=ev+80;fr[0]=0x80;fr[16]=0x02;fr[20]=0x55;fr[21]=0x03;
+        gwq_w16(fr+32,100);gwq_w16(fr+34,0x1111);
+        o=36;
+        fr[o++]=0;fr[o++]=7;memcpy(fr+o,"W21_SEC",7);o+=7;
+        fr[o++]=1;fr[o++]=8;for(unsigned i=0;i<8;i++)fr[o++]=(uint8_t)(0x8c+i*2);
+        while(o-36u<=GWW_IE_MAX){fr[o++]=221;fr[o++]=255;o+=255;}
+        fr[o++]=48;fr[o++]=20;o+=20; /* RSN past 1024 B */
+        {unsigned vlen=(unsigned)(flen-o-2u);fr[o++]=221;fr[o++]=(uint8_t)vlen;}o=flen;
+        assert(!rx(f,1,ev,80u+flen) && !f->s.error && f->s.bss_count==2);
+        assert(f->s.mgmt_rx_drops==1u && f->s.mgmt_rx_drop_reason==1u);
+        /* Case 4: 1200 B beacon with corrupt IE past 1024 B drops safely (drop_reason=4). */
+        memset(ev,0,sizeof(ev));
+        flen=1200u;
+        gwq_w32(ev,0x7001);gww_tlv(ev+4,44,68);
+        gwq_w32(ev+8+0,149);gwq_w32(ev+8+4,30);gwq_w32(ev+8+16,flen);
+        gwq_w32(ev+8+20,0);gwq_w32(ev+8+44,(uint32_t)-65);gwq_w32(ev+8+64,5745);
+        gww_tlv(ev+76,17,flen);
+        fr=ev+80;fr[0]=0x80;fr[16]=0x02;fr[20]=0x55;fr[21]=0x04;
+        gwq_w16(fr+32,100);gwq_w16(fr+34,0x1111);
+        o=36;
+        fr[o++]=0;fr[o++]=7;memcpy(fr+o,"W21_BAD",7);o+=7;
+        fr[o++]=1;fr[o++]=8;for(unsigned i=0;i<8;i++)fr[o++]=(uint8_t)(0x8c+i*2);
+        while(o-36u<=GWW_IE_MAX){fr[o++]=221;fr[o++]=255;o+=255;}
+        fr[o++]=221;fr[o++]=255; /* overflows frame length */
+        assert(!rx(f,1,ev,80u+flen) && !f->s.error && f->s.bss_count==2);
+        assert(f->s.mgmt_rx_drops==2u && f->s.mgmt_rx_drop_reason==4u);
+        free(f);
+    }
+    puts("HTC/WMI model: initialization wire layouts, WCN7850 HTC credit/size/TLV compatibility, passive scan, 5GHz Wi-Fi 6/7 len=388/387/391, 508/520B & 1060/1500B beacons, 11a-only chan_list toggle, pre-parse event_trace, 0x7001 breadcrumbs & hdr_only/cap500 modes, received BSS parsing, completion, timeout and malformed packets passed");return 0;}

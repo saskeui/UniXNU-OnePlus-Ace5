@@ -583,8 +583,9 @@ static void terminal_scan_and_bss() {
     r.scan_pending=0;assert(gw_terminal_queue_scan(&r,0)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0);
     // Band-isolated passive scans partition the 22-channel list exactly (3/13/4/5)
-    // and Wave 19A adds single-channel 5180, 11a-only 5 GHz modes, and chan_list_full.
-    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,10)==1);
+    // and Wave 19A/21A add single-channel 5180, 11a-only 5 GHz, hdr_only/cap500,
+    // full 9-channel 5 GHz (band 10), 22-channel dual-band (band 11), and chan_list_full.
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,12)==1);
     assert(gw_terminal_queue_scan_band(&r,0,1)==0);
     assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
            r.scan_request.frequency_count==3 &&
@@ -634,16 +635,29 @@ static void terminal_scan_and_bss() {
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,1)==0 && r.wmi.rx_7001_mode==GWW_7001_NORMAL);
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,9)==0 && r.wmi.rx_7001_mode==GWW_7001_CAP500);
     r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,2)==0 && r.wmi.rx_7001_mode==GWW_7001_NORMAL);
-    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,10)==1);
+    // Wave 21A: wifi.scan_5g_all (band 10, 9 non-DFS CN 5 GHz channels) and wifi.scan_dual (band 11, 22 channels).
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,10)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.wmi.rx_7001_mode==GWW_7001_NORMAL && r.scan_request.frequency_count==9u);
+    {
+        const uint16_t exp5g[9]={5180,5200,5220,5240,5745,5765,5785,5805,5825};
+        for(unsigned i=0;i<9u;i++)assert(r.scan_request.frequencies[i]==exp5g[i]);
+    }
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,11)==0);
+    assert(r.scan_pending==1 && r.scan_request.active==0 && r.scan_chan_list_req==1u &&
+           r.wmi.rx_7001_mode==GWW_7001_NORMAL && r.scan_request.frequency_count==GWW_SCAN_CHANNELS &&
+           GWW_SCAN_CHANNELS==22u);
+    for(unsigned i=0;i<GWW_SCAN_CHANNELS;i++)assert(r.scan_request.frequencies[i]==gww_scan_frequencies[i]);
+    r.scan_pending=0;assert(gw_terminal_queue_scan_band(&r,0,12)==1);
     r.scan_pending=0;r.scan_chan_list_req=0u;assert(gw_terminal_queue_chan_list_full(&r)==0);
     assert(!r.scan_pending && r.scan_chan_list_req==1u);
     r.scan_pending=1;assert(gw_terminal_queue_chan_list_full(&r)==2);
     r.scan_pending=0;r.scan_chan_list_req=0u;
     assert(!f.lock.locked);
-    // BSS snapshot handles empty, hidden, non-printable and >16 entries without holding lock or overflowing.
+    // BSS snapshot handles empty, hidden, non-printable and >32 entries without holding lock or overflowing.
     gw_log_bss_snapshot(&r,"empty");assert(!f.lock.locked);
-    r.wmi.bss_count=20;r.wmi.scan_id=0xa005;
-    for(unsigned i=0;i<20;i++) {
+    r.wmi.bss_count=36;r.wmi.scan_id=0xa005;
+    for(unsigned i=0;i<36;i++) {
         auto &b=r.wmi.bss[i];
         b.frequency=(uint16_t)(i%2?5180:2412);b.rssi=(int16_t)(-40-(int)i);b.noise=-127;b.beacon=100;b.capability=0x11;
         b.bssid[0]=2;b.bssid[5]=(uint8_t)i;
@@ -681,18 +695,30 @@ static void terminal_scan_and_bss() {
     assert(r.post_rx_trace_lines==3u && traceSleeps==3u);
     for(unsigned i=0;i<80;i++)gc_trace(&r,(i%7u)+1u,2u,i,i+1u,388u);
     assert(r.post_rx_trace_lines==64u && traceSleeps==64u);
-    // Dedicated 0x7001 step trace respects post_rx_trace_active and caps at 96 lines
-    // without consuming the shared 64-line post_rx_trace_lines budget.
+    // Dedicated 0x7001 step trace: normal mode logs only compact HDR lines capped at 12;
+    // diagnostic modes (hdr_only/cap500) keep full breadcrumbs capped at 96;
+    // neither consumes the shared 64-line post_rx_trace_lines budget.
     uint8_t sample16[16]={0x80,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x02,0x11,0x22,0x33,0x44,0x55};
-    r.post_rx_trace_active=0;r.wmi_7001_trace_lines=0;traceSleeps=0;
+    r.post_rx_trace_active=0;r.wmi_7001_trace_lines=0;traceSleeps=0;r.wmi.rx_7001_mode=GWW_7001_NORMAL;
     gw_wmi_7001_trace(&r,GWW_7001_STEP_HDR,44u,32u,388u,0u,-64,5220u,NULL,0u);
     assert(!r.wmi_7001_trace_lines && !traceSleeps);
     r.post_rx_trace_active=1;
-    gw_wmi_7001_trace(&r,GWW_7001_STEP_HDR,44u,32u,388u,0u,-64,5220u,NULL,0u);
+    // Normal mode skips non-HDR breadcrumbs and caps compact HDR lines at 12.
+    gw_wmi_7001_trace(&r,GWW_7001_STEP_TLV44_OK,508u,68u,0u,0u,0,0u,NULL,0u);
     gw_wmi_7001_trace(&r,GWW_7001_STEP_FRAME16,0u,0u,0u,0u,0,0u,sample16,16u);
-    assert(r.wmi_7001_trace_lines==2u && traceSleeps==2u && r.post_rx_trace_lines==64u);
-    for(unsigned i=0;i<120;i++)gw_wmi_7001_trace(&r,GWW_7001_STEP_TLV44_OK,508u,68u,0u,0u,0,0u,NULL,0u);
-    assert(r.wmi_7001_trace_lines==96u && traceSleeps==96u && r.post_rx_trace_lines==64u);
+    assert(!r.wmi_7001_trace_lines && !traceSleeps && r.post_rx_trace_lines==64u);
+    for(unsigned i=0;i<20;i++)gw_wmi_7001_trace(&r,GWW_7001_STEP_HDR,44u,32u,388u,0u,-64,5220u,NULL,0u);
+    assert(r.wmi_7001_trace_lines==12u && traceSleeps==12u && r.post_rx_trace_lines==64u);
+    // Diagnostic modes preserve full breadcrumbs up to 96 lines.
+    for(unsigned mode:{(unsigned)GWW_7001_HDR_ONLY,(unsigned)GWW_7001_CAP500}) {
+        r.wmi.rx_7001_mode=mode;r.wmi_7001_trace_lines=0;traceSleeps=0;
+        gw_wmi_7001_trace(&r,GWW_7001_STEP_HDR,44u,32u,388u,0u,-64,5220u,NULL,0u);
+        gw_wmi_7001_trace(&r,GWW_7001_STEP_FRAME16,0u,0u,0u,0u,0,0u,sample16,16u);
+        assert(r.wmi_7001_trace_lines==2u && traceSleeps==2u && r.post_rx_trace_lines==64u);
+        for(unsigned i=0;i<120;i++)gw_wmi_7001_trace(&r,GWW_7001_STEP_TLV44_OK,508u,68u,0u,0u,0,0u,NULL,0u);
+        assert(r.wmi_7001_trace_lines==96u && traceSleeps==96u && r.post_rx_trace_lines==64u);
+    }
+    r.wmi.rx_7001_mode=GWW_7001_NORMAL;
     r.post_rx_trace_active=0;r.post_rx_step_trace_active=0;
 }
 

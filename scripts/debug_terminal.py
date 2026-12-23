@@ -17,7 +17,7 @@ from ios16_screen import ScreenWire, ScreenStore, ScreenViewer, ScreenControl
 
 DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'info', 'uptime', 'memory', 'ps', 'bootargs', 'display', 'usb', 'ufs', 'shell',
-                   'wifi.start','wifi.status','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.bss','reboot.fastboot','reboot.status',
+                   'wifi.start','wifi.status','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','wifi.bss','reboot.fastboot','reboot.status',
                    'haptics.status',
                    'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.cdev.enable','bt.cdev.status','bt.cdev.disable','bt.stop',
                    'gpu.status','gpu.observe',
@@ -28,7 +28,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'audio.status','audio.map','audio.amp.probe','audio.adsp.status','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.preflight','audio.start','audio.stop','audio.test',
                    'modem.status','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.status','modem.mpss.start','modem.mpss.stop',
                    'gpu.hfi.pin','gpu.hfi.status','gpu.hfi.query','gpu.hfi.poll','gpu.hfi.log',
-                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uabi_smoke','gpu.a750.blit','gpu.a750.compute','gpu.a750.draw3d','gpu.a750.tex','gpu.a750.present','gpu.a750.present.clear','gpu.a750.uc_smoke','gpu.cmddb','gpu.stack','gpu.share',
+                   'gpu.gmu.load','gpu.gmu.start','gpu.gmu.status','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uabi_smoke','gpu.a750.blit','gpu.a750.compute','gpu.a750.draw3d','gpu.a750.tex','gpu.a750.present','gpu.a750.present.clear','gpu.a750.uc_smoke','gpu.a750.uc_compute','gpu.cmddb','gpu.stack','gpu.share',
                    'usb.ncm.status','usb.ncm.txtest','usb.ncm.ping','usb.ncm.ipv4','usb.ncm.renotify',
                    'screen.start','screen.stop','screen.snapshot',
                    'input.status','input.release','input.keepalive')
@@ -53,7 +53,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   info uptime memory ps bootargs display usb ufs features
   help / ping / status / replay / sample (GUI sampler)
   wifi.status / wifi.start   inspect/release an opted-in pre-DMA wait
-  wifi.scan / wifi.scan_passive / wifi.scan_5g_hdr_only / wifi.scan_5g_cap500 / wifi.bss  opt-in WCN7850 live OTA scan & cached BSS dump (giulia_debug=1)
+  wifi.scan / wifi.scan_passive / wifi.scan_5g_hdr_only / wifi.scan_5g_cap500 / wifi.scan_5g_all / wifi.scan_dual / wifi.bss  opt-in WCN7850 live OTA scan & cached BSS dump (giulia_debug=1)
   gpu.status              retained GPU preparation/last-observation state
   gpu.observe             queue gated read-only power/SMMU observation
   gpu.hfi.pin             retain diagnostic DMA buffers until reboot (mode 3)
@@ -427,7 +427,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uc_smoke','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uc_smoke','gpu.a750.uc_compute','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

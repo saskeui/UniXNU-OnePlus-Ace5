@@ -206,7 +206,7 @@ public:
     bool smmuActive=false,gmuActive=false,hardwareReady=false;
     IOLock *liveLock=nullptr;
     int gmuCommand(unsigned){return 1;} /* IOKit + SID5 prerequisites absent */
-    std::atomic<unsigned> cmdDbCalls{0},gmuProbeCalls{0},a750StartCalls{0},a750RingCalls{0},a750Ib1Calls{0},a750OnlineCalls{0},a750OfflineCalls{0},a750BlitCalls{0},a750UabiSmokeCalls{0},a750ComputeCalls{0},a750Draw3dCalls{0},a750TexCalls{0},a750PresentCalls{0},a750PresentClearCalls{0},a750UcSmokeCalls{0};
+    std::atomic<unsigned> cmdDbCalls{0},gmuProbeCalls{0},a750StartCalls{0},a750RingCalls{0},a750Ib1Calls{0},a750OnlineCalls{0},a750OfflineCalls{0},a750BlitCalls{0},a750UabiSmokeCalls{0},a750ComputeCalls{0},a750Draw3dCalls{0},a750TexCalls{0},a750PresentCalls{0},a750PresentClearCalls{0},a750UcSmokeCalls{0},a750UcComputeCalls{0};
     int cmdDbCommand(){++cmdDbCalls;return 0;}
     int gmuProbeCommand(){++gmuProbeCalls;return 0;}
     int a750StartCommand(){++a750StartCalls;return 0;}
@@ -222,6 +222,7 @@ public:
     int a750PresentCommand(){++a750PresentCalls;return 0;}
     int a750PresentClearCommand(){++a750PresentClearCalls;return 0;}
     int a750UcSmokeCommand(){++a750UcSmokeCalls;return 0;}
+    int a750UcComputeCommand(){++a750UcComputeCalls;return 0;}
     int a750OfflineLocked(bool){return 0;}
     void a750WatchdogTick(){}
     void reportStatus();void closeTerminal(unsigned);void stop(IOService *);
@@ -272,7 +273,8 @@ int main() {
     assert(giulia_gpu_terminal("gpu.a750.present")==1);
     assert(giulia_gpu_terminal("gpu.a750.present.clear")==1);
     assert(giulia_gpu_terminal("gpu.a750.uc_smoke")==1);
-    until([&]{return first.cmdDbCalls.load()==1 && first.gmuProbeCalls.load()==1 && first.a750StartCalls.load()==1 && first.a750RingCalls.load()==1 && first.a750Ib1Calls.load()==1 && first.a750OnlineCalls.load()==1 && first.a750OfflineCalls.load()==1 && first.a750BlitCalls.load()==1 && first.a750UabiSmokeCalls.load()==1 && first.a750ComputeCalls.load()==1 && first.a750Draw3dCalls.load()==1 && first.a750TexCalls.load()==1 && first.a750PresentCalls.load()==1 && first.a750PresentClearCalls.load()==1 && first.a750UcSmokeCalls.load()==1;});
+    assert(giulia_gpu_terminal("gpu.a750.uc_compute")==1);
+    until([&]{return first.cmdDbCalls.load()==1 && first.gmuProbeCalls.load()==1 && first.a750StartCalls.load()==1 && first.a750RingCalls.load()==1 && first.a750Ib1Calls.load()==1 && first.a750OnlineCalls.load()==1 && first.a750OfflineCalls.load()==1 && first.a750BlitCalls.load()==1 && first.a750UabiSmokeCalls.load()==1 && first.a750ComputeCalls.load()==1 && first.a750Draw3dCalls.load()==1 && first.a750TexCalls.load()==1 && first.a750PresentCalls.load()==1 && first.a750PresentClearCalls.load()==1 && first.a750UcSmokeCalls.load()==1 && first.a750UcComputeCalls.load()==1;});
     assert(!first.entered); /* G3 commands stay isolated from observe/HFI. */
     assert(giulia_gpu_terminal("gpu.observe")==1);
     until([&]{return first.entered.load();});

@@ -153,7 +153,7 @@ static bool gw_lock_try(IOLock *lock,unsigned timeout_ms) {
     return false;
 }
 static __attribute__((noinline)) int gw_terminal_queue_scan_band(giulia_wifi_runtime *r,unsigned active,unsigned band) {
-    if(!r || !r->lock || active>1 || band>9u)return 1;
+    if(!r || !r->lock || active>1 || band>11u)return 1;
     int result=1;
     if(!gw_lock_try(r->lock,200u))return 3;
     if(r->ready && r->powered && r->network_available && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
@@ -187,6 +187,15 @@ static __attribute__((noinline)) int gw_terminal_queue_scan_band(giulia_wifi_run
                 r->scan_request.frequency_count=1u;
                 r->scan_request.frequencies[0]=5180u;
                 r->scan_chan_list_req=1u;
+            } else if(band==10u) {
+                static const uint16_t freqs_5g[9]={5180u,5200u,5220u,5240u,5745u,5765u,5785u,5805u,5825u};
+                r->scan_request.frequency_count=9u;
+                for(unsigned i=0;i<9u;i++)r->scan_request.frequencies[i]=freqs_5g[i];
+                r->scan_chan_list_req=1u;
+            } else if(band==11u) {
+                r->scan_request.frequency_count=(unsigned)GWW_SCAN_CHANNELS;
+                for(unsigned i=0;i<GWW_SCAN_CHANNELS;i++)r->scan_request.frequencies[i]=gww_scan_frequencies[i];
+                r->scan_chan_list_req=1u;
             } else {
                 r->scan_chan_list_req=1u;
             }
@@ -213,10 +222,11 @@ static __attribute__((noinline)) int gw_terminal_queue_scan(giulia_wifi_runtime 
 }
 static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r,const char *source) {
     if(!r || !r->lock)return;
+    enum { max_show=32u };
     struct {
         uint8_t bssid[6];char ssid[33];uint8_t ssid_len;
         uint16_t frequency,beacon,capability;int16_t rssi,noise;
-    } snap[16];
+    } snap[max_show];
     struct gww_scan_ev_log ev_log[GWW_SCAN_EV_LOG_MAX];
     unsigned ev_log_count=0;
     unsigned count=0,copied=0,scan_status=0,scan_ev=0,last_ev=0,last_rsn=0,ev_mis=0;
@@ -227,7 +237,7 @@ static __attribute__((noinline)) void gw_log_bss_snapshot(giulia_wifi_runtime *r
         return;
     }
     count=r->wmi.bss_count;if(count>GWW_BSS_MAX)count=GWW_BSS_MAX;
-    copied=count>16u?16u:count;
+    copied=count>max_show?max_show:count;
     scan_id=r->wmi.scan_id;scan_status=r->wmi.scan_status;
     scan_ev=r->wmi.scan_events;last_ev=r->wmi.last_scan_event;last_rsn=r->wmi.last_scan_reason;ev_mis=r->wmi.scan_event_mismatches;
     ev_log_count=r->wmi.scan_ev_log_count>GWW_SCAN_EV_LOG_MAX?GWW_SCAN_EV_LOG_MAX:r->wmi.scan_ev_log_count;
@@ -269,7 +279,8 @@ extern "C" int giulia_wifi_terminal(const char *command) {
        strcmp(command,"wifi.scan_5g_uni1") && strcmp(command,"wifi.scan_5g_uni3") &&
        strcmp(command,"wifi.scan_5g_ch5180") && strcmp(command,"wifi.scan_5g_uni1_11a") &&
        strcmp(command,"wifi.scan_5g_uni3_11a") && strcmp(command,"wifi.scan_5g_hdr_only") &&
-       strcmp(command,"wifi.scan_5g_cap500") && strcmp(command,"wifi.chan_list_full") &&
+       strcmp(command,"wifi.scan_5g_cap500") && strcmp(command,"wifi.scan_5g_all") &&
+       strcmp(command,"wifi.scan_dual") && strcmp(command,"wifi.chan_list_full") &&
        strcmp(command,"wifi.bss"))return 0;
     int enabled=0;PE_parse_boot_argn("giulia_debug",&enabled,sizeof(enabled));
     if(enabled!=1){IOLog("GIULIA WIFI: terminal control requires giulia_debug=1\n");return 1;}
@@ -328,6 +339,8 @@ extern "C" int giulia_wifi_terminal(const char *command) {
             {"wifi.scan_5g_uni3_11a",0u,7u,"5g-uni3-11a"},
             {"wifi.scan_5g_hdr_only",0u,8u,"5g-hdr-only"},
             {"wifi.scan_5g_cap500",0u,9u,"5g-cap500"},
+            {"wifi.scan_5g_all",0u,10u,"5g-all"},
+            {"wifi.scan_dual",0u,11u,"dual"},
         };
         int handled=0;
         for(unsigned i=0;i<sizeof(scan_cmds)/sizeof(scan_cmds[0]);i++) {
@@ -804,7 +817,11 @@ static void gw_wmi_event_trace(void *v,unsigned event,size_t len) {
 }
 static void gw_wmi_7001_trace(void *v,unsigned step,unsigned a,unsigned b,unsigned c,unsigned d,int e,unsigned f,const uint8_t *hex,unsigned hex_len) {
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
-    if(!r || !r->post_rx_trace_active || r->wmi_7001_trace_lines>=96u)return;
+    if(!r || !r->post_rx_trace_active)return;
+    unsigned diag_mode=(r->wmi.rx_7001_mode!=GWW_7001_NORMAL)?1u:0u;
+    unsigned cap=diag_mode?96u:12u;
+    if(r->wmi_7001_trace_lines>=cap)return;
+    if(!diag_mode && step!=GWW_7001_STEP_HDR)return;
     r->wmi_7001_trace_lines++;
     if(step==GWW_7001_STEP_HDR) {
         IOLog("GIULIA 7001: hdr chan=%u snr=%u len=%u st=0x%x rssi=%d freq=%u\n",a,b,c,d,e,f);
