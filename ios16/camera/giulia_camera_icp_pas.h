@@ -92,6 +92,25 @@ extern "C" {
 #define GICP_ACE5_UBWC_FETCH_CFG        UINT32_C(0x0000707b)
 #define GICP_ACE5_UBWC_WRITE_CFG        UINT32_C(0x000161ef)
 
+/* Ace 5 DT `msm_cam_smmu_icp` (apps_smmu@15000000) & HFI IOVA layout
+ * (runtime.dts:33267-33355, camera-kernel fw_inc/hfi_reg.h). */
+#define GICP_SMMU_SID_ICP               UINT32_C(0x1820)
+#define GICP_IOVA_FW_UNCACHED_BASE      UINT32_C(0xc0300000)
+#define GICP_IOVA_FW_UNCACHED_BYTES     UINT32_C(0x00400000)
+#define GICP_IOVA_QTBL                  UINT32_C(0xc0300000)
+#define GICP_IOVA_CMD_Q                 UINT32_C(0xc0302000)
+#define GICP_IOVA_MSG_Q                 UINT32_C(0xc0305000)
+#define GICP_IOVA_DBG_Q                 UINT32_C(0xc0308000)
+#define GICP_IOVA_SFR                   UINT32_C(0xc0322000)
+#define GICP_HFI_SLAB_BYTES             UINT32_C(0x00024000) /* 144 KiB: qtbl+cmd+msg+dbg(100K)+sfr */
+#define GICP_IOVA_SEC_HEAP              UINT32_C(0xc0400000)
+#define GICP_HFI_STOCK_DBG_Q_BYTES      UINT32_C(102400)     /* ICP_DBG_Q_SIZE_IN_BYTES (25*4K) */
+#define GICP_HFI_STOCK_SEC_HEAP_BYTES   UINT32_C(0x00100000) /* ICP_SEC_HEAP_SIZE_IN_BYTES (1 MiB) */
+#define GICP_IOVA_SHMEM_BASE            UINT32_C(0xc0700000)
+#define GICP_IOVA_SHMEM_BYTES           UINT32_C(0x38e00000)
+#define GICP_IOVA_IO_BASE               UINT32_C(0xf9500000)
+#define GICP_IOVA_IO_BYTES              UINT32_C(0x06a00000)
+
 /* Pack container constants (GCFWPK1). */
 #define GICP_PAGE_BYTES                 UINT32_C(4096)
 #define GICP_MAX_COPY_CHUNK_BYTES       UINT32_C(0x00200000) /* 2 MiB */
@@ -135,7 +154,12 @@ static const uint8_t gicp_stock_pack_sha256[32] = {
 #define GICP_SCM_INFO_ONE_VAL           UINT32_C(1)
 
 /* ICP v2.1 CSR register offsets relative to 0x0ac01000
- * (cam_icp_v2_reg.h, cam_icp_v2_dev.c, fw_inc/hfi_reg.h). */
+ * (cam_icp_v2_reg.h, cam_icp_v2_dev.c, fw_inc/hfi_reg.h).
+ * Note: on SM8650 (`qcom,cam-icp_v2_1`), `0x0ac01000` is `icp_csr` (NOT `icp_sys`
+ * which is TZ-protected); `icp-version = 0x201` is a DT property, and `0x000` /
+ * `0x00c` read 0x0 on live v2.1 silicon. Live firmware handshake uses `GP[1..20]`
+ * (`0x24..0x70`), `OB_IRQ_*` (`0x200..0x210`), `HOST2ICPINT` (`0x300`), and
+ * `PFAULT_INFO` (`0x400`). */
 #define GICP_REG_HW_VERSION             UINT32_C(0x000)
 #define GICP_REG_SYS_STATUS             UINT32_C(0x00c)
 #define GICP_GP_BASE                    UINT32_C(0x020)
@@ -618,12 +642,22 @@ static inline void gicp_wr64(uint8_t *p, uint64_t v)
     gicp_wr32(p + 4, (uint32_t)(v >> 32u));
 }
 
+static inline uint32_t gicp_dma_load32(const volatile uint32_t *p)
+{
+    return *p;
+}
+
+static inline void gicp_dma_store32(volatile uint32_t *p, uint32_t v)
+{
+    *p = v;
+}
+
 static inline void gicp_memzero(void *dst, size_t n)
 {
-    uint8_t *p;
+    volatile uint8_t *p;
     size_t i;
 
-    p = (uint8_t *)dst;
+    p = (volatile uint8_t *)dst;
     for (i = 0u; i < n; ++i) {
         p[i] = 0u;
     }
@@ -631,12 +665,12 @@ static inline void gicp_memzero(void *dst, size_t n)
 
 static inline void gicp_memcpy(void *dst, const void *src, size_t n)
 {
-    uint8_t *d;
-    const uint8_t *s;
+    volatile uint8_t *d;
+    const volatile uint8_t *s;
     size_t i;
 
-    d = (uint8_t *)dst;
-    s = (const uint8_t *)src;
+    d = (volatile uint8_t *)dst;
+    s = (const volatile uint8_t *)src;
     for (i = 0u; i < n; ++i) {
         d[i] = s[i];
     }
@@ -1865,11 +1899,7 @@ static inline int gicp_hfi_boot_handshake(const struct gicp_ops *ops,
     ops->mmio_write32(ops->cookie, GICP_REG_DEV_REGION_IOVA, ring->dev_region_iova);
     ops->mmio_write32(ops->cookie, GICP_REG_DEV_REGION_SIZE, ring->dev_region_bytes);
 
-    /* Enable ICP->Host and Watchdog Bite interrupts (cam_icp_v2_irq_enable). */
-    ops->mmio_write32(ops->cookie, GICP_REG_OB_IRQ_MASK,
-                      GICP_IRQ_WDT_BITE_WS0 | GICP_IRQ_ICP2HOSTINT);
-
-    /* Trigger firmware HFI init handshake. */
+    /* Trigger firmware HFI init handshake first (matches Ace 5 hfi.c cam_hfi_init). */
     ops->mmio_write32(ops->cookie, GICP_REG_HOST_ICP_INIT_REQ, GICP_INIT_REQ_SET);
 
     resp = GICP_INIT_RESP_RESET;
@@ -1891,6 +1921,9 @@ static inline int gicp_hfi_boot_handshake(const struct gicp_ops *ops,
     }
 
     st->fw_version = ops->mmio_read32(ops->cookie, GICP_REG_FW_VERSION);
+    /* Enable ICP->Host and Watchdog Bite interrupts after init response (cam_icp_v2_irq_enable). */
+    ops->mmio_write32(ops->cookie, GICP_REG_OB_IRQ_MASK,
+                      GICP_IRQ_WDT_BITE_WS0 | GICP_IRQ_ICP2HOSTINT);
     st->hfi_ready = 1u;
     st->phase = GICP_PHASE_HFI_BOOTED;
     return GICP_OK;
@@ -1933,8 +1966,8 @@ static inline int gicp_hfi_write_cmd(const struct gicp_ops *ops,
     if (q_words != (q_bytes >> 2u)) {
         return GICP_ERR_HFI_QUEUE;
     }
-    rd_idx = q->qhdr_read_idx;
-    wr_idx = q->qhdr_write_idx;
+    rd_idx = gicp_dma_load32(&q->qhdr_read_idx);
+    wr_idx = gicp_dma_load32(&q->qhdr_write_idx);
     if (rd_idx >= q_words || wr_idx >= q_words) {
         return GICP_ERR_HFI_QUEUE;
     }
@@ -1964,7 +1997,7 @@ static inline int gicp_hfi_write_cmd(const struct gicp_ops *ops,
     }
     ++st->cache_clean_calls;
 
-    q->qhdr_write_idx = new_wr_idx;
+    gicp_dma_store32(&q->qhdr_write_idx, new_wr_idx);
     rc = ops->cache_clean(ops->cookie, ring->qtbl_phys, ring->qtbl_va,
                           (size_t)GICP_HFI_QTBL_PAGE_BYTES);
     if (rc != 0) {
@@ -2015,8 +2048,8 @@ static inline int gicp_hfi_read_msg(const struct gicp_ops *ops,
         return GICP_ERR_HFI_QUEUE;
     }
 
-    rd_idx = q->qhdr_read_idx;
-    wr_idx = q->qhdr_write_idx;
+    rd_idx = gicp_dma_load32(&q->qhdr_read_idx);
+    wr_idx = gicp_dma_load32(&q->qhdr_write_idx);
     if (rd_idx >= q_words || wr_idx >= q_words || rd_idx == wr_idx) {
         return GICP_ERR_HFI_QUEUE;
     }
@@ -2043,7 +2076,7 @@ static inline int gicp_hfi_read_msg(const struct gicp_ops *ops,
         new_rd_idx -= q_words;
     }
 
-    q->qhdr_read_idx = new_rd_idx;
+    gicp_dma_store32(&q->qhdr_read_idx, new_rd_idx);
     rc = ops->cache_clean(ops->cookie, ring->qtbl_phys, ring->qtbl_va,
                           (size_t)GICP_HFI_QTBL_PAGE_BYTES);
     if (rc != 0) {

@@ -183,7 +183,10 @@
 #define GMSP_CAMCC_CCI2_CBCR           0x1321cu /* cam_cc_cci_2_clk         */
 #define GMSP_CAMCC_CPAS_AHB_CBCR       0x13220u /* cam_cc_cpas_ahb_clk      */
 #define GMSP_CAMCC_CPAS_FAST_AHB_CBCR  0x1322cu /* cam_cc_cpas_fast_ahb_clk */
+#define GMSP_CAMCC_CAMNOC_RT_CMD_RCGR  0x1325cu /* cam_cc_camnoc_axi_rt_clk_src */
+#define GMSP_CAMCC_CAMNOC_RT_CFG_RCGR  0x13260u /* cam_cc_camnoc_axi_rt_clk_src */
 #define GMSP_CAMCC_CAMNOC_RT_CBCR      0x13274u /* cam_cc_camnoc_axi_rt_clk */
+#define GMSP_CAMCC_CAMNOC_NRT_CBCR     0x13284u /* cam_cc_camnoc_axi_nrt_clk */
 #define GMSP_CAMCC_TITAN_TOP_GDSCR     0x132bcu /* 0x0adf32bc               */
 #define GMSP_CAMCC_CORE_AHB_CBCR       0x132d0u /* cam_cc_core_ahb_clk      */
 
@@ -1611,9 +1614,15 @@ struct gmsp_cam_power_lease {
     uint32_t orig_fast_cfg;
     uint32_t orig_icp_cmd;
     uint32_t orig_icp_cfg;
+    uint32_t orig_camnoc_cmd;
+    uint32_t orig_camnoc_cfg;
+    uint32_t orig_camnoc_rt;
+    uint32_t orig_camnoc_nrt;
+    uint32_t orig_cpas_fast_ahb;
     uint32_t titan_gdscr_on;
     uint32_t icp_ahb_on;
     uint32_t icp_clk_on;
+    uint32_t camnoc_nrt_on;
     uint32_t writes_gcc;
     uint32_t writes_camcc;
     uint8_t active;
@@ -1625,10 +1634,14 @@ struct gmsp_cam_power_lease {
     uint8_t changed_slow_rcg;
     uint8_t changed_fast_rcg;
     uint8_t changed_icp_rcg;
+    uint8_t changed_camnoc_rcg;
     uint8_t voted_cpas_ahb;
+    uint8_t voted_cpas_fast_ahb;
     uint8_t voted_core_ahb;
     uint8_t voted_icp_ahb;
     uint8_t voted_icp_clk;
+    uint8_t voted_camnoc_rt;
+    uint8_t voted_camnoc_nrt;
     uint8_t restore_failed;
     uint8_t _pad[2];
 };
@@ -3657,6 +3670,35 @@ static inline void gmsp_cam_power_release(const struct gmsp_live_io *io,
         }
         lease->voted_icp_clk = 0u;
     }
+    if (lease->voted_camnoc_nrt) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_NRT_CBCR,
+                lease->orig_camnoc_nrt, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_camnoc_nrt = 0u;
+    }
+    if (lease->voted_camnoc_rt) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_RT_CBCR,
+                lease->orig_camnoc_rt, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_camnoc_rt = 0u;
+    }
+    if (lease->changed_camnoc_rcg) {
+        if (gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_RT_CMD_RCGR,
+                GMSP_CAMCC_CAMNOC_RT_CFG_RCGR, lease->orig_camnoc_cmd, lease->orig_camnoc_cfg,
+                &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->changed_camnoc_rcg = 0u;
+    }
+    if (lease->voted_cpas_fast_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_FAST_AHB_CBCR,
+                lease->orig_cpas_fast_ahb, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_cpas_fast_ahb = 0u;
+    }
     if (lease->voted_icp_ahb) {
         if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR,
                 lease->orig_icp_ahb, &lease->writes_camcc) != GMSP_OK) {
@@ -3943,6 +3985,69 @@ static inline int gmsp_cam_power_acquire(const struct gmsp_live_io *io,
     }
     (void)gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, &lease->icp_clk_on);
     lease->active = 1u;
+    return GMSP_OK;
+}
+
+/* Optional SM8650 CAMNOC AXI (RT + NRT) + CPAS_FAST_AHB clock enable for live
+ * Camera ICP v2.1 HFI DMA across apps_smmu@15000000 (SID 0x1820). Released
+ * automatically by gmsp_cam_power_release(). */
+static inline int gmsp_cam_noc_acquire(const struct gmsp_live_io *io,
+    struct gmsp_cam_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+    int rc;
+
+    if (!io || !io->read32 || !io->write32 || !lease || !lease->active) {
+        return GMSP_E_ARG;
+    }
+    if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_FAST_AHB_CBCR, &lease->orig_cpas_fast_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_RT_CBCR, &lease->orig_camnoc_rt) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_NRT_CBCR, &lease->orig_camnoc_nrt) != GMSP_OK) {
+        return GMSP_E_IO;
+    }
+    if (!gmsp_cbcr_is_on(lease->orig_cpas_fast_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_FAST_AHB_CBCR,
+                lease->orig_cpas_fast_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        lease->voted_cpas_fast_ahb = 1u;
+    }
+    rc = gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+        GMSP_CAMCC_CAMNOC_RT_CMD_RCGR, GMSP_CAMCC_CAMNOC_RT_CFG_RCGR,
+        &lease->orig_camnoc_cmd, &lease->orig_camnoc_cfg,
+        &lease->changed_camnoc_rcg, &lease->writes_camcc);
+    if (rc != GMSP_OK) {
+        return rc;
+    }
+    if (!gmsp_cbcr_is_on(lease->orig_camnoc_rt)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_RT_CBCR,
+                lease->orig_camnoc_rt | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        lease->voted_camnoc_rt = 1u;
+    }
+    if (!gmsp_cbcr_is_on(lease->orig_camnoc_nrt)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_NRT_CBCR,
+                lease->orig_camnoc_nrt | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        lease->voted_camnoc_nrt = 1u;
+    }
+    cur_val = lease->orig_camnoc_nrt;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_NRT_CBCR, &cur_val) != GMSP_OK) {
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    lease->camnoc_nrt_on = cur_val;
+    if (!gmsp_cbcr_is_on(cur_val)) {
+        return GMSP_E_CLOCK_OFF;
+    }
     return GMSP_OK;
 }
 

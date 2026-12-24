@@ -350,6 +350,7 @@ extern "C" {
 #define GIVP_HFI_PROP_LUMA_CHROMA_BD    UINT32_C(0x0300010f)
 #define GIVP_HFI_PROP_CODED_FRAMES      UINT32_C(0x03000120)
 #define GIVP_HFI_PROP_CABAC_SESSION     UINT32_C(0x03000121)
+#define GIVP_HFI_PROP_BUF_HOST_MAX_CNT  UINT32_C(0x03000123)
 #define GIVP_HFI_PROP_BUF_FW_MIN_OUT    UINT32_C(0x03000124)
 #define GIVP_HFI_PROP_PIC_ORDER_CNT     UINT32_C(0x03000128)
 #define GIVP_HFI_PROP_SIG_COLOR_INFO    UINT32_C(0x03000155)
@@ -359,6 +360,16 @@ extern "C" {
 #define GIVP_HFI_PROP_NO_OUTPUT         UINT32_C(0x0300016a)
 #define GIVP_HFI_PROP_OPB_ENABLE        UINT32_C(0x03000184)
 #define GIVP_HFI_PROP_COMV_BUF_COUNT    UINT32_C(0x03000193)
+
+/* Upstream iris_platform_common.h / iris_hfi_gen2.c SM8650 decoder defaults. */
+#define GIVP_HFI_BIT_DEPTH_8            UINT32_C(0x00080008) /* (8 << 16) | 8 */
+#define GIVP_HFI_FRAME_MBS_ONLY_FLAG    UINT32_C(0x00000001)
+#define GIVP_HFI_STAGE_1                UINT32_C(1)
+#define GIVP_HFI_STAGE_2                UINT32_C(2)
+#define GIVP_HFI_DEFAULT_HOST_MAX_CNT   UINT32_C(64)
+#define GIVP_HFI_H264_PROFILE_HIGH      UINT32_C(4)  /* V4L2_MPEG_VIDEO_H264_PROFILE_HIGH */
+#define GIVP_HFI_H264_LEVEL_6_1         UINT32_C(18) /* V4L2_MPEG_VIDEO_H264_LEVEL_6_1 */
+#define GIVP_HFI_COLOR_INFO_UNSPEC      UINT32_C(0x14000003) /* matrix=3(RES) | vidfmt=5<<26 */
 
 #define GIVP_HFI_SESSION_ERROR_BEGIN    UINT32_C(0x04000000)
 #define GIVP_HFI_ERR_UNKNOWN_SESSION    UINT32_C(0x04000001)
@@ -5664,7 +5675,36 @@ static inline int givp_dec_send_out_cfg_and_psc(const struct givp_ops *ops,
         ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
     }
 
-    /* 4. SUBSCRIBE_MODE(PROPERTY: PICTURE_TYPE, CABAC_SESSION) on HFI_PORT_RAW. */
+    /* 4. Re-assert STAGE and PIPE on HFI_PORT_NONE (upstream iris_process_streamon_output). */
+    {
+        uint32_t work_stage = (dec_w < UINT32_C(1280) && dec_h < UINT32_C(720))
+            ? GIVP_HFI_STAGE_1 : GIVP_HFI_STAGE_2;
+        uint32_t work_pipe = GIVP_HFI_NUM_VPP_PIPES_SM8650;
+
+        pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+            tx_buf, (uint32_t)sizeof(tx_buf),
+            ring->next_header_id++, ring->next_packet_id++,
+            cfg->session_id, GIVP_HFI_PORT_NONE,
+            GIVP_HFI_PROP_STAGE, GIVP_HFI_PAYLOAD_U32, work_stage);
+        if (pkt_bytes == 0u
+            || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
+            return GIVP_ERR_HFI_SESS_PROPS;
+        }
+        ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+
+        pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+            tx_buf, (uint32_t)sizeof(tx_buf),
+            ring->next_header_id++, ring->next_packet_id++,
+            cfg->session_id, GIVP_HFI_PORT_NONE,
+            GIVP_HFI_PROP_PIPE, GIVP_HFI_PAYLOAD_U32, work_pipe);
+        if (pkt_bytes == 0u
+            || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
+            return GIVP_ERR_HFI_SESS_PROPS;
+        }
+        ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+    }
+
+    /* 5. SUBSCRIBE_MODE(PROPERTY: PICTURE_TYPE, CABAC_SESSION) on HFI_PORT_RAW. */
     {
         static const uint32_t k_out_props[2] = {
             GIVP_HFI_PROP_PICTURE_TYPE,
@@ -5690,6 +5730,122 @@ static inline int givp_dec_send_out_cfg_and_psc(const struct givp_ops *ops,
         }
         res->out_sub_prop_rc = (uint32_t)rc;
         givp_sess_emit_rc(log_fn, log_cookie, "step=dec_out_sub_prop_done", (uint32_t)rc);
+    }
+    return GIVP_OK;
+}
+
+/* Upstream iris_vdec_streamon_input() -> iris_set_properties(OUTPUT_MPLANE) exact
+ * 13-property sequence for SM8650 Iris v3.3 H.264 decoder:
+ *   9x sm8550_vdec_input_config_params_default on HFI_PORT_BITSTREAM
+ *   + BUFFER_HOST_MAX_COUNT (64, BITSTREAM)
+ *   + STAGE (STAGE_1 < 720p else STAGE_2, PORT_NONE)
+ *   + PIPE (num_vpp_pipe=4, PORT_NONE)
+ *   + DEC_START_FROM_RAP_FRAME (1, BITSTREAM).
+ * Does NOT send PORT_RAW properties before HFI_CMD_START(BITSTREAM). */
+static inline int givp_dec_send_input_props(const struct givp_ops *ops,
+                                            struct givp_hfi_ring *ring,
+                                            struct givp_state *st,
+                                            const struct givp_hfi_decode_cfg *cfg)
+{
+    uint8_t tx_buf[128];
+    uint8_t crop_pay[8];
+    uint32_t align_w;
+    uint32_t align_h;
+    uint32_t packed_res;
+    uint32_t min_out;
+    uint32_t work_stage;
+    uint32_t hdr_sz;
+    uint32_t step;
+    uint32_t pkt_bytes;
+    uint32_t i;
+    int rc;
+
+    struct prop_u32_item {
+        uint32_t prop;
+        uint32_t port;
+        uint32_t pay_type;
+        uint32_t value;
+    };
+
+    align_w = givp_align_up_u32(cfg->width, 16u);
+    align_h = givp_align_up_u32(cfg->height, 16u);
+    packed_res = ((align_w & UINT32_C(0xffff)) << 16u) | (align_h & UINT32_C(0xffff));
+    min_out = (cfg->comv_count != 0u) ? cfg->comv_count : GIVP_HFI_DEC_DEFAULT_MIN_OUT;
+    work_stage = (align_w < UINT32_C(1280) && align_h < UINT32_C(720))
+        ? GIVP_HFI_STAGE_1 : GIVP_HFI_STAGE_2;
+
+    st->pas_step = GIVP_STEP_HFI_SESS_PROPS;
+
+    /* 1. HFI_PROP_BITSTREAM_RESOLUTION (PORT_BITSTREAM, PAYLOAD_U32) */
+    pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+        tx_buf, (uint32_t)sizeof(tx_buf),
+        ring->next_header_id++, ring->next_packet_id++,
+        cfg->session_id, GIVP_HFI_PORT_BITSTREAM,
+        GIVP_HFI_PROP_BITSTREAM_RES, GIVP_HFI_PAYLOAD_U32, packed_res);
+    if (pkt_bytes == 0u) {
+        return GIVP_ERR_HFI_SESS_PROPS;
+    }
+    rc = givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st);
+    if (rc != GIVP_OK) {
+        return rc;
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+
+    /* 2. HFI_PROP_CROP_OFFSETS (PORT_BITSTREAM, PAYLOAD_64_PACKED, {0, 0}) */
+    hdr_sz = (uint32_t)sizeof(struct givp_hfi_header);
+    givp_memzero(tx_buf, (size_t)hdr_sz);
+    givp_wr32(crop_pay + 0, 0u);
+    givp_wr32(crop_pay + 4, 0u);
+    step = givp_hfi_append_pkt_bytes(
+        tx_buf, (uint32_t)sizeof(tx_buf), hdr_sz,
+        GIVP_HFI_PROP_CROP_OFFSETS, GIVP_HFI_HOST_FLAGS_NONE,
+        GIVP_HFI_PAYLOAD_64_PACKED, GIVP_HFI_PORT_BITSTREAM,
+        ring->next_packet_id++, crop_pay, 8u);
+    if (step == 0u) {
+        return GIVP_ERR_HFI_SESS_PROPS;
+    }
+    pkt_bytes = hdr_sz + step;
+    givp_wr32(tx_buf + 0, pkt_bytes);
+    givp_wr32(tx_buf + 4, cfg->session_id);
+    givp_wr32(tx_buf + 8, ring->next_header_id++);
+    givp_wr32(tx_buf + 28, 1u);
+    rc = givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st);
+    if (rc != GIVP_OK) {
+        return rc;
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+
+    /* 3..13: remaining 7 input config params + 4 decoder fw_caps (.set). */
+    {
+        const struct prop_u32_item items[11] = {
+            { GIVP_HFI_PROP_LUMA_CHROMA_BD,  GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_BIT_DEPTH_8 },
+            { GIVP_HFI_PROP_CODED_FRAMES,    GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_FRAME_MBS_ONLY_FLAG },
+            { GIVP_HFI_PROP_BUF_FW_MIN_OUT,  GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       min_out },
+            { GIVP_HFI_PROP_PIC_ORDER_CNT,   GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       0u },
+            { GIVP_HFI_PROP_PROFILE,         GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32_ENUM,  GIVP_HFI_H264_PROFILE_HIGH },
+            { GIVP_HFI_PROP_LEVEL,           GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32_ENUM,  GIVP_HFI_H264_LEVEL_6_1 },
+            { GIVP_HFI_PROP_SIG_COLOR_INFO,  GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_32_PACKED, GIVP_HFI_COLOR_INFO_UNSPEC },
+            { GIVP_HFI_PROP_BUF_HOST_MAX_CNT,GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_DEFAULT_HOST_MAX_CNT },
+            { GIVP_HFI_PROP_STAGE,           GIVP_HFI_PORT_NONE,      GIVP_HFI_PAYLOAD_U32,       work_stage },
+            { GIVP_HFI_PROP_PIPE,            GIVP_HFI_PORT_NONE,      GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_NUM_VPP_PIPES_SM8650 },
+            { GIVP_HFI_PROP_DEC_RAP_START,   GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       1u }
+        };
+
+        for (i = 0u; i < 11u; ++i) {
+            pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+                tx_buf, (uint32_t)sizeof(tx_buf),
+                ring->next_header_id++, ring->next_packet_id++,
+                cfg->session_id, items[i].port,
+                items[i].prop, items[i].pay_type, items[i].value);
+            if (pkt_bytes == 0u) {
+                return GIVP_ERR_HFI_SESS_PROPS;
+            }
+            rc = givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st);
+            if (rc != GIVP_OK) {
+                return rc;
+            }
+            ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+        }
     }
     return GIVP_OK;
 }
@@ -5818,8 +5974,7 @@ static inline int givp_hfi_decode_h264_probe(const struct givp_ops *ops,
     }
 
     if (overall_rc == GIVP_OK) {
-        rc = givp_hfi_session_set_h264_props(ops, ring, st, cfg.session_id,
-                                             cfg.width, cfg.height, cfg.color_format);
+        rc = givp_dec_send_input_props(ops, ring, st, &cfg);
         res->props_rc = (uint32_t)rc;
         givp_sess_emit_rc(log_fn, log_cookie, "step=dec_props_done", (uint32_t)rc);
         if (rc != GIVP_OK) {
