@@ -260,6 +260,23 @@ def emit_xcode26_iorpc_patch(profile: Path):
     (profile / '0095-giulia-xcode26-iorpc.patch').write_text(patch_text, encoding='utf-8', newline='\n')
 
 
+def emit_xcode26_headerpad_patch(profile: Path):
+    """Expand Mach-O headerpad from 0x152 to 0x400 (1024 B) so Xcode 26 ld-prime leaves room for 4+ firmware segments."""
+    patch_text = (
+        "--- a/makedefs/MakeInc.def\n"
+        "+++ b/makedefs/MakeInc.def\n"
+        "@@ -638,6 +638,6 @@ LDFLAGS_KERNEL_GEN = \\\n"
+        " \t-Wl,-new_linker \\\n"
+        " \t-Wl,-pagezero_size,0x0 \\\n"
+        " \t-Wl,-version_load_command \\\n"
+        " \t-Wl,-function_starts \\\n"
+        "-\t-Wl,-headerpad,152\n"
+        "+\t-Wl,-headerpad,400\n"
+        " \n"
+    )
+    (profile / '0096-giulia-xcode26-headerpad.patch').write_text(patch_text, encoding='utf-8', newline='\n')
+
+
 def emit_sandbox_ext_patch(profile: Path, repo: Path):
     """Emit 0094-giulia-sandbox-ext.patch when 0050-sweet-sandbox-policy.patch is present."""
     if not (profile / '0050-sweet-sandbox-policy.patch').is_file():
@@ -911,6 +928,7 @@ def main():
     emit_battery_patch(a.out, Path(__file__).resolve().parents[1])
     emit_sandbox_ext_patch(a.out, Path(__file__).resolve().parents[1])
     emit_xcode26_iorpc_patch(a.out)
+    emit_xcode26_headerpad_patch(a.out)
     (a.out/'capture-debug.ps1').write_text(capture)
     for name in ('debug-terminal.cmd', 'debug_terminal.py', 'ios16_screen.py', 'ios16_screen_viewer.html', 'terminal-requirements.txt'):
         shutil.copyfile(Path(__file__).resolve().parents[1]/'scripts'/name, a.out/name)
