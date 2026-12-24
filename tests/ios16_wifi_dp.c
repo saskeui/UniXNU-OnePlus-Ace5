@@ -767,8 +767,55 @@ static void encapsulation(void) {
     assert(value(HAL_TCL_DATA_CMD_INFO2_DATA_LEN,gwq_u32(d+AT(hal_tcl_data_cmd,info2)))==sizeof(frame));
     assert(!memcmp(f->ram+(gwq_u32(d)-f->io.dma),frame,sizeof(frame)));destroy(f);
 }
+static void drop_and_htt_diagnostics(void) {
+    struct fixture *f=make();start(f,1);
+    assert(f->s.htt_peer_map_cnt==1u && f->s.htt_peer_unmap_cnt==0u && f->s.last_htt_t2h_msg==0x1eu);
+    assert(!f->s.rx_drop_msdu && !f->s.rx_drop_desc && !f->s.rx_drop_peer && !f->s.rx_drop_unauth && !f->s.rx_drop_crypto);
+    /* 1. MSDU flags/length drop */
+    unsigned slot=device_rx(f,0,0,1,0);
+    struct gwd_ring *reo=&f->s.ring[GWD_REO];
+    unsigned prev_head=(gwq_u32(f->ram+reo->remote)/reo->entry+reo->count-1)%reo->count;
+    gwq_w32(f->ram+reo->desc+prev_head*sizeof(struct hal_reo_dest_ring)+AT(hal_reo_dest_ring,rx_msdu_info.info0),
+        RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU|field(RX_MSDU_DESC_INFO0_MSDU_LENGTH,60));
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_msdu==1u && f->s.rx_dropped==1u);
+    /* 2. HAL descriptor tag/error/decap drop */
+    slot=device_rx(f,0,0,1,RX_MSDU_END_INFO13_FCS_ERR);
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_desc==1u && f->s.rx_dropped==2u);
+    slot=device_rx(f,0,0,1,0);
+    gwq_w32(f->ram+GWD_RX_BUFFERS+slot*GWD_BUFFER+AT(hal_rx_desc_wcn7850,msdu_end.info11),field(RX_MSDU_END_INFO11_DECAP_FORMAT,1));
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_desc==2u && f->s.rx_dropped==3u);
+    /* 3. Peer ID and BSSID mismatch drops */
+    slot=device_rx(f,0,0,1,0);
+    gwq_w16(f->ram+GWD_RX_BUFFERS+slot*GWD_BUFFER+AT(hal_rx_desc_wcn7850,mpdu_start.sw_peer_id),8);
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_peer==1u && f->s.rx_dropped==4u);
+    slot=device_rx(f,0,0,1,0);
+    f->ram[GWD_RX_BUFFERS+slot*GWD_BUFFER+AT(hal_rx_desc_wcn7850,mpdu_start.addr2)]^=0x10;
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_peer==2u && f->s.rx_dropped==5u);
+    /* 4. Unauth non-EAPOL drop */
+    device_rx(f,0,0,0,0);
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_unauth==1u && f->s.rx_dropped==6u);
+    /* 5. Crypto drops (unencrypted non-EAPOL when encrypted, PN replay, bad cipher) */
+    assert(!gwd_key_ready(&f->s,0,1,5) && !gwd_key_ready(&f->s,1,0,10) && !gwd_authorize(&f->s,1));
+    device_rx(f,0,0,0,0);
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_crypto==1u && f->s.rx_dropped==7u);
+    device_rx(f,1,5,0,0);
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_crypto==2u && f->s.rx_dropped==8u);
+    slot=device_rx(f,1,6,0,0);
+    gwq_w32(f->ram+GWD_RX_BUFFERS+slot*GWD_BUFFER+AT(hal_rx_desc_wcn7850,mpdu_start.info2),field(RX_MPDU_START_INFO2_ENC_TYPE,4));
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_crypto==3u && f->s.rx_dropped==9u);
+    /* 6. HTT unknown T2H message and peer unmap counters */
+    uint8_t other[4];gwq_w32(other,0x2cu|(7u<<16));
+    assert(!gwd_receive_htt(&f->s,&f->io,7,other,sizeof(other)));
+    assert(f->s.last_htt_t2h_msg==0x2cu && f->s.htt_peer_map_cnt==1u && f->s.htt_peer_unmap_cnt==0u);
+    device_unmap(f);
+    assert(f->s.last_htt_t2h_msg==4u && f->s.htt_peer_map_cnt==1u && f->s.htt_peer_unmap_cnt==1u);
+    /* 7. Valid frame after peer unmap counts as rx_drop_peer */
+    device_rx(f,0,0,1,0);
+    assert(!gwd_poll(&f->s,&f->io,64) && f->s.rx_drop_peer==3u && f->s.rx_dropped==10u);
+    destroy(f);
+}
 int main(void) {
-    normal();observed_rates();observed_rate_lifetime();firmware_completions();open_mcbc();security();group_keys();failures();lifetime();queue_banks();reclaim_failures();reclaim_visibility();error_recycling();reclaim_lifecycle();registers();encapsulation();
+    normal();observed_rates();observed_rate_lifetime();firmware_completions();open_mcbc();security();group_keys();failures();lifetime();queue_banks();reclaim_failures();reclaim_visibility();error_recycling();reclaim_lifecycle();registers();encapsulation();drop_and_htt_diagnostics();
     printf("Wi-Fi DP: %u initialization/failure cases, upstream layout/HAL/rate oracle, observed TX/RX rates, 2000 TCL/WBM + RXDMA/REO recycles, 300 REO invalidate/flush/reconnect cycles, FW TX ownership, MCBC, error-link recycling, native EAPOL, controlled port and per-GTK/TID CCMP replay checks passed\n",checks);
     return 0;
 }

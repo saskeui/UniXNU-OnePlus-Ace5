@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../ios16/audio/giulia_audio_transport.h"
+#include "../ios16/audio/giulia_audio_ssc_probe.h"
 
 struct fixture {
     uint32_t desc[8];uint8_t tx[16384],rx[16384];
@@ -366,11 +367,181 @@ static void test_spf_cancel_ext_hdr_and_diagnostics(void)
     peer_data(&f,9,ext,32u,0u);drain(&f);
     assert(f.t.spf_ready==1u&&f.t.spf_status==1u&&f.t.spf_pending==0u&&f.t.rx_data_cmds==2u);
 }
+struct ipcrtr_test_ctx {
+    struct gssc_discovery_state disc;
+    unsigned rx_calls;
+    unsigned resume_needed;
+    uint32_t last_resume_node;
+    uint32_t last_resume_port;
+    size_t last_len;
+    uint8_t last_pkt[GAT_IPCRTR_PACKET_MAX];
+};
+static void ipcrtr_test_cb(void *ctx,const uint8_t *b,size_t n)
+{
+    struct ipcrtr_test_ctx *ic=(struct ipcrtr_test_ctx *)ctx;
+    struct gssc_qrtr_hdr h;
+    assert(ic&&b&&n&&n<=GAT_IPCRTR_PACKET_MAX);
+    ic->rx_calls++;
+    ic->last_len=n;
+    memcpy(ic->last_pkt,b,n);
+    int r=gssc_feed_qrtr_packet(&ic->disc,b,n,&h);
+    if(r==1) {
+        ic->resume_needed++;
+        ic->last_resume_node=h.src_node;
+        ic->last_resume_port=h.src_port;
+    }
+}
+static void ipcrtr_peer_data(struct fixture *f,unsigned cid,unsigned cmd,const uint8_t *b,size_t n,uint32_t left)
+{
+    uint8_t buf[GAT_IPCRTR_PACKET_MAX+8u];
+    assert(n<=GAT_IPCRTR_PACKET_MAX);
+    gat_put32(buf,(uint32_t)n);gat_put32(buf+4,left);
+    memcpy(buf+8,b,n);
+    peer(f,cmd,cid,f->t.ipcrtr_liid,buf,n+8u);
+}
+static size_t ipcrtr_build_new_server(uint8_t *out,size_t cap,uint32_t svc,uint32_t inst,
+                                      uint32_t node,uint32_t port,uint32_t confirm_rx)
+{
+    struct gssc_qrtr_hdr h;
+    assert(cap>=GSSC_QRTR_HDR_BYTES+GSSC_QRTR_CTRL_BYTES);
+    h.version=GSSC_QRTR_VERSION_1;h.type=GSSC_QRTR_TYPE_NEW_SERVER;
+    h.src_node=node;h.src_port=GSSC_QRTR_PORT_CTRL;h.confirm_rx=confirm_rx;
+    h.size=GSSC_QRTR_CTRL_BYTES;h.dst_node=GSSC_QRTR_NODE_LOCAL;h.dst_port=GSSC_QRTR_PORT_CTRL;
+    gssc_encode_qrtr_hdr(out,cap,&h);
+    memset(out+GSSC_QRTR_HDR_BYTES,0,GSSC_QRTR_CTRL_BYTES);
+    gssc_wr32(out+GSSC_QRTR_HDR_BYTES+0u,GSSC_QRTR_TYPE_NEW_SERVER);
+    gssc_wr32(out+GSSC_QRTR_HDR_BYTES+4u,svc);
+    gssc_wr32(out+GSSC_QRTR_HDR_BYTES+8u,inst);
+    gssc_wr32(out+GSSC_QRTR_HDR_BYTES+12u,node);
+    gssc_wr32(out+GSSC_QRTR_HDR_BYTES+16u,port);
+    return GSSC_QRTR_HDR_BYTES+GSSC_QRTR_CTRL_BYTES;
+}
+static void test_ipcrtr_dual_channel(void)
+{
+    struct fixture f;
+    struct ipcrtr_test_ctx ic;
+    uint8_t spf_rsp[28],pkt[256],batch[20u*8u];
+
+    /* 1. Disabled by default: remote OPEN("IPCRTR") records pending_rcid with ZERO TX frames. */
+    connected(&f);
+    uint32_t tx_before=f.desc[1];
+    peer(&f,2,2,7u,(const uint8_t *)"IPCRTR",7u);
+    drain(&f);
+    assert(f.desc[1]==tx_before);
+    assert(f.t.ipcrtr_enable==0u&&f.t.ipcrtr_pending_open==1u&&f.t.ipcrtr_pending_rcid==2u);
+    assert(f.t.ipcrtr_remote_open==0u&&f.t.ipcrtr_open_sent==0u&&!gat_ipcrtr_ready(&f.t));
+    assert(gat_ipcrtr_send(&f.t,(const uint8_t *)"x",1u)==GAT_WAIT);
+
+    /* adsp_apps continues untouched while IPCRTR is dormant. */
+    remote_intent(&f,300u);
+    assert(gat_spf_query(&f.t,600u)==GAT_OK);
+    response(spf_rsp,600u,1u);peer_data(&f,9,spf_rsp,28u,0u);drain(&f);
+    assert(f.t.spf_ready==1u&&f.packets==1u);
+
+    /* 2. Enable IPCRTR later: emits OPEN_ACK(pending_rcid=2) and OPEN(lcid=2, "IPCRTR"). */
+    memset(&ic,0,sizeof(ic));
+    assert(gat_ipcrtr_enable(&f.t)==GAT_OK);
+    gat_ipcrtr_set_callback(&f.t,ipcrtr_test_cb,&ic);
+    uint32_t tx_open_at=f.desc[1];
+    drain(&f);
+    assert(f.t.ipcrtr_remote_open==1u&&f.t.ipcrtr_rcid==2u&&f.t.ipcrtr_pending_open==0u);
+    assert(f.t.ipcrtr_open_sent==1u&&f.t.ipcrtr_open_ack==0u&&!gat_ipcrtr_ready(&f.t));
+    /* Verify wire bytes: OPEN_ACK(cid=2) followed by OPEN(lcid=2, "IPCRTR"). */
+    assert(gat_le16(f.tx+tx_open_at)==4u&&gat_le16(f.tx+tx_open_at+2u)==2u);
+    assert(gat_le16(f.tx+tx_open_at+8u)==2u&&gat_le16(f.tx+tx_open_at+10u)==2u);
+    assert(gat_le32(f.tx+tx_open_at+12u)==7u&&memcmp(f.tx+tx_open_at+16u,"IPCRTR",7u)==0);
+
+    /* 3. Peer sends OPEN_ACK(lcid=2) -> ready & advertises 2048 B local RX intent (liid=2). */
+    uint32_t tx_adv_at=f.desc[1];
+    peer(&f,4,2,0u,0,0);
+    drain(&f);
+    assert(gat_ipcrtr_ready(&f.t)==1&&f.t.ipcrtr_local_intent==1u&&f.t.ipcrtr_liid==2u);
+    assert(gat_le16(f.tx+tx_adv_at)==5u&&gat_le16(f.tx+tx_adv_at+2u)==2u);
+    assert(gat_le32(f.tx+tx_adv_at+4u)==1u&&gat_le32(f.tx+tx_adv_at+8u)==GAT_IPCRTR_PACKET_MAX);
+    assert(gat_le32(f.tx+tx_adv_at+12u)==2u);
+
+    /* 4. Sending QRTR HELLO before remote intent triggers RX_INTENT_REQ(lcid=2). */
+    size_t hlen=gssc_build_qrtr_hello(pkt,sizeof(pkt));
+    assert(hlen==GSSC_QRTR_HDR_BYTES+GSSC_QRTR_CTRL_BYTES);
+    assert(gat_ipcrtr_send(&f.t,pkt,hlen)==GAT_WAIT&&f.t.ipcrtr_intent_requested==1u);
+
+    /* 5. Peer advertises 20 intents on IPCRTR (>16 capacity): gracefully capped at 16 without error! */
+    for(unsigned i=0;i<20u;i++) {
+        gat_put32(batch+i*8u,i<10u?512u:2048u);
+        gat_put32(batch+i*8u+4u,700u+i);
+    }
+    peer(&f,5,2,20u,batch,sizeof(batch));
+    drain(&f);
+    assert(f.t.error==0&&gat_ipcrtr_remote_intents(&f.t)==GAT_IPCRTR_INTENTS_MAX);
+    assert(f.t.ipcrtr_intent_requested==0u);
+
+    /* Now HELLO sends on a 512 B best-fit intent (id in [700..709]). */
+    uint32_t tx_hello_at=f.desc[1];
+    assert(gat_ipcrtr_send(&f.t,pkt,hlen)==GAT_OK&&f.t.ipcrtr_tx_packets==1u);
+    assert(gat_le16(f.tx+tx_hello_at)==9u&&gat_le16(f.tx+tx_hello_at+2u)==2u);
+    uint32_t hello_iid=gat_le32(f.tx+tx_hello_at+4u);
+    assert(hello_iid>=700u&&hello_iid<710u);
+    assert(gat_le32(f.tx+tx_hello_at+8u)==(uint32_t)hlen);
+    /* Remote frees intent via RX_DONE_W_REUSE (cmd=14). */
+    peer(&f,14,2,hello_iid,0,0);drain(&f);
+    assert(gat_ipcrtr_remote_intents(&f.t)==GAT_IPCRTR_INTENTS_MAX);
+
+    /* 6. Receive fragmented NEW_SERVER (SNS_CLIENT_SVC=0x190 with confirm_rx=1) interleaved with adsp_apps! */
+    size_t ns_len=ipcrtr_build_new_server(pkt,sizeof(pkt),GSSC_QMI_SVC_SNS_CLIENT,1u,5u,42u,1u);
+    ipcrtr_peer_data(&f,2,9,pkt,20u,(uint32_t)(ns_len-20u));
+    drain(&f);
+    assert(ic.rx_calls==0u&&f.t.ipcrtr_packet_bytes==20u);
+
+    /* Interleaved adsp_apps SPF roundtrip while IPCRTR fragment is mid-reassembly! */
+    remote_intent(&f,301u);
+    gat_spf_cancel(&f.t);
+    assert(gat_spf_query(&f.t,601u)==GAT_OK);
+    response(spf_rsp,601u,1u);peer_data(&f,9,spf_rsp,28u,0u);drain(&f);
+    assert(f.t.spf_ready==1u&&f.packets==2u&&ic.rx_calls==0u);
+
+    /* Complete IPCRTR fragment -> callback invoked, liid advances 2->3, new intent re-advertised. */
+    ipcrtr_peer_data(&f,2,12,pkt+20u,ns_len-20u,0u);
+    drain(&f);
+    assert(ic.rx_calls==1u&&f.packets==2u&&f.t.ipcrtr_rx_packets==1u);
+    assert(f.t.ipcrtr_liid==3u&&f.t.ipcrtr_local_intent==1u);
+    assert(ic.disc.sns_found==1u&&ic.disc.sns_node==5u&&ic.disc.sns_port==42u);
+    assert(ic.resume_needed==1u&&ic.last_resume_node==5u&&ic.last_resume_port==GSSC_QRTR_PORT_CTRL);
+
+    /* Send RESUME_TX and SNS_SUID_REQ("accel") over IPCRTR. */
+    size_t rlen=gssc_build_qrtr_resume_tx(pkt,sizeof(pkt),ic.last_resume_node,ic.last_resume_port);
+    assert(rlen==GSSC_QRTR_HDR_BYTES+GSSC_QRTR_CTRL_BYTES);
+    assert(gat_ipcrtr_send(&f.t,pkt,rlen)==GAT_OK);
+    size_t slen=gssc_build_suid_req_packet(pkt,sizeof(pkt),ic.disc.sns_node,ic.disc.sns_port,1u,"accel");
+    assert(slen>GSSC_QRTR_HDR_BYTES&&slen<256u);
+    assert(gat_ipcrtr_send(&f.t,pkt,slen)==GAT_OK);
+    assert(gat_ipcrtr_send(&f.t,pkt,GAT_IPCRTR_PACKET_MAX+1u)==GAT_INVALID);
+
+    /* 7. Remote CLOSE on IPCRTR closes only IPCRTR; adsp_apps remains healthy and ready! */
+    peer(&f,3,2,0u,0,0);
+    drain(&f);
+    assert(!gat_ipcrtr_ready(&f.t)&&f.t.ipcrtr_remote_open==0u);
+    assert(gat_channel_ready(&f.t)&&f.t.error==0);
+
+    /* 8. Remote OPEN("IPCRTR") arriving AFTER gat_ipcrtr_enable works directly too. */
+    connected(&f);
+    assert(gat_ipcrtr_enable(&f.t)==GAT_OK);
+    drain(&f);
+    assert(f.t.ipcrtr_open_sent==1u&&f.t.ipcrtr_remote_open==0u);
+    peer(&f,2,5,7u,(const uint8_t *)"IPCRTR",7u);
+    peer(&f,4,2,0u,0,0);
+    drain(&f);
+    assert(gat_ipcrtr_ready(&f.t)&&f.t.ipcrtr_rcid==5u&&f.t.ipcrtr_local_intent==1u);
+    /* Wrong liid on IPCRTR RX fails with GAT_PROTOCOL. */
+    uint8_t bad[16];gat_put32(bad,4u);gat_put32(bad+4u,0u);gat_put32(bad+8u,0x12345678u);
+    peer(&f,9,5,999u,bad,12u);
+    assert(gat_poll(&f.t,8)==GAT_PROTOCOL);
+}
 int main(void)
 {
     test_protocol();test_wire_bounds();test_smem();test_smp2p();
     test_global_partition();test_fresh_ready();test_output_lengths_and_priority();
     test_spf_errors();test_bounded_malformed_frames();test_notification_faults();
     test_large_intent_burst_and_best_fit();test_spf_cancel_ext_hdr_and_diagnostics();
+    test_ipcrtr_dual_channel();
     puts("audio transport: SMEM, SMP2P, GLINK and token-correlated SPF tests passed");return 0;
 }

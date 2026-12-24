@@ -63,6 +63,8 @@ struct gwd_state {
     uint8_t key_valid[5];uint64_t pn[5][17];
     struct gwd_rate_sample tx_rate,rx_rate;
     unsigned fail_code,fail_stage;uint32_t fail_reg,fail_val;
+    uint32_t rx_drop_msdu,rx_drop_desc,rx_drop_peer,rx_drop_unauth,rx_drop_crypto;
+    uint32_t htt_peer_map_cnt,htt_peer_unmap_cnt,last_htt_t2h_msg;
     struct gwd_ring ring[GWD_RINGS];struct gwd_saved saved[160];
 };
 static inline int gwd_fail_at(struct gwd_state *s,unsigned e,uint32_t reg,uint32_t val) {
@@ -226,6 +228,7 @@ static inline int gwd_select_peer(struct gwd_state *s,unsigned vdev,unsigned pma
 static inline int gwd_receive_htt(struct gwd_state *s,const struct gwd_io *io,unsigned endpoint,const void *v,size_t n) {
     const uint8_t *p=(const uint8_t *)v;if(!s || !io || !p || n<4 || endpoint!=s->endpoint)return GWD_ARGUMENT;
     uint32_t word=gwq_u32(p);unsigned type=word&255;
+    s->last_htt_t2h_msg=type;
     if(type==0) {
         if(((word>>16)&255)!=3)return gwd_fail(s,GWD_FIRMWARE);s->version=word;return 0;
     }
@@ -236,11 +239,13 @@ static inline int gwd_receive_htt(struct gwd_state *s,const struct gwd_io *io,un
         if(s->peer_mapped && s->peer_id!=peer)return gwd_fail(s,GWD_FIRMWARE);
         s->peer_id=peer;s->peer_mapped=1;s->ast_index=type==0x1e?gwq_u16(p+10):type==0x2b?peer:0;
         s->ast_hash=type==0x1e?gwq_u16(p+12):0;
+        s->htt_peer_map_cnt++;
         if(io->peer)io->peer(io->context,vdev,mac,peer,1);return 0;
     }
     if(type==4 || type==0x1f) {
         if(s->peer_mapped && s->peer_id==word>>16) {
             s->peer_mapped=s->peer_selected=s->authorized=0;
+            s->htt_peer_unmap_cnt++;
             gwd_rate_reset(s);
             gwd_zero(s->key_valid,sizeof(s->key_valid));gwd_zero(s->pn,sizeof(s->pn));
             if(io->peer)io->peer(io->context,s->vdev,s->bssid,s->peer_id,0);
@@ -350,20 +355,20 @@ static inline int gwd_send(struct gwd_state *s,const struct gwd_io *io,const voi
 }
 static inline int gwd_rx_frame(struct gwd_state *s,const struct gwd_io *io,unsigned slot,const uint8_t *desc) {
     uint32_t msdu=gwq_u32(desc+16);unsigned length=(msdu>>3)&0x3fff;
-    if((msdu&7)!=3 || (msdu&(1u<<17)) || length<14 || length>1518)return 0;
+    if((msdu&7)!=3 || (msdu&(1u<<17)) || length<14 || length>1518){s->rx_drop_msdu++;return 0;}
     size_t offset=GWD_RX_BUFFERS+slot*GWD_BUFFER;io->sync(io->context,offset,GWD_BUFFER,0);
     const uint8_t *p=io->memory+offset;unsigned pad=(gwq_u16(p+50)>>10)&3;
     unsigned reported=gwq_u32(p+80)&0x3fff,decap=(gwq_u32(p+84)>>8)&3;
     uint32_t errors=gwq_u32(p+128),done=gwq_u32(p+132),mpdu=gwq_u32(p+196);
     if(((gwq_u32(p)>>1)&0x1ff)!=197 || ((gwq_u32(p+144)>>1)&0x1ff)!=194 ||
        !(done&0x80000000) || (errors&0xfcc31380u) || decap!=2 || reported!=length ||
-       length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad || !s->peer_mapped ||
-       (mpdu&9)!=9 || (mpdu&0x7c00) || /* valid FC/ADDR2, no fragments */
-       gwq_u16(p+194)!=s->peer_id || !gwd_same(p+218,s->bssid))return 0;
+       length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad ||
+       (mpdu&9)!=9 || (mpdu&0x7c00)){s->rx_drop_desc++;return 0;} /* valid FC/ADDR2, no fragments */
+    if(!s->peer_mapped || gwq_u16(p+194)!=s->peer_id || !gwd_same(p+218,s->bssid)){s->rx_drop_peer++;return 0;}
     const uint8_t *frame=p+GWD_RX_DESC_BYTES+pad;
     const volatile uint8_t *vf=(const volatile uint8_t *)frame;
     int eapol=vf[12]==0x88 && vf[13]==0x8e;
-    if(!s->authorized && !eapol)return 0;
+    if(!s->authorized && !eapol){s->rx_drop_unauth++;return 0;}
     if(s->encrypted && (mpdu&(1u<<18))) {
         /* WCN7850 hal.c reconstructs the IV as 0x20 | (KEY_ID << 6):
          * descriptor KEY_ID already contains the GTK index in its low bits.
@@ -373,9 +378,9 @@ static inline int gwd_rx_frame(struct gwd_state *s,const struct gwd_io *io,unsig
         if(!(mpdu&(1u<<7)))tid=16;
         uint64_t pn=(uint64_t)gwq_u32(p+164)|((uint64_t)(gwq_u32(p+168)&0xffff)<<32);
         if(!(mpdu&(1u<<9)) || ((gwq_u32(p+180)>>2)&15)!=6 || ((done>>10)&7) ||
-           !s->key_valid[key] || pn<=s->pn[key][tid])return 0;
+           !s->key_valid[key] || pn<=s->pn[key][tid]){s->rx_drop_crypto++;return 0;}
         s->pn[key][tid]=pn;
-    } else if(s->encrypted && !eapol)return 0;
+    } else if(s->encrypted && !eapol){s->rx_drop_crypto++;return 0;}
     uint32_t rate=gwq_u32(p+96); /* WCN7850 MSDU_END.info12, not PPDU timestamp */
     if(io->receive(io->context,frame,length))return 0;
     gwd_rate_observe(&s->rx_rate,io,rate,(rate>>8)&15,(rate>>14)&15,(rate>>18)&7);

@@ -27,6 +27,12 @@
 #ifndef UINT32_C
 #define UINT32_C(x) x##U
 #endif
+#ifndef UINT16_C
+#define UINT16_C(x) (x)
+#endif
+#ifndef UINT8_C
+#define UINT8_C(x) (x)
+#endif
 #ifndef UINT64_MAX
 #define UINT64_MAX (~(uint64_t)0)
 #endif
@@ -36,6 +42,7 @@
 #include "giulia_audio_platform.h"
 #include "giulia_audio_firmware_pin.h"
 #include "giulia_audio_adsp_pas.h"
+#include "giulia_audio_ssc_probe.h"
 #include "giulia_audio_sia9177.h"
 #include "giulia_audio_smmu.h"
 #include "../common/giulia_sha256.h"
@@ -88,7 +95,8 @@ extern "C" int giulia_audio_runtime_command(const char *command)
         !strcmp(command,"audio.adsp.start")?7u:!strcmp(command,"audio.adsp.stop")?8u:
         !strcmp(command,"audio.adsp.spf")?9u:!strcmp(command,"audio.adsp.tone")?10u:
         !strcmp(command,"audio.adsp.chime")?11u:!strcmp(command,"audio.adsp.bridge")?12u:
-        !strcmp(command,"audio.adsp.bridge_stop")?13u:0u;
+        !strcmp(command,"audio.adsp.bridge_stop")?13u:
+        !strcmp(command,"audio.adsp.sensors")?14u:0u;
     if(!request)return 0;
     int debug=0;PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
     int adspOpt=0;PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
@@ -105,7 +113,7 @@ extern "C" int giulia_audio_runtime_command(const char *command)
             IOLog("GIULIA AUDIO ADSP: command=%s busy=1 writes=0\n",command);
         return 1;
     }
-    if(request>=7u && request<=13u) {
+    if(request>=7u && request<=14u) {
         unsigned expected=0u;
         if(!online || closing || debug!=1 || adspOpt!=1 ||
            !__atomic_compare_exchange_n(&audioRequest,&expected,request,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
@@ -667,6 +675,7 @@ class GiuliaAudio : public IOService {
     void runAdspChime();
     void runAdspBridgeStart();
     void runAdspBridgeStop();
+    void runAdspSensors();
 #if defined(KERNEL)
     bool ensureBridgeRingAllocatedLocked();
     uint32_t bridgeFlagsLocked() const;
@@ -2174,6 +2183,330 @@ void GiuliaAudio::runAdspBridgeStop()
 #endif
 }
 
+#if defined(KERNEL)
+#define GAAP_SENSORS_RESUME_Q     16u
+#define GAAP_SENSORS_DATA_LOG_MAX 8u
+#define GAAP_SENSORS_POLL_MS      2000u
+#define GAAP_SENSORS_SUID_POLL_MS 500u
+
+struct gaap_sensors_data_rec {
+    uint32_t src_node;
+    uint32_t src_port;
+    uint32_t qrtr_size;
+    uint32_t qmi_len;
+    uint32_t w0;
+    uint32_t w1;
+    uint16_t qmi_txn;
+    uint16_t qmi_msg_id;
+    uint8_t qmi_ctrl;
+    uint8_t has_qmi;
+    uint8_t _pad[2];
+};
+
+struct gaap_sensors_ctx {
+    struct gssc_discovery_state disc;
+    uint32_t resume_nodes[GAAP_SENSORS_RESUME_Q];
+    uint32_t resume_ports[GAAP_SENSORS_RESUME_Q];
+    uint32_t resume_head;
+    uint32_t resume_tail;
+    uint32_t resume_sent;
+    uint32_t resume_dropped;
+    uint32_t malformed_pkts;
+    uint32_t data_rec_count;
+    struct gaap_sensors_data_rec data_recs[GAAP_SENSORS_DATA_LOG_MAX];
+};
+
+static void gaap_sensors_on_ipcrtr_packet(void *cookie, const uint8_t *pkt, size_t len)
+{
+    struct gaap_sensors_ctx *sc = (struct gaap_sensors_ctx *)cookie;
+    struct gssc_qrtr_hdr hdr;
+    int rc;
+    if (!sc || !pkt || !len) {
+        return;
+    }
+    gaap_zero(&hdr, sizeof(hdr));
+    rc = gssc_feed_qrtr_packet(&sc->disc, pkt, len, &hdr);
+    if (rc < 0) {
+        sc->malformed_pkts++;
+        return;
+    }
+    if (rc == 1) {
+        uint32_t next = (sc->resume_tail + 1u) % GAAP_SENSORS_RESUME_Q;
+        if (next != sc->resume_head) {
+            sc->resume_nodes[sc->resume_tail] = hdr.src_node;
+            sc->resume_ports[sc->resume_tail] = hdr.src_port;
+            sc->resume_tail = next;
+        } else {
+            sc->resume_dropped++;
+        }
+    }
+    if (hdr.type == GSSC_QRTR_TYPE_DATA && sc->data_rec_count < GAAP_SENSORS_DATA_LOG_MAX) {
+        struct gaap_sensors_data_rec *rec = &sc->data_recs[sc->data_rec_count++];
+        const uint8_t *pay = pkt + GSSC_QRTR_HDR_BYTES;
+        rec->src_node = hdr.src_node;
+        rec->src_port = hdr.src_port;
+        rec->qrtr_size = hdr.size;
+        if (hdr.size >= GSSC_QMI_HDR_BYTES) {
+            rec->has_qmi = 1u;
+            rec->qmi_ctrl = pay[0];
+            rec->qmi_txn = gssc_rd16(pay + 1u);
+            rec->qmi_msg_id = gssc_rd16(pay + 3u);
+            rec->qmi_len = (uint32_t)gssc_rd16(pay + 5u);
+            if (hdr.size >= GSSC_QMI_HDR_BYTES + 4u) {
+                rec->w0 = gssc_rd32(pay + GSSC_QMI_HDR_BYTES);
+            }
+            if (hdr.size >= GSSC_QMI_HDR_BYTES + 8u) {
+                rec->w1 = gssc_rd32(pay + GSSC_QMI_HDR_BYTES + 4u);
+            }
+        }
+    }
+}
+
+static int gaap_sensors_flush_resume_tx(struct gat_transport *t, struct gaap_sensors_ctx *sc)
+{
+    while (sc->resume_head != sc->resume_tail) {
+        uint8_t pkt[GSSC_QRTR_HDR_BYTES + GSSC_QRTR_CTRL_BYTES];
+        size_t plen = gssc_build_qrtr_resume_tx(
+            pkt, sizeof(pkt),
+            sc->resume_nodes[sc->resume_head],
+            sc->resume_ports[sc->resume_head]);
+        if (plen == 0u) {
+            sc->resume_head = (sc->resume_head + 1u) % GAAP_SENSORS_RESUME_Q;
+            continue;
+        }
+        int sr = gat_ipcrtr_send(t, pkt, plen);
+        if (sr == GAT_OK) {
+            sc->resume_head = (sc->resume_head + 1u) % GAAP_SENSORS_RESUME_Q;
+            sc->resume_sent++;
+        } else if (sr == GAT_WAIT) {
+            return GAT_WAIT;
+        } else {
+            return sr;
+        }
+    }
+    return GAT_OK;
+}
+#endif /* KERNEL */
+
+void GiuliaAudio::runAdspSensors()
+{
+    int debug=0,adspOpt=0,mode=0;
+    PE_parse_boot_argn("giulia_debug",&debug,sizeof(debug));
+    PE_parse_boot_argn("giulia_audio_adsp",&adspOpt,sizeof(adspOpt));
+    PE_parse_boot_argn("giulia_audio",&mode,sizeof(mode));
+    if(mode!=1 || debug!=1 || adspOpt!=1) {
+        IOLog("GIULIA AUDIO SENSORS: rejected=gate audio=%d debug=%d opt_in=%d writes=0\n",
+            mode,debug,adspOpt);
+        return;
+    }
+#if defined(KERNEL)
+    if(!adspPas || !adspPas->running || adspPas->quarantined ||
+       !adspPas->smem_mapped || !adspPas->smem_prepared || adspPas->smp2p_fatal) {
+        IOLog("GIULIA AUDIO SENSORS: rejected=adsp-not-running running=%u quar=%u smem=%u fatal=%u\n",
+            (unsigned)(adspPas?adspPas->running:0u),
+            (unsigned)(adspPas?adspPas->quarantined:0u),
+            (unsigned)(adspPas?adspPas->smem_mapped:0u),
+            (unsigned)(adspPas?adspPas->smp2p_fatal:0u));
+        return;
+    }
+    if(adspBridgeActive || adspPas->tone_active) {
+        IOLog("GIULIA AUDIO SENSORS: rejected=audio-stream-active bridge=%u tone=%u\n",
+            (unsigned)adspBridgeActive,(unsigned)adspPas->tone_active);
+        return;
+    }
+    struct gaap_sensors_ctx *sctx=(struct gaap_sensors_ctx *)IOMalloc(sizeof(*sctx));
+    if(!sctx) {
+        IOLog("GIULIA AUDIO SENSORS: rejected=no-memory\n");
+        return;
+    }
+    bzero(sctx,sizeof(*sctx));
+
+    struct gaap_ops ops=adspOps();
+    struct gaap_transport_ctx tctx={&ops,adspPas,NULL};
+    adspPas->transport.ops.packet=gaap_t_packet;
+    adspPas->transport.ctx=&tctx;
+    gat_ipcrtr_set_callback(&adspPas->transport,gaap_sensors_on_ipcrtr_packet,sctx);
+
+    if(!adspPas->transport.rx.fifo) {
+        volatile void *rx_ptr=NULL;
+        size_t rx_bytes=0u;
+        if(gat_smem_get(&adspPas->smem_part,GAT_SMEM_RX,&rx_ptr,&rx_bytes)==GAT_OK &&
+           gat_attach_rx(&adspPas->transport,rx_ptr,rx_bytes)==GAT_OK) {
+            adspPas->glink_rx_attached=1u;
+            adspPas->glink_rx_bytes=(rx_bytes<=(size_t)UINT32_MAX)?(uint32_t)rx_bytes:0u;
+        }
+    }
+
+    int rc=gat_start(&adspPas->transport);
+    if(rc>=0) {
+        rc=gat_ipcrtr_enable(&adspPas->transport);
+    }
+
+    uint8_t helloPkt[GSSC_QRTR_HDR_BYTES + GSSC_QRTR_CTRL_BYTES];
+    size_t helloLen=gssc_build_qrtr_hello(helloPkt,sizeof(helloPkt));
+    bool helloSent=false;
+    uint32_t elapsedMs=0u;
+    uint32_t prevPkts=0u;
+    uint32_t lastRxAt=0u;
+    uint32_t suidSent=0u;
+
+    for(uint32_t ms=0u;ms<GAAP_SENSORS_POLL_MS && rc>=0;ms++) {
+        if(gaap_check_smp2p_fatal(&ops,adspPas)) {
+            rc=GAAP_E_ADSP_FATAL;
+            break;
+        }
+        int pr=gat_poll(&adspPas->transport,64u);
+        if(pr<0) {
+            adspPas->glink_last_err=pr;
+            rc=pr;
+            break;
+        }
+        if(gat_ipcrtr_ready(&adspPas->transport)) {
+            int fr=gaap_sensors_flush_resume_tx(&adspPas->transport,sctx);
+            if(fr<0) {
+                adspPas->glink_last_err=fr;
+                rc=fr;
+                break;
+            }
+            if(!helloSent && helloLen>0u) {
+                int sr=gat_ipcrtr_send(&adspPas->transport,helloPkt,helloLen);
+                if(sr==GAT_OK) {
+                    helloSent=true;
+                    lastRxAt=ms;
+                } else if(sr<0) {
+                    adspPas->glink_last_err=sr;
+                    rc=sr;
+                    break;
+                }
+            }
+        }
+        if(sctx->disc.rx_packets!=prevPkts) {
+            prevPkts=sctx->disc.rx_packets;
+            lastRxAt=ms;
+        }
+        if(helloSent && sctx->disc.service_count>0u &&
+           sctx->resume_head==sctx->resume_tail && ms>=lastRxAt+500u) {
+            elapsedMs=ms+1u;
+            break;
+        }
+        IOSleep(1);
+        elapsedMs=ms+1u;
+    }
+
+    for(uint32_t i=0u;i<sctx->disc.service_count;i++) {
+        const struct gssc_service_entry *e=&sctx->disc.services[i];
+        IOLog("GIULIA AUDIO SENSORS: svc[%u]=0x%x inst=%u node=%u port=%u\n",
+            (unsigned)i,(unsigned)e->service,(unsigned)e->instance,
+            (unsigned)e->node,(unsigned)e->port);
+    }
+
+    if(rc>=0 && sctx->disc.sns_found && gat_ipcrtr_ready(&adspPas->transport)) {
+        static const char *const sensorNames[3]={"accel","gyro","ambient_light"};
+        for(uint32_t si=0u;si<3u && rc>=0;si++) {
+            uint8_t reqPkt[256];
+            size_t reqLen=gssc_build_suid_req_packet(
+                reqPkt,sizeof(reqPkt),
+                sctx->disc.sns_node,sctx->disc.sns_port,
+                (uint16_t)(si+1u),sensorNames[si]);
+            if(reqLen==0u) {
+                continue;
+            }
+            bool sent=false;
+            for(uint32_t w=0u;w<200u;w++) {
+                if(gaap_check_smp2p_fatal(&ops,adspPas)) {
+                    rc=GAAP_E_ADSP_FATAL;
+                    break;
+                }
+                int pr=gat_poll(&adspPas->transport,64u);
+                if(pr<0) {
+                    adspPas->glink_last_err=pr;
+                    rc=pr;
+                    break;
+                }
+                int fr=gaap_sensors_flush_resume_tx(&adspPas->transport,sctx);
+                if(fr<0) {
+                    adspPas->glink_last_err=fr;
+                    rc=fr;
+                    break;
+                }
+                int sr=gat_ipcrtr_send(&adspPas->transport,reqPkt,reqLen);
+                if(sr==GAT_OK) {
+                    sent=true;
+                    suidSent++;
+                    break;
+                }
+                if(sr<0) {
+                    adspPas->glink_last_err=sr;
+                    rc=sr;
+                    break;
+                }
+                IOSleep(1);
+                elapsedMs++;
+            }
+            if(!sent || rc<0) {
+                break;
+            }
+        }
+        uint32_t prevData=sctx->disc.rx_data;
+        uint32_t lastDataAt=0u;
+        for(uint32_t ms=0u;ms<GAAP_SENSORS_SUID_POLL_MS && rc>=0;ms++) {
+            if(gaap_check_smp2p_fatal(&ops,adspPas)) {
+                rc=GAAP_E_ADSP_FATAL;
+                break;
+            }
+            int pr=gat_poll(&adspPas->transport,64u);
+            if(pr<0) {
+                adspPas->glink_last_err=pr;
+                rc=pr;
+                break;
+            }
+            int fr=gaap_sensors_flush_resume_tx(&adspPas->transport,sctx);
+            if(fr<0) {
+                adspPas->glink_last_err=fr;
+                rc=fr;
+                break;
+            }
+            if(sctx->disc.rx_data!=prevData) {
+                prevData=sctx->disc.rx_data;
+                lastDataAt=ms;
+            }
+            if(sctx->disc.rx_data>=6u && sctx->resume_head==sctx->resume_tail &&
+               ms>=lastDataAt+100u) {
+                break;
+            }
+            IOSleep(1);
+            elapsedMs++;
+        }
+    }
+
+    for(uint32_t i=0u;i<sctx->data_rec_count;i++) {
+        const struct gaap_sensors_data_rec *r=&sctx->data_recs[i];
+        IOLog("GIULIA AUDIO SENSORS: data[%u] node=%u port=%u bytes=%u qmi=%u ctrl=0x%x txn=%u msg=0x%x len=%u w0=0x%x w1=0x%x\n",
+            (unsigned)i,(unsigned)r->src_node,(unsigned)r->src_port,
+            (unsigned)r->qrtr_size,(unsigned)r->has_qmi,(unsigned)r->qmi_ctrl,
+            (unsigned)r->qmi_txn,(unsigned)r->qmi_msg_id,(unsigned)r->qmi_len,
+            (unsigned)r->w0,(unsigned)r->w1);
+    }
+    IOLog("GIULIA AUDIO SENSORS: summary rc=%d ready=%u rcid=%u hello=%u rx=%u ctrl=%u data=%u svcs=%u sns=%u(node=%u,port=%u,inst=%u) servreg=%u rfsa=%u suid_sent=%u resume_tx=%u intents=%u ms=%u\n",
+        rc,(unsigned)gat_ipcrtr_ready(&adspPas->transport),
+        (unsigned)adspPas->transport.ipcrtr_rcid,(unsigned)helloSent,
+        (unsigned)sctx->disc.rx_packets,(unsigned)sctx->disc.rx_ctrl,
+        (unsigned)sctx->disc.rx_data,(unsigned)sctx->disc.service_count,
+        (unsigned)sctx->disc.sns_found,(unsigned)sctx->disc.sns_node,
+        (unsigned)sctx->disc.sns_port,(unsigned)sctx->disc.sns_instance,
+        (unsigned)sctx->disc.servreg_found,(unsigned)sctx->disc.rfsa_found,
+        (unsigned)suidSent,(unsigned)sctx->resume_sent,
+        (unsigned)gat_ipcrtr_remote_intents(&adspPas->transport),
+        (unsigned)elapsedMs);
+
+    gat_ipcrtr_set_callback(&adspPas->transport,NULL,NULL);
+    adspPas->transport.ctx=NULL;
+    IOFree(sctx,sizeof(*sctx));
+#else
+    IOLog("GIULIA AUDIO SENSORS: unavailable in host shim writes=0\n");
+#endif
+}
+
 void GiuliaAudio::report()
 {
     const struct ga_platform *p=__atomic_load_n(&audioPlatform,__ATOMIC_ACQUIRE);
@@ -2194,6 +2527,7 @@ void GiuliaAudio::run(unsigned command)
     if(command==11u) {runAdspChime();return;}
     if(command==12u) {runAdspBridgeStart();return;}
     if(command==13u) {runAdspBridgeStop();return;}
+    if(command==14u) {runAdspSensors();return;}
     const struct ga_platform *p=__atomic_load_n(&audioPlatform,__ATOMIC_ACQUIRE);
     if(command<=2u) {
         if(command==2u && p)IOLog("GIULIA AUDIO: boot_prerequisites=%d pcm_provider_ready=%d checks_only=1\n",

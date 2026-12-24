@@ -17,6 +17,10 @@
 #define GAT_PACKET_MAX 4096u
 #define GAT_INTENTS_MAX 256u
 #define GAT_CH_NAMES_BYTES 128u
+#define GAT_IPCRTR_PACKET_MAX 2048u
+#define GAT_IPCRTR_INTENTS_MAX 16u
+#define GAT_IPCRTR_LCID 2u
+#define GAT_IPCRTR_LIID_INIT 2u
 #define GAT_SMEM_DESC 478u
 #define GAT_SMEM_TX 479u
 #define GAT_SMEM_RX 480u
@@ -95,7 +99,8 @@ static inline int gat_smem_get(const struct gat_smem *p,unsigned item,volatile v
     b=p->base;
     /* Allocation offsets are single-copy publications. Byte reads can tear
      * while another processor allocates across a byte boundary. */
-    u=*(const volatile uint32_t *)(b+12);c=*(const volatile uint32_t *)(b+16);
+    u=*(const volatile uint32_t *)(const volatile void *)(b+12);
+    c=*(const volatile uint32_t *)(const volatile void *)(b+16);
     if(u<32||u>c||c>p->bytes)return GAT_INVALID;
     off=32;
     while(off<u) {
@@ -139,7 +144,7 @@ static inline int gat_smem_alloc_locked(struct gat_smem *p,unsigned item,size_t 
     gat_put16(e,0xa5a5);gat_put16(e+2,(uint16_t)item);gat_put32(e+4,(uint32_t)n);
     gat_put16(e+8,(uint16_t)(n-bytes));gat_put16(e+10,0);gat_put32(e+12,0);
     for(size_t i=0;i<n;i++)e[16+i]=0;
-    barrier(ctx);*(volatile uint32_t *)(p->base+12)=(uint32_t)(u+16+n);barrier(ctx);
+    barrier(ctx);*(volatile uint32_t *)(volatile void *)(p->base+12)=(uint32_t)(u+16+n);barrier(ctx);
     return GAT_OK;
 }
 
@@ -196,10 +201,10 @@ static inline int gat_smp2p_slave(volatile const void *ptr,size_t bytes,uint32_t
     for(unsigned i=0;i<valid;i++) {
         const volatile uint8_t *e=p+20+20*i;unsigned match=1;
         for(size_t j=0;j<sizeof(name);j++)if(e[j]!=(uint8_t)name[j])match=0;
-        if(match) {if(++found!=1)return GAT_INVALID;result=*(const volatile uint32_t *)(e+16);}
+        if(match) {if(++found!=1)return GAT_INVALID;result=*(const volatile uint32_t *)(const volatile void *)(e+16);}
     }
     if(!found)return GAT_WAIT;
-    *state=result;*flags=*(const volatile uint32_t *)(p+16);return GAT_OK;
+    *state=result;*flags=*(const volatile uint32_t *)(const volatile void *)(p+16);return GAT_OK;
 }
 
 /* Capture before PAS auth/reset while the caller owns a stopped ADSP. Arm only
@@ -257,6 +262,16 @@ struct gat_transport {
     uint32_t rx_data_cmds,open_ch_count,last_rx_data_len,_diag_pad;
     uint32_t last_rx_hdr[8];
     char ch_names[GAT_CH_NAMES_BYTES];
+    /* Opt-in secondary GLINK channel "IPCRTR" (lcid=2). Dormant when ipcrtr_enable==0. */
+    void (*ipcrtr_packet_cb)(void *,const uint8_t *,size_t);
+    void *ipcrtr_packet_ctx;
+    size_t ipcrtr_packet_bytes,ipcrtr_remaining;
+    unsigned ipcrtr_enable,ipcrtr_open_sent,ipcrtr_open_ack,ipcrtr_remote_open;
+    unsigned ipcrtr_local_intent,ipcrtr_intent_requested,ipcrtr_pending_open,ipcrtr_rx_packets;
+    uint16_t ipcrtr_lcid,ipcrtr_rcid,ipcrtr_pending_rcid,_ipcrtr_pad16;
+    uint32_t ipcrtr_liid,ipcrtr_tx_packets;
+    struct gat_intent ipcrtr_remote[GAT_IPCRTR_INTENTS_MAX];
+    uint8_t ipcrtr_packet[GAT_IPCRTR_PACKET_MAX];
 };
 /* Atomic aligned little-endian index accesses. Supported targets are LE ARM64
  * and LE host tests. A byte-at-a-time read could tear an index at rollover. */
@@ -306,6 +321,7 @@ static inline int gat_init(struct gat_transport *t,volatile void *descriptor,siz
        (rx&&(rx_bytes<64||(rx_bytes&7)||rx_bytes>UINT32_MAX))||(!rx&&rx_bytes))return GAT_INVALID;
     if(!owns_fresh_edge)return GAT_OWNERSHIP;
     gat_zero(t,sizeof(*t));t->ops=*ops;t->ctx=ctx;t->lcid=1;t->liid=1;
+    t->ipcrtr_lcid=GAT_IPCRTR_LCID;t->ipcrtr_liid=GAT_IPCRTR_LIID_INIT;
     volatile uint32_t *d=(volatile uint32_t *)descriptor;
     t->tx.fifo=(volatile uint8_t *)tx;t->tx.bytes=tx_bytes;t->tx.tail=d;t->tx.head=d+1;
     t->rx.tail=d+2;t->rx.head=d+3;t->rx.fifo=(volatile uint8_t *)rx;t->rx.bytes=rx_bytes;
@@ -320,6 +336,29 @@ static inline int gat_start(struct gat_transport *t)
 }
 static inline int gat_channel_ready(const struct gat_transport *t)
 { return t&&!t->error&&t->version_ack&&t->open_sent&&t->open_ack&&t->remote_open; }
+static inline int gat_ipcrtr_ready(const struct gat_transport *t)
+{ return t&&!t->error&&t->ipcrtr_enable&&t->version_ack&&t->ipcrtr_open_sent&&t->ipcrtr_open_ack&&t->ipcrtr_remote_open; }
+static inline int gat_ipcrtr_enable(struct gat_transport *t)
+{
+    if(!t||t->error)return GAT_INVALID;
+    if(!t->ipcrtr_lcid)t->ipcrtr_lcid=GAT_IPCRTR_LCID;
+    if(!t->ipcrtr_liid)t->ipcrtr_liid=GAT_IPCRTR_LIID_INIT;
+    t->ipcrtr_enable=1;
+    return GAT_OK;
+}
+static inline void gat_ipcrtr_set_callback(struct gat_transport *t,
+    void (*cb)(void *,const uint8_t *,size_t),void *ctx)
+{
+    if(!t)return;
+    t->ipcrtr_packet_cb=cb;t->ipcrtr_packet_ctx=ctx;
+}
+static inline unsigned gat_ipcrtr_remote_intents(const struct gat_transport *t)
+{
+    unsigned n=0;
+    if(!t)return 0;
+    for(unsigned i=0;i<GAT_IPCRTR_INTENTS_MAX;i++)if(t->ipcrtr_remote[i].used)n++;
+    return n;
+}
 static inline int gat_advertise(struct gat_transport *t)
 {
     uint8_t b[16];int r;
@@ -328,6 +367,14 @@ static inline int gat_advertise(struct gat_transport *t)
     gat_put32(b+8,GAT_PACKET_MAX);gat_put32(b+12,t->liid);
     r=gat_emit(t,b,16,0,0);if(r==GAT_OK)t->local_intent=1;return r;
 }
+static inline int gat_ipcrtr_advertise(struct gat_transport *t)
+{
+    uint8_t b[16];int r;
+    if(t->ipcrtr_local_intent)return GAT_OK;
+    gat_put16(b,5);gat_put16(b+2,t->ipcrtr_lcid);gat_put32(b+4,1);
+    gat_put32(b+8,GAT_IPCRTR_PACKET_MAX);gat_put32(b+12,t->ipcrtr_liid);
+    r=gat_emit(t,b,16,0,0);if(r==GAT_OK)t->ipcrtr_local_intent=1;return r;
+}
 static inline int gat_progress(struct gat_transport *t)
 {
     if(t->version_ack&&!t->open_sent) {
@@ -335,8 +382,48 @@ static inline int gat_progress(struct gat_transport *t)
         gat_put16(b,2);gat_put16(b+2,t->lcid);gat_put32(b+4,sizeof(name));
         int r=gat_emit(t,b,8,name,sizeof(name));if(r!=GAT_OK)return r;t->open_sent=1;
     }
-    if(gat_channel_ready(t))return gat_advertise(t);
+    if(gat_channel_ready(t)) {
+        int r=gat_advertise(t);if(r!=GAT_OK)return r;
+    }
+    if(t->ipcrtr_enable&&t->version_ack) {
+        if(t->ipcrtr_pending_open&&!t->ipcrtr_remote_open) {
+            int r=gat_command(t,4,t->ipcrtr_pending_rcid,0);if(r!=GAT_OK)return r;
+            t->ipcrtr_rcid=t->ipcrtr_pending_rcid;t->ipcrtr_remote_open=1;t->ipcrtr_pending_open=0;
+        }
+        if(!t->ipcrtr_open_sent) {
+            const uint8_t name[]="IPCRTR";uint8_t b[8];
+            gat_put16(b,2);gat_put16(b+2,t->ipcrtr_lcid);gat_put32(b+4,sizeof(name));
+            int r=gat_emit(t,b,8,name,sizeof(name));if(r!=GAT_OK)return r;t->ipcrtr_open_sent=1;
+        }
+        if(gat_ipcrtr_ready(t)) {
+            int r=gat_ipcrtr_advertise(t);if(r!=GAT_OK)return r;
+        }
+    }
     return GAT_OK;
+}
+static inline int gat_ipcrtr_send(struct gat_transport *t,const uint8_t *data,size_t bytes)
+{
+    if(!t||!data||!bytes||bytes>GAT_IPCRTR_PACKET_MAX)return GAT_INVALID;
+    if(!gat_ipcrtr_ready(t))return t->error?t->error:GAT_WAIT;
+    struct gat_intent *best=0;
+    for(unsigned i=0;i<GAT_IPCRTR_INTENTS_MAX;i++) {
+        struct gat_intent *in=&t->ipcrtr_remote[i];
+        if(in->used&&!in->busy&&in->bytes>=bytes&&(!best||in->bytes<best->bytes))
+            best=in;
+    }
+    if(best) {
+        uint8_t b[16];gat_put16(b,9);gat_put16(b+2,t->ipcrtr_lcid);gat_put32(b+4,best->id);
+        gat_put32(b+8,(uint32_t)bytes);gat_put32(b+12,0);
+        int r=gat_emit(t,b,16,data,bytes);
+        if(r==GAT_OK) { best->busy=1;t->ipcrtr_tx_packets++; }
+        return r;
+    }
+    if(!t->ipcrtr_intent_requested) {
+        int r=gat_command(t,7,t->ipcrtr_lcid,(uint32_t)bytes);
+        if(r<0)return r;
+        if(r==GAT_OK)t->ipcrtr_intent_requested=1;
+    }
+    return GAT_WAIT;
 }
 static inline int gat_send(struct gat_transport *t,const uint8_t *data,size_t bytes)
 {
@@ -469,10 +556,28 @@ static inline int gat_poll_one(struct gat_transport *t)
             if(t->remote_open&&t->rcid!=cid)return GAT_PROTOCOL;
             r=gat_command(t,4,cid,0);if(r!=GAT_OK)return r;
             t->rcid=(uint16_t)cid;t->remote_open=1;
+        } else {
+            static const uint8_t ipcrtr[]="IPCRTR";unsigned imatch=p2==sizeof(ipcrtr);
+            if(imatch)for(size_t i=0;i<sizeof(ipcrtr);i++)if(name[i]!=ipcrtr[i])imatch=0;
+            if(imatch) {
+                if(t->ipcrtr_remote_open&&t->ipcrtr_rcid!=cid)return GAT_PROTOCOL;
+                if(t->ipcrtr_enable) {
+                    r=gat_command(t,4,cid,0);if(r!=GAT_OK)return r;
+                    t->ipcrtr_rcid=(uint16_t)cid;t->ipcrtr_remote_open=1;t->ipcrtr_pending_open=0;
+                } else {
+                    t->ipcrtr_pending_rcid=(uint16_t)cid;t->ipcrtr_pending_open=1;
+                }
+            }
         }
         break;
     }
-    case 4: if(cid==t->lcid) { if(!t->open_sent)return GAT_PROTOCOL;t->open_ack=1; }break;
+    case 4:
+        if(cid==t->lcid) { if(!t->open_sent)return GAT_PROTOCOL;t->open_ack=1; }
+        else if(t->ipcrtr_enable&&cid==t->ipcrtr_lcid) {
+            if(!t->ipcrtr_open_sent)return GAT_PROTOCOL;
+            t->ipcrtr_open_ack=1;
+        }
+        break;
     case 5:
         if(t->remote_open&&cid==t->rcid) {
             /* Two-pass peek validation avoids 2 KiB stack arrays on XNU kernel stack
@@ -504,6 +609,31 @@ static inline int gat_poll_one(struct gat_transport *t)
                 }
             }
             t->intent_requested=0;
+        } else if(t->ipcrtr_enable&&t->ipcrtr_remote_open&&cid==t->ipcrtr_rcid) {
+            if(p2>GAT_INTENTS_MAX)return GAT_LIMIT;
+            for(uint32_t i=0;i<p2;i++) {
+                uint8_t cur[8];uint32_t sz,id;
+                gat_peek(&t->rx,8+8*(size_t)i,cur,8);
+                sz=gat_le32(cur);id=gat_le32(cur+4);
+                if(!sz)return GAT_PROTOCOL;
+                for(uint32_t j=0;j<i;j++) {
+                    uint8_t prev[8];
+                    gat_peek(&t->rx,8+8*(size_t)j,prev,8);
+                    if(id==gat_le32(prev+4))return GAT_PROTOCOL;
+                }
+                for(unsigned j=0;j<GAT_IPCRTR_INTENTS_MAX;j++)
+                    if(t->ipcrtr_remote[j].used&&id==t->ipcrtr_remote[j].id)return GAT_PROTOCOL;
+            }
+            for(uint32_t i=0;i<p2;i++) {
+                uint8_t cur[8];uint32_t sz,id;
+                gat_peek(&t->rx,8+8*(size_t)i,cur,8);
+                sz=gat_le32(cur);id=gat_le32(cur+4);
+                for(unsigned j=0;j<GAT_IPCRTR_INTENTS_MAX;j++)if(!t->ipcrtr_remote[j].used) {
+                    t->ipcrtr_remote[j].used=1;t->ipcrtr_remote[j].busy=0;
+                    t->ipcrtr_remote[j].id=id;t->ipcrtr_remote[j].bytes=sz;break;
+                }
+            }
+            t->ipcrtr_intent_requested=0;
         }
         break;
     case 6:case 14:
@@ -514,16 +644,27 @@ static inline int gat_poll_one(struct gat_transport *t)
                 t->remote[i].busy=0;if(cmd==6)t->remote[i].used=0;found=1;break;
             }
             if(!found)return GAT_PROTOCOL;
+        } else if(t->ipcrtr_enable&&t->ipcrtr_remote_open&&cid==t->ipcrtr_rcid) {
+            unsigned found=0;
+            for(unsigned i=0;i<GAT_IPCRTR_INTENTS_MAX;i++)if(t->ipcrtr_remote[i].used&&t->ipcrtr_remote[i].id==p2) {
+                if(!t->ipcrtr_remote[i].busy)return GAT_PROTOCOL;
+                t->ipcrtr_remote[i].busy=0;if(cmd==6)t->ipcrtr_remote[i].used=0;found=1;break;
+            }
+            if(!found)return GAT_PROTOCOL;
         }
         break;
     case 7:
         if(t->remote_open&&cid==t->rcid) {
             unsigned grant=p2<=GAT_PACKET_MAX&&t->local_intent&&!t->packet_bytes;
             r=gat_command(t,8,t->lcid,grant);if(r!=GAT_OK)return r;
+        } else if(t->ipcrtr_enable&&t->ipcrtr_remote_open&&cid==t->ipcrtr_rcid) {
+            unsigned grant=p2<=GAT_IPCRTR_PACKET_MAX&&t->ipcrtr_local_intent&&!t->ipcrtr_packet_bytes;
+            r=gat_command(t,8,t->ipcrtr_lcid,grant);if(r!=GAT_OK)return r;
         }
         break;
     case 8:
         if(t->remote_open&&cid==t->rcid&&!p2)t->intent_requested=0;
+        else if(t->ipcrtr_enable&&t->ipcrtr_remote_open&&cid==t->ipcrtr_rcid&&!p2)t->ipcrtr_intent_requested=0;
         break;
     case 9:case 12:
         if(t->remote_open&&cid==t->rcid) {
@@ -542,6 +683,23 @@ static inline int gat_poll_one(struct gat_transport *t)
                 t->packet_bytes=0;t->local_intent=0;
                 if(++t->liid==0)t->liid=1;
             }
+        } else if(t->ipcrtr_enable&&t->ipcrtr_remote_open&&cid==t->ipcrtr_rcid) {
+            if(!gat_ipcrtr_ready(t)||!t->ipcrtr_local_intent||p2!=t->ipcrtr_liid||!chunk||
+               chunk>GAT_IPCRTR_PACKET_MAX-t->ipcrtr_packet_bytes||
+               left>GAT_IPCRTR_PACKET_MAX-t->ipcrtr_packet_bytes-chunk||
+               (cmd==9&&t->ipcrtr_packet_bytes)||(cmd==12&&!t->ipcrtr_packet_bytes)||
+               (cmd==12&&t->ipcrtr_remaining!=chunk+left))return GAT_PROTOCOL;
+            gat_peek(&t->rx,16,t->ipcrtr_packet+t->ipcrtr_packet_bytes,chunk);
+            t->ipcrtr_packet_bytes+=chunk;t->ipcrtr_remaining=left;
+            if(!left) {
+                r=gat_command(t,6,t->ipcrtr_lcid,t->ipcrtr_liid);if(r!=GAT_OK)return r;
+                t->ipcrtr_rx_packets++;
+                if(t->ipcrtr_packet_cb)
+                    t->ipcrtr_packet_cb(t->ipcrtr_packet_ctx?t->ipcrtr_packet_ctx:t->ctx,
+                                        t->ipcrtr_packet,t->ipcrtr_packet_bytes);
+                t->ipcrtr_packet_bytes=0;t->ipcrtr_local_intent=0;
+                if(++t->ipcrtr_liid==0)t->ipcrtr_liid=1;
+            }
         }
         break;
     case 13: break; /* notify once, after publishing the consumed RX tail */
@@ -550,9 +708,20 @@ static inline int gat_poll_one(struct gat_transport *t)
         if(t->remote_open&&cid==t->rcid) {
             r=gat_command(t,11,cid,0);if(r!=GAT_OK)return r;
             t->spf_ready=0;t->spf_pending=0;t->remote_open=0;return GAT_CLOSED;
+        } else if(t->ipcrtr_enable&&t->ipcrtr_remote_open&&cid==t->ipcrtr_rcid) {
+            r=gat_command(t,11,cid,0);if(r!=GAT_OK)return r;
+            t->ipcrtr_remote_open=0;t->ipcrtr_local_intent=0;
+            t->ipcrtr_packet_bytes=0;t->ipcrtr_remaining=0;
+        } else if(!t->ipcrtr_enable&&t->ipcrtr_pending_open&&cid==t->ipcrtr_pending_rcid) {
+            t->ipcrtr_pending_open=0;t->ipcrtr_pending_rcid=0;
         }
         break;
-    case 11: if(cid==t->lcid)return GAT_CLOSED;break;
+    case 11:
+        if(cid==t->lcid)return GAT_CLOSED;
+        else if(t->ipcrtr_enable&&cid==t->ipcrtr_lcid) {
+            t->ipcrtr_open_ack=0;t->ipcrtr_open_sent=0;
+        }
+        break;
     default:return GAT_PROTOCOL;
     }
     t->rx_frames++;

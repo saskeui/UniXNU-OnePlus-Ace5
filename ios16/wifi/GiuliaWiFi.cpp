@@ -106,6 +106,7 @@ struct giulia_wifi_runtime {
     uint32_t post_rx_trace_id;
     unsigned post_rx_trace_active,post_rx_step_trace_active,post_rx_trace_is_5g,post_rx_trace_lines,post_rx_trace_iters;
     unsigned wmi_7001_trace_lines;
+    unsigned assoc_trace_lines,assoc_trace_7001;
     unsigned scan_chan_list_req;
     struct gwn_packet rx_deliver_scratch;
     struct gns_packet sec_packet_scratch;
@@ -402,6 +403,9 @@ static __attribute__((noinline)) void gw_terminal_log_link(giulia_wifi_runtime *
     unsigned dp_active=r->dp.active,dp_queues=r->dp.queues,dp_tx_pending=r->dp.tx_pending;
     unsigned dp_peer_id=r->dp.peer_id,dp_peer_mapped=r->dp.peer_mapped,dp_authorized=r->dp.authorized;
     unsigned dp_error=r->dp.error,mapping_error=r->mapping_error;
+    uint32_t drop_msdu=r->dp.rx_drop_msdu,drop_desc=r->dp.rx_drop_desc,drop_peer=r->dp.rx_drop_peer;
+    uint32_t drop_unauth=r->dp.rx_drop_unauth,drop_crypto=r->dp.rx_drop_crypto;
+    uint32_t htt_map=r->dp.htt_peer_map_cnt,htt_unmap=r->dp.htt_peer_unmap_cnt,htt_last=r->dp.last_htt_t2h_msg;
     IOLockUnlock(r->lock);
     IOLog("GIULIA WIFI LINK: phase=%u error=%u status=%u peer_created=%u peer_mapped=%u authorized=%u "
           "rsn_started=%u rsn_state=%u security=%u pmf=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%s\" "
@@ -417,6 +421,8 @@ static __attribute__((noinline)) void gw_terminal_log_link(giulia_wifi_runtime *
         tx_ok,tx_err,rx_ok,rx_drop,
         eapol_queued,dp_active,dp_queues,dp_tx_pending,
         dp_peer_id,dp_peer_mapped,dp_authorized,dp_error,mapping_error);
+    IOLog("GIULIA WIFI LINK: rx_drop=msdu:%u,desc:%u,peer:%u,unauth:%u,crypto:%u htt_map=%u htt_unmap=%u htt_last=0x%x\n",
+        drop_msdu,drop_desc,drop_peer,drop_unauth,drop_crypto,htt_map,htt_unmap,htt_last);
 }
 static __attribute__((noinline)) int gw_terminal_queue_leave(giulia_wifi_runtime *r) {
     if(!r || !r->lock)return 1;
@@ -468,6 +474,7 @@ static __attribute__((noinline)) int gw_terminal_queue_join(giulia_wifi_runtime 
         else {
             const struct gww_bss *peer=gn_choose(r,&join);
             r->join=join;r->join_automatic=0;r->retry_count=0;r->retry_at=0;r->idle_clean=0;
+            r->assoc_trace_lines=0;r->assoc_trace_7001=0;
             r->join_pending=GWN_JOIN_SELECT;r->join_deadline=gw_now(r)+45000u;
             r->net_result=GWN_RESULT_PENDING;r->net_status=0;
             if(peer)(void)gwn_station_request(&r->join_request,&r->join,peer);
@@ -1015,7 +1022,32 @@ static unsigned gc_offset(giulia_wifi_runtime *r,uint32_t offset) {
 static uint32_t gc_read(void *v,uint32_t offset){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;unsigned o=gc_offset(r,offset);
     return o==0xffffffffu?o:gw_read_region(r,GWMAP_BAR,o);}
 static void gc_write(void *v,uint32_t offset,uint32_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;unsigned o=gc_offset(r,offset);if(o!=0xffffffffu)gw_write_region(r,GWMAP_BAR,o,n);}
-static int gc_receive(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gww_receive(&r->wmi,&r->wio,pipe,p,n);}
+static int gc_receive(void *v,unsigned pipe,const void *p,size_t n) {
+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
+    unsigned prev_phase=r->station.phase;
+    uint32_t prev_map=r->dp.htt_peer_map_cnt,prev_unmap=r->dp.htt_peer_unmap_cnt;
+    unsigned in_assoc=(!r->wmi.scanning && prev_phase>GWT_IDLE && prev_phase<GWT_RUN)?1u:0u;
+    unsigned htt_rx=(in_assoc && r->assoc_trace_lines<24u && pipe==1u && r->dp.endpoint &&
+        p && n>=12u && (unsigned)((const uint8_t *)p)[0]==r->dp.endpoint)?1u:0u;
+    int ret=gww_receive(&r->wmi,&r->wio,pipe,p,n);
+    if(in_assoc && r->assoc_trace_lines<24u) {
+        if(r->dp.htt_peer_map_cnt!=prev_map) {
+            r->assoc_trace_lines++;
+            IOLog("GIULIA WIFI ASSOC: htt_map cnt=%u peer=%u ast=0x%x/0x%x msg=0x%x phase=%u\n",
+                r->dp.htt_peer_map_cnt,r->dp.peer_id,r->dp.ast_index,r->dp.ast_hash,
+                r->dp.last_htt_t2h_msg,r->station.phase);
+        } else if(r->dp.htt_peer_unmap_cnt!=prev_unmap) {
+            r->assoc_trace_lines++;
+            IOLog("GIULIA WIFI ASSOC: htt_unmap cnt=%u peer=%u msg=0x%x phase=%u->%u\n",
+                r->dp.htt_peer_unmap_cnt,r->dp.peer_id,r->dp.last_htt_t2h_msg,prev_phase,r->station.phase);
+        } else if(htt_rx) {
+            r->assoc_trace_lines++;
+            IOLog("GIULIA WIFI ASSOC: htt_msg=0x%x len=%u mapped=%u peer=%u phase=%u\n",
+                r->dp.last_htt_t2h_msg,(unsigned)n,r->dp.peer_mapped,r->dp.peer_id,r->station.phase);
+        }
+    }
+    return ret;
+}
 static int gw_send(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;int e=gwc_send(&r->ce,&r->cio,pipe,p,n);return e==GWC_FULL?2:e?1:0;}
 static void gw_post_rx_trace(giulia_wifi_runtime *r,unsigned step) {
     __atomic_store_n(&r->scan_step,step,__ATOMIC_RELAXED);
@@ -1042,10 +1074,22 @@ static void gc_trace(void *v,unsigned kind,unsigned a,unsigned b,unsigned c,unsi
 }
 static void gw_wmi_event_trace(void *v,unsigned event,size_t len) {
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
-    if(!r || !r->post_rx_trace_active || r->post_rx_trace_lines>=64u)return;
-    r->post_rx_trace_lines++;
-    IOLog("GIULIA WMI: ev_pre=0x%x n=%u\n",event,(unsigned)len);
-    IOSleep(5);
+    if(!r)return;
+    if(r->post_rx_trace_active && r->post_rx_trace_lines<64u) {
+        r->post_rx_trace_lines++;
+        IOLog("GIULIA WMI: ev_pre=0x%x n=%u\n",event,(unsigned)len);
+        IOSleep(5);
+    }
+    if(!r->wmi.scanning && r->station.phase>GWT_IDLE && r->station.phase<GWT_RUN &&
+       r->assoc_trace_lines<24u) {
+        if(event==0x7001u) {
+            if(r->assoc_trace_7001>=6u)return;
+            r->assoc_trace_7001++;
+        }
+        r->assoc_trace_lines++;
+        IOLog("GIULIA WIFI ASSOC: wmi=0x%x len=%u phase=%u tx_pend=%u key_pend=%u\n",
+            event,(unsigned)len,r->station.phase,r->station.tx_pending,r->station.key_pending);
+    }
 }
 static void gw_wmi_7001_trace(void *v,unsigned step,unsigned a,unsigned b,unsigned c,unsigned d,int e,unsigned f,const uint8_t *hex,unsigned hex_len) {
     giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
@@ -1376,6 +1420,7 @@ static void gw_worker(void *v,wait_result_t) {
         uint32_t hb_mhi=0,hb_bar=0;
         IOLockLock(r->lock);
         r->scan_poll_iter++;
+        if(r->station.phase==GWT_IDLE){r->assoc_trace_lines=0;r->assoc_trace_7001=0;}
         if(r->post_rx_trace_id!=r->wmi.scan_id) {
             r->post_rx_trace_id=r->wmi.scan_id;
             r->post_rx_trace_lines=0;r->post_rx_trace_iters=0;

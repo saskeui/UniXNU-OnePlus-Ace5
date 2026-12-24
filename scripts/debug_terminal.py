@@ -86,6 +86,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   audio.adsp.chime       opt-in bounded 1.8s -12 dBFS C5->E5->G5 L/R/Stereo chime + SIA9177 readout (after audio.adsp.start)
   audio.adsp.bridge      opt-in persistent ADSP/SMMU/SIA9177 SPSC ring consumer for GiuliaAudioUserClient (after audio.adsp.start)
   audio.adsp.bridge_stop stop persistent ADSP bridge and unconditionally mute SIA9177 amps
+  audio.adsp.sensors     opt-in read-only ADSP GLINK IPCRTR QRTR & SSC (0x190) accel/gyro/ALS probe (after audio.adsp.start; zero LUN 5)
   audio.preflight        opted-in runtime firmware/provider status
   audio.start / audio.stop   require native platform lease (not yet supplied)
   audio.test             bounded speaker test; also requires calibrated PCM provider
