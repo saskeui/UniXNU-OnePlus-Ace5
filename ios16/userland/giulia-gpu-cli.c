@@ -25,10 +25,6 @@
 #include "giulia_gpu_submit.h"
 #include "giulia_gpu_a750_compute.h"
 
-#ifndef kIOMainPortDefault
-#define kIOMainPortDefault kIOMasterPortDefault
-#endif
-
 #define GIULIA_CLI_BO_BYTES          GGU_PAGE_SIZE
 #define GIULIA_CLI_SENTINEL0         0xdead0001u
 #define GIULIA_CLI_SENTINEL1         0xdead0002u

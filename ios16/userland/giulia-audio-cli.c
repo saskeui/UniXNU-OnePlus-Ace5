@@ -28,10 +28,6 @@
 
 #include "giulia_audio_stream.h"
 
-#ifndef kIOMainPortDefault
-#define kIOMainPortDefault kIOMasterPortDefault
-#endif
-
 #define GA_CLI_DEFAULT_HZ      440u
 #define GA_CLI_DEFAULT_MS      1000u
 #define GA_CLI_DEFAULT_GAIN    GAST_CHIME_GAIN_PCT
