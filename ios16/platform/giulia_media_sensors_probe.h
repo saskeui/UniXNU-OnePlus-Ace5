@@ -187,8 +187,14 @@
 #define GMSP_CAMCC_CAMNOC_RT_CFG_RCGR  0x13260u /* cam_cc_camnoc_axi_rt_clk_src */
 #define GMSP_CAMCC_CAMNOC_RT_CBCR      0x13274u /* cam_cc_camnoc_axi_rt_clk */
 #define GMSP_CAMCC_CAMNOC_NRT_CBCR     0x13284u /* cam_cc_camnoc_axi_nrt_clk */
+#define GMSP_CAMCC_CAMNOC_DCD_XO_CBCR  0x13290u /* cam_cc_camnoc_dcd_xo_clk */
+#define GMSP_CAMCC_CAMNOC_XO_CBCR      0x13294u /* cam_cc_camnoc_xo_clk     */
+#define GMSP_CAMCC_QDSS_DEBUG_XO_CBCR  0x132b8u /* cam_cc_qdss_debug_xo_clk */
 #define GMSP_CAMCC_TITAN_TOP_GDSCR     0x132bcu /* 0x0adf32bc               */
 #define GMSP_CAMCC_CORE_AHB_CBCR       0x132d0u /* cam_cc_core_ahb_clk      */
+#define GMSP_CAMCC_GDSC_CBCR           0x132ecu /* cam_cc_gdsc_clk          */
+#define GMSP_CAMCC_DRV_XO_CBCR         0x13314u /* cam_cc_drv_xo_clk        */
+#define GMSP_CAMCC_DRV_AHB_CBCR        0x13318u /* cam_cc_drv_ahb_clk       */
 
 #define GMSP_CAM_CPAS_CAM_VERSION      0x000u /* cam_cpastop_hw.c:402 */
 #define GMSP_CAM_CPAS_CPAS_VERSION     0x004u /* cam_cpastop_hw.c:410 */
@@ -1619,6 +1625,12 @@ struct gmsp_cam_power_lease {
     uint32_t orig_camnoc_rt;
     uint32_t orig_camnoc_nrt;
     uint32_t orig_cpas_fast_ahb;
+    uint32_t orig_camnoc_dcd_xo;
+    uint32_t orig_camnoc_xo;
+    uint32_t orig_qdss_debug_xo;
+    uint32_t orig_gdsc_clk;
+    uint32_t orig_drv_xo;
+    uint32_t orig_drv_ahb;
     uint32_t titan_gdscr_on;
     uint32_t icp_ahb_on;
     uint32_t icp_clk_on;
@@ -1642,8 +1654,9 @@ struct gmsp_cam_power_lease {
     uint8_t voted_icp_clk;
     uint8_t voted_camnoc_rt;
     uint8_t voted_camnoc_nrt;
+    uint8_t voted_extra_mask;
     uint8_t restore_failed;
-    uint8_t _pad[2];
+    uint8_t _pad[1];
 };
 
 struct gmsp_vpu_power_lease {
@@ -3670,6 +3683,29 @@ static inline void gmsp_cam_power_release(const struct gmsp_live_io *io,
         }
         lease->voted_icp_clk = 0u;
     }
+    if (lease->voted_extra_mask) {
+        static const uint32_t extra_regs[6] = {
+            GMSP_CAMCC_CAMNOC_DCD_XO_CBCR, GMSP_CAMCC_CAMNOC_XO_CBCR,
+            GMSP_CAMCC_QDSS_DEBUG_XO_CBCR, GMSP_CAMCC_GDSC_CBCR,
+            GMSP_CAMCC_DRV_XO_CBCR, GMSP_CAMCC_DRV_AHB_CBCR
+        };
+        const uint32_t extra_orig[6] = {
+            lease->orig_camnoc_dcd_xo, lease->orig_camnoc_xo,
+            lease->orig_qdss_debug_xo, lease->orig_gdsc_clk,
+            lease->orig_drv_xo, lease->orig_drv_ahb
+        };
+        unsigned ei;
+        for (ei = 6u; ei > 0u; --ei) {
+            unsigned idx = ei - 1u;
+            if ((lease->voted_extra_mask & (uint8_t)(1u << idx)) != 0u) {
+                if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, extra_regs[idx],
+                        extra_orig[idx], &lease->writes_camcc) != GMSP_OK) {
+                    lease->restore_failed = 1u;
+                }
+            }
+        }
+        lease->voted_extra_mask = 0u;
+    }
     if (lease->voted_camnoc_nrt) {
         if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CAMNOC_NRT_CBCR,
                 lease->orig_camnoc_nrt, &lease->writes_camcc) != GMSP_OK) {
@@ -4047,6 +4083,36 @@ static inline int gmsp_cam_noc_acquire(const struct gmsp_live_io *io,
     lease->camnoc_nrt_on = cur_val;
     if (!gmsp_cbcr_is_on(cur_val)) {
         return GMSP_E_CLOCK_OFF;
+    }
+    /* Best-effort enable CamNOC XO/DCD_XO + QDSS_DEBUG_XO + GDSC_CLK + DRV clocks
+     * required by Titan 880 CPAS/ICP v2.1 (camcc-pineapple.c & Ace 5 runtime.dts). */
+    {
+        static const uint32_t extra_regs[6] = {
+            GMSP_CAMCC_CAMNOC_DCD_XO_CBCR, GMSP_CAMCC_CAMNOC_XO_CBCR,
+            GMSP_CAMCC_QDSS_DEBUG_XO_CBCR, GMSP_CAMCC_GDSC_CBCR,
+            GMSP_CAMCC_DRV_XO_CBCR, GMSP_CAMCC_DRV_AHB_CBCR
+        };
+        uint32_t *extra_orig[6];
+        unsigned ei;
+        extra_orig[0] = &lease->orig_camnoc_dcd_xo;
+        extra_orig[1] = &lease->orig_camnoc_xo;
+        extra_orig[2] = &lease->orig_qdss_debug_xo;
+        extra_orig[3] = &lease->orig_gdsc_clk;
+        extra_orig[4] = &lease->orig_drv_xo;
+        extra_orig[5] = &lease->orig_drv_ahb;
+        for (ei = 0u; ei < 6u; ++ei) {
+            uint32_t v = 0u;
+            if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, extra_regs[ei], &v) == GMSP_OK &&
+                v != 0xffffffffu) {
+                *extra_orig[ei] = v;
+                if (!gmsp_cbcr_is_on(v)) {
+                    if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, extra_regs[ei],
+                            v | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) == GMSP_OK) {
+                        lease->voted_extra_mask |= (uint8_t)(1u << ei);
+                    }
+                }
+            }
+        }
     }
     return GMSP_OK;
 }

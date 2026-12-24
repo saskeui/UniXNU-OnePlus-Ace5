@@ -677,6 +677,12 @@ static int giulia_media_rw_write_allowed(unsigned space, uint32_t offset)
                 offset == GMSP_CAMCC_CAMNOC_RT_CFG_RCGR ||
                 offset == GMSP_CAMCC_CAMNOC_RT_CBCR ||
                 offset == GMSP_CAMCC_CAMNOC_NRT_CBCR ||
+                offset == GMSP_CAMCC_CAMNOC_DCD_XO_CBCR ||
+                offset == GMSP_CAMCC_CAMNOC_XO_CBCR ||
+                offset == GMSP_CAMCC_QDSS_DEBUG_XO_CBCR ||
+                offset == GMSP_CAMCC_GDSC_CBCR ||
+                offset == GMSP_CAMCC_DRV_XO_CBCR ||
+                offset == GMSP_CAMCC_DRV_AHB_CBCR ||
                 offset == GMSP_CAMCC_CORE_AHB_CBCR ||
                 offset == GMSP_CAMCC_ICP_AHB_CBCR ||
                 offset == GMSP_CAMCC_ICP_CLK_CBCR ||
@@ -1692,8 +1698,10 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
             smmuSpec.extra_regions = ctx->smmu_extra;
             smmuSpec.extra_region_count = ctx->smmu_extra_count;
         }
-        smmuSpec.sid        = GIVP_SMMU_NONSEC_SID;
-        smmuSpec.use_wb_pte = 0u; /* Normal-NC matches kIOMapWriteCombineCache */
+        smmuSpec.sid             = GIVP_SMMU_NONSEC_SID;
+        smmuSpec.extra_sids[0]   = GIVP_SMMU_NONSEC_PIXEL_SID; /* 0x1947 non_secure_pixel_cb */
+        smmuSpec.extra_sid_count = 1u;
+        smmuSpec.use_wb_pte      = 0u; /* Normal-NC matches kIOMapWriteCombineCache */
         smmuRc = givp_smmu_attach(&smmuIo, &smmuSpec, tblVa, &ctx->smmu);
         if (smmuRc == GIVP_SMMU_OK) {
             ring.qtbl_va     = hfiVa;
@@ -1709,8 +1717,9 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
             smmuOk = 1;
         }
     }
-    IOLog("GIULIA VPU: step=smmu_done ok=%d rc=%d cb=%u slot=%u\n",
-        smmuOk, smmuRc, (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot);
+    IOLog("GIULIA VPU: step=smmu_done ok=%d rc=%d cb=%u slot=%u esids=%u\n",
+        smmuOk, smmuRc, (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot,
+        (unsigned)ctx->smmu.extra_sid_count);
     IOSleep(40);
 
     /* Phase 1: Always execute PAS 9 cold-boot & TrustZone authentication, even if
