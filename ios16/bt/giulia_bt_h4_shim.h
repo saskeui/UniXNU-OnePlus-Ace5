@@ -237,7 +237,13 @@ static inline int gbt_h4_shim_forward_raw(struct gbt_h4_shim *s, const struct gb
         s->stats.tx_io_errors++;
         return GBT_HCI_ARGUMENT;
     }
-    int werr = gbt_hci_ibs_prepare_tx(io, 0u, timeout_us);
+    int werr = GBT_HCI_OK;
+    if (s->rx_pos == 0u && s->rx_drop_remaining == 0u) {
+        werr = gbt_hci_ibs_prepare_tx(io, 0u, timeout_us);
+    } else if (io->ibs && io->ibs->enabled && io->ibs->peer_rx_asleep) {
+        /* Mid-RX-frame: do not consume/strip UART RX bytes as IBS control. */
+        werr = gbt_hci_ibs_send_byte(io, (uint8_t)GBT_IBS_WAKE_IND, timeout_us);
+    }
     if (werr != GBT_HCI_OK) {
         s->stats.tx_io_errors++;
         return werr;

@@ -720,7 +720,6 @@ static int gbt_cdev_xnu_close(dev_t dev, int flags, int devtype, struct proc *p)
         rm_major = gbt_cdev_xnu.major;
         gbt_cdev_xnu.major = -1;
         gbt_cdev_xnu.registered = 0u;
-        gbt_cdev_xnu.remove_pending = 0u;
     }
     lck_mtx_unlock(&gbt_cdev_mtx);
 
@@ -729,6 +728,9 @@ static int gbt_cdev_xnu_close(dev_t dev, int flags, int devtype, struct proc *p)
     if (rm_major >= 0) {
         selthreadclear(&gbt_cdev_sel);
         (void)cdevsw_remove(rm_major, &gbt_cdev_sw);
+        lck_mtx_lock(&gbt_cdev_mtx);
+        gbt_cdev_xnu.remove_pending = 0u;
+        lck_mtx_unlock(&gbt_cdev_mtx);
     }
     return gbt_cdev_xnu_errno(rc);
 }
@@ -777,11 +779,13 @@ static int gbt_cdev_xnu_write(dev_t dev, struct uio *io, int ioflag)
     size_t written = 0u;
     lck_mtx_lock(&gbt_cdev_mtx);
     uint32_t before_wake = gbt_cdev_rt.stats.rx_wakeups;
+    uint32_t before_err = gbt_cdev_rt.sticky_err;
     int rc = gbt_cdev_write(&gbt_cdev_rt, &gbt_hci_ops, kbuf, chunk, &written);
     uint32_t wake_delta = gbt_cdev_rt.stats.rx_wakeups - before_wake;
+    unsigned err_raised = (!before_err && gbt_cdev_rt.sticky_err) ? 1u : 0u;
     lck_mtx_unlock(&gbt_cdev_mtx);
 
-    if (wake_delta > 0u) {
+    if (wake_delta > 0u || err_raised) {
         wakeup(&gbt_cdev_rt.shim.ring_tail);
         selwakeup(&gbt_cdev_sel);
     }
@@ -885,6 +889,8 @@ static int gbt_cdev_xnu_select(dev_t dev, int which, void *wql, struct proc *p)
             selrecord(p, &gbt_cdev_sel, wql);
     } else if (mask & (uint32_t)(GBT_CDEV_POLLERR | GBT_CDEV_POLLHUP)) {
         ready = 1;
+    } else {
+        selrecord(p, &gbt_cdev_sel, wql);
     }
     lck_mtx_unlock(&gbt_cdev_mtx);
     return ready;
@@ -900,6 +906,7 @@ static void gbt_cdev_pump_thread(void *unused, wait_result_t wait)
         for (unsigned burst = 0u; burst < 16u; burst++) {
             size_t got = 0u;
             uint32_t wake_delta = 0u;
+            unsigned err_raised = 0u;
 
             lck_mtx_lock(&gbt_cdev_mtx);
             if (!gbt_rt.running || !gbt_rt.uart.initialized || !gbt_cdev_rt.link_ready) {
@@ -914,13 +921,15 @@ static void gbt_cdev_pump_thread(void *unused, wait_result_t wait)
                 gbt_cdev_xnu.pump_errors++;
             if (got > 0u) {
                 uint32_t before_wake = gbt_cdev_rt.stats.rx_wakeups;
+                uint32_t before_err = gbt_cdev_rt.sticky_err;
                 gbt_cdev_xnu.pump_rx_bytes += (uint32_t)got;
                 (void)gbt_cdev_rx_feed(&gbt_cdev_rt, &gbt_hci_ops, buf, got);
                 wake_delta = gbt_cdev_rt.stats.rx_wakeups - before_wake;
+                err_raised = (!before_err && gbt_cdev_rt.sticky_err) ? 1u : 0u;
             }
             lck_mtx_unlock(&gbt_cdev_mtx);
 
-            if (wake_delta > 0u) {
+            if (wake_delta > 0u || err_raised) {
                 wakeup(&gbt_cdev_rt.shim.ring_tail);
                 selwakeup(&gbt_cdev_sel);
             }
@@ -1074,7 +1083,7 @@ static void gbt_cdev_teardown(const char *tag)
         rm_major = gbt_cdev_xnu.major;
         gbt_cdev_xnu.major = -1;
         gbt_cdev_xnu.registered = 0u;
-        gbt_cdev_xnu.remove_pending = 0u;
+        gbt_cdev_xnu.remove_pending = 1u;
     } else if (gbt_cdev_xnu.major >= 0) {
         gbt_cdev_xnu.remove_pending = 1u;
         gbt_cdev_xnu.registered = 0u;
@@ -1097,6 +1106,9 @@ static void gbt_cdev_teardown(const char *tag)
     if (rm_major >= 0) {
         selthreadclear(&gbt_cdev_sel);
         (void)cdevsw_remove(rm_major, &gbt_cdev_sw);
+        lck_mtx_lock(&gbt_cdev_mtx);
+        gbt_cdev_xnu.remove_pending = 0u;
+        lck_mtx_unlock(&gbt_cdev_mtx);
     }
 
     unsigned still_pump = __atomic_load_n(&gbt_cdev_xnu.pump_running, __ATOMIC_ACQUIRE);
