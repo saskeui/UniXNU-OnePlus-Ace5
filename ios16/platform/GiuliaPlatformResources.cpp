@@ -2714,7 +2714,7 @@ static void giulia_platform_cam_pas_run_impl(unsigned run_hfi)
             (size_t)GICP_HFI_SLAB_BYTES, 0x4000u);
         uint8_t *secHeapVa = NULL;
         int secOk = (ctx->smmu_extra != NULL)
-            ? giulia_vpu_alloc_sg_region(
+            ? giulia_vpu_alloc_dec_buf(
                 &ctx->sec_heap_mem, &secHeapVa,
                 GICP_HFI_STOCK_SEC_HEAP_BYTES, GICP_IOVA_SEC_HEAP,
                 NULL, 0u, ctx->smmu_extra, 256u, &extraCount)
