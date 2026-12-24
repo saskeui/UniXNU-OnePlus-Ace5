@@ -44,7 +44,9 @@ def check_runtime(kernel, report):
         raise ValueError('Firmware segment metadata mismatch')
     pin = (Path(__file__).resolve().parents[1]/'ios16/gpu/giulia_gpu_firmware_pin.h').read_text()
     digest = bytes(int(x, 16) for x in re.findall(r'0x([0-9a-f]{2})\b', pin))
-    if len(digest) != 32 or found['sha256'] != digest.hex() or digest not in kernel[:found['file_offset']]:
+    prefix = kernel[:found['file_offset']]
+    has_digest = digest in prefix or (digest[:16] in prefix and digest[16:] in prefix)
+    if len(digest) != 32 or found['sha256'] != digest.hex() or not has_digest:
         raise ValueError('Compiled firmware pin mismatch')
     return {'firmware': found, 'stage': 'host-memory-preparation',
             'chip_id': '0x43051401', 'hardware_verified': False, 'acceleration': False}

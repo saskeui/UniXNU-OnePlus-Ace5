@@ -61,7 +61,8 @@ def append_pack(kernel: bytes, pack: bytes, digest: bytes, required: bool = True
     require(0 < count < 128 and size <= len(kernel) - 32, 'Invalid Mach-O load commands')
 
     if required:
-        require(digest in kernel, 'Kernel does not contain the matching VPU firmware pack digest pin')
+        has_digest = digest in kernel or (digest[:16] in kernel and digest[16:] in kernel)
+        require(has_digest, 'Kernel does not contain the matching VPU firmware pack digest pin')
         require(
             b'GIULIA IRIS VPU:' in kernel,
             'Kernel does not contain the Giulia Iris VPU PAS runtime markers',

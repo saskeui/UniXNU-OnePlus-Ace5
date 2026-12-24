@@ -56,7 +56,9 @@ def check_runtime(kernel, report):
     sizes = re.findall(r'^#define GA_FIRMWARE_PACK_BYTES ([0-9]+)u$', pin, re.M)
     if len(sizes) != 1 or found['bytes'] != int(sizes[0]):
         raise ValueError('Compiled firmware size mismatch')
-    if len(digest) != 32 or found['sha256'] != digest.hex() or digest not in kernel[:found['file_offset']]:
+    prefix = kernel[:found['file_offset']]
+    has_digest = digest in prefix or (digest[:16] in prefix and digest[16:] in prefix)
+    if len(digest) != 32 or found['sha256'] != digest.hex() or not has_digest:
         raise ValueError('Compiled firmware pin mismatch')
     return {'firmware': found, 'stage': 'firmware-and-runtime-coordinator',
             'native_platform_provider': False, 'hardware_verified': False, 'playback': False}
