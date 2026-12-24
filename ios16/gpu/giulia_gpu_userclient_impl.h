@@ -45,6 +45,20 @@ int GiuliaGPU::uabiReadTimestamp(uint64_t *ts_out)
 {
     if (!ts_out)
         return 1;
+    if (liveLock) {
+        IOLockLock(liveLock);
+        if (isLiveOnline()) {
+            uint64_t aon = 0u;
+            int rc = gg_a750_live_read_aon64(&liveState->ringOps, &aon);
+            IOLockUnlock(liveLock);
+            if (rc == 0) {
+                *ts_out = aon;
+                return 0;
+            }
+            return 1;
+        }
+        IOLockUnlock(liveLock);
+    }
     *ts_out = mach_absolute_time();
     return 0;
 }

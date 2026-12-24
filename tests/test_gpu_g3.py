@@ -1733,6 +1733,33 @@ int main()
         assert(gpu.a750Ib1Command() == 1);
         assert(has_log("GIULIA GPU A750 IB1: rejected reason=already-online-use-offline-first"));
 
+        /* Verify live 19.2 MHz GMU_ALWAYS_ON_COUNTER timestamp via GiuliaGPUUserClient */
+        {
+            uint32_t aon_lo = (GG_A750_W_GMU_ALWAYS_ON_COUNTER_L * 4u - GG_A750_GMU_FIRST) / 4u;
+            uint32_t aon_hi = (GG_A750_W_GMU_ALWAYS_ON_COUNTER_H * 4u - GG_A750_GMU_FIRST) / 4u;
+            IOUserClient *tsUc = nullptr;
+            struct ggu_get_param_req preq{};
+            struct ggu_get_param_rsp prsp{};
+            IOExternalMethodArguments a{};
+            g_a750_gmu[aon_lo] = 0x89abcdefu;
+            g_a750_gmu[aon_hi] = 0x00000123u;
+            assert(gpu.newUserClient(nullptr, nullptr, 0u, &tsUc) == kIOReturnSuccess && tsUc);
+            preq.param = GGU_PARAM_TIMESTAMP;
+            a.structureInput = &preq; a.structureInputSize = sizeof(preq);
+            a.structureOutput = &prsp; a.structureOutputSize = sizeof(prsp);
+            assert(tsUc->externalMethod(GGU_SEL_GET_PARAM, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+            assert(prsp.value == 0x0000012389abcdefULL);
+            /* Dead-bus 0xffffffffffffffff rejected with kIOReturnIOError */
+            g_a750_gmu[aon_lo] = 0xffffffffu;
+            g_a750_gmu[aon_hi] = 0xffffffffu;
+            a.structureOutputSize = sizeof(prsp);
+            assert(tsUc->externalMethod(GGU_SEL_GET_PARAM, &a, nullptr, nullptr, nullptr) == kIOReturnIOError);
+            g_a750_gmu[aon_lo] = 0u;
+            g_a750_gmu[aon_hi] = 0u;
+            assert(tsUc->clientClose() == kIOReturnSuccess);
+            tsUc->release();
+        }
+
         /* Execute the REAL standalone iOS 16 userspace smoke tool end-to-end! */
         g_smoke_gpu = &gpu;
         assert(giulia_gpu_smoke_run() == 0);

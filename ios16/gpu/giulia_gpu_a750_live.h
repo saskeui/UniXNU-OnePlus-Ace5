@@ -411,6 +411,33 @@ static inline int gg_a750_live_check_fault(void *cookie)
     return gg_a750_ring_capture_ao(b->ring_ops, b->last_ao) ? 1 : 0;
 }
 
+/* Glitch-free 64-bit snapshot of the 19.2 MHz Adreno 750v2 ALWAYS_ON_COUNTER
+ * (GMU CX/AO words 0x1f880/0x1f881 — exact mirror of CP_ALWAYS_ON_COUNTER with
+ * ZERO GX MMIO reads). Uses a bounded hi-lo-hi rollover loop and rejects
+ * dead-bus 0xffffffffffffffff. */
+static inline int gg_a750_live_read_aon64(const struct gg_a750_ring_ops *ops,
+                                          uint64_t *ts_out)
+{
+    uint32_t hi1 = 0u, lo = 0u, hi2 = 0u;
+    unsigned tries;
+
+    if (!ops || !ops->read32 || !ts_out)
+        return 1;
+    for (tries = 0u; tries < 4u; ++tries) {
+        if (gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU_ALWAYS_ON_COUNTER_H, &hi1) != 0 ||
+            gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU_ALWAYS_ON_COUNTER_L, &lo) != 0 ||
+            gg_a750_ring_gmu_rd(ops, GG_A750_W_GMU_ALWAYS_ON_COUNTER_H, &hi2) != 0)
+            return 1;
+        if (hi1 == hi2) {
+            if (hi1 == 0xffffffffu && lo == 0xffffffffu)
+                return 1;
+            *ts_out = (GGU_CAST(uint64_t, hi1) << 32) | GGU_CAST(uint64_t, lo);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static inline int gg_a750_live_read_timestamp(void *cookie, uint64_t *ts_out)
 {
     struct gg_a750_live_ring_bridge *b = GGU_CAST(struct gg_a750_live_ring_bridge *, cookie);
@@ -418,6 +445,8 @@ static inline int gg_a750_live_read_timestamp(void *cookie, uint64_t *ts_out)
         return 1;
     if (b && b->read_timestamp)
         return b->read_timestamp(b->ts_cookie, ts_out);
+    if (b && b->ring_ops)
+        return gg_a750_live_read_aon64(b->ring_ops, ts_out);
     *ts_out = 0u;
     return 0;
 }

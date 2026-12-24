@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * Standalone iOS 16 arm64 userspace proof-of-concept client for GiuliaGPU /
- * GiuliaGPUUserClient (Adreno 750v2, chip_id=0x43051401).
+ * Standalone iOS 16 arm64 userspace CLI for GiuliaGPU / GiuliaGPUUserClient
+ * (Adreno 750v2, chip_id=0x43051401).
  *
- * Opens GiuliaGPU via IOServiceOpen, queries device parameters (GET_PARAM),
- * allocates two 16 KiB write-combine GEM BOs (GEM_NEW), verifies handle
- * metadata (GEM_INFO), maps both into the process via IOConnectMapMemory64,
- * submits a PM4 Type-7 CP_MEM_WRITE sequence (0xcafebabe / 0x1337c0de) via
- * SUBMIT_IB, waits for completion via WAIT_FENCE, verifies readback, and
- * releases all mappings, BOs, and the IOKit connection cleanly.
+ * Subcommands:
+ *   (none) | smoke : 2-BO CP_MEM_WRITE (0xcafebabe / 0x1337c0de) round-trip
+ *   info           : query and print all GGU_PARAM_* device capabilities and
+ *                    live 64-bit 19.2 MHz GPU ALWAYS_ON_COUNTER timestamp
+ *   compute        : 4-BO 64-thread A750v2 ir3 compute shader dispatch
+ *                    (verifies all 64 dwords: w0=0xb750c0de, wN=0xbefefbe4,
+ *                    crc=0xc5355dc9)
  *
  * Build standalone on macOS for /var/jb on iOS 16:
  *   ./build-gpu-cli.sh /path/to/new-output-dir
@@ -22,17 +23,21 @@
 
 #include "giulia_gpu_uabi.h"
 #include "giulia_gpu_submit.h"
+#include "giulia_gpu_a750_compute.h"
 
 #ifndef kIOMainPortDefault
 #define kIOMainPortDefault kIOMasterPortDefault
 #endif
 
-#define GIULIA_CLI_BO_BYTES    GGU_PAGE_SIZE
-#define GIULIA_CLI_SENTINEL0   0xdead0001u
-#define GIULIA_CLI_SENTINEL1   0xdead0002u
-#define GIULIA_CLI_MAGIC0      0xcafebabeu
-#define GIULIA_CLI_MAGIC1      0x1337c0deu
-#define GIULIA_CLI_TIMEOUT_NS  UINT64_C(2000000000)
+#define GIULIA_CLI_BO_BYTES          GGU_PAGE_SIZE
+#define GIULIA_CLI_SENTINEL0         0xdead0001u
+#define GIULIA_CLI_SENTINEL1         0xdead0002u
+#define GIULIA_CLI_MAGIC0            0xcafebabeu
+#define GIULIA_CLI_MAGIC1            0x1337c0deu
+#define GIULIA_CLI_COMPUTE_W0        0xb750c0deu
+#define GIULIA_CLI_COMPUTE_WN        0xbefefbe4u
+#define GIULIA_CLI_COMPUTE_CRC       0xc5355dc9u
+#define GIULIA_CLI_TIMEOUT_NS        UINT64_C(2000000000)
 
 static void giulia_cli_barrier(void)
 {
@@ -41,6 +46,17 @@ static void giulia_cli_barrier(void)
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
+}
+
+static void giulia_cli_usage(FILE *out, const char *argv0)
+{
+    const char *prog = (argv0 && argv0[0] != '\0') ? argv0 : "giulia-gpu-cli";
+    fprintf(out,
+            "usage: %s [info|smoke|compute]\n"
+            "  info    query all GGU_PARAM_* values and live 19.2 MHz timestamp\n"
+            "  smoke   run 2-BO CP_MEM_WRITE verification (default when omitted)\n"
+            "  compute run 4-BO 64-thread A750v2 ir3 compute shader verification\n",
+            prog);
 }
 
 static int giulia_cli_get_param(io_connect_t conn, uint32_t param,
@@ -60,6 +76,7 @@ static int giulia_cli_get_param(io_connect_t conn, uint32_t param,
                 (unsigned)param, (unsigned)kr, out_len);
         return -1;
     }
+    rsp_out->rev_name[sizeof(rsp_out->rev_name) - 1u] = '\0';
     return 0;
 }
 
@@ -116,39 +133,77 @@ static void giulia_cli_gem_close(io_connect_t conn, uint32_t handle)
                                     &req, sizeof(req), GGU_NULL, &out_len);
 }
 
-int main(void)
+static int giulia_cli_map_bo(io_connect_t conn, const char *name,
+                             uint32_t handle, uint64_t min_bytes,
+                             mach_vm_address_t *addr_out, mach_vm_size_t *size_out)
 {
-    io_service_t svc = IO_OBJECT_NULL;
-    io_connect_t conn = IO_OBJECT_NULL;
-    struct ggu_get_param_rsp p_abi, p_chip, p_gmem, p_va_start, p_va_size, p_page, p_max_bos, p_ready;
-    struct ggu_gem_new_rsp ib_bo, res_bo;
-    struct ggu_gem_info_rsp res_info;
-    mach_vm_address_t ib_addr = 0u, res_addr = 0u;
-    mach_vm_size_t ib_size = 0u, res_size = 0u;
+    mach_vm_address_t addr = 0u;
+    mach_vm_size_t size = 0u;
+    kern_return_t kr;
+
+    *addr_out = 0u;
+    *size_out = 0u;
+    kr = IOConnectMapMemory64(conn, handle, mach_task_self(),
+                              &addr, &size, kIOMapAnywhere);
+    if (kr != KERN_SUCCESS || addr == 0u || size < min_bytes) {
+        fprintf(stderr, "FAIL: IOConnectMapMemory64(%s=%u) kr=0x%x size=%llu\n",
+                name, (unsigned)handle, (unsigned)kr, (unsigned long long)size);
+        return -1;
+    }
+    *addr_out = addr;
+    *size_out = size;
+    return 0;
+}
+
+static int giulia_cli_submit_and_wait(io_connect_t conn,
+                                      uint32_t ib_handle, uint64_t ib_iova,
+                                      uint32_t ib_dwords,
+                                      struct ggu_submit_ib_rsp *srsp_out,
+                                      struct ggu_wait_fence_rsp *wrsp_out)
+{
     struct ggu_submit_ib_req sreq;
-    struct ggu_submit_ib_rsp srsp;
     struct ggu_wait_fence_req wreq;
-    struct ggu_wait_fence_rsp wrsp;
     size_t out_len;
     kern_return_t kr;
-    int rc = 1;
 
-    memset(&ib_bo, 0, sizeof(ib_bo));
-    memset(&res_bo, 0, sizeof(res_bo));
+    memset(&sreq, 0, sizeof(sreq));
+    memset(srsp_out, 0, sizeof(*srsp_out));
+    sreq.nr_ibs = 1u;
+    sreq.flags = GGU_SUBMIT_FLAG_WAIT_IDLE;
+    sreq.ibs[0].iova = ib_iova;
+    sreq.ibs[0].bo_handle = ib_handle;
+    sreq.ibs[0].dwords = ib_dwords;
 
-    svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GiuliaGPU"));
-    if (svc == IO_OBJECT_NULL) {
-        fprintf(stderr, "FAIL: GiuliaGPU service not found\n");
-        return 1;
+    out_len = sizeof(*srsp_out);
+    kr = IOConnectCallStructMethod(conn, GGU_SEL_SUBMIT_IB,
+                                   &sreq, sizeof(sreq), srsp_out, &out_len);
+    if (kr != KERN_SUCCESS || out_len != sizeof(*srsp_out)) {
+        fprintf(stderr, "FAIL: SUBMIT_IB kr=0x%x out=%zu\n", (unsigned)kr, out_len);
+        return -1;
     }
 
-    kr = IOServiceOpen(svc, mach_task_self(), 0u, &conn);
-    (void)IOObjectRelease(svc);
-    svc = IO_OBJECT_NULL;
-    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
-        fprintf(stderr, "FAIL: IOServiceOpen(GiuliaGPU) kr=0x%x\n", (unsigned)kr);
-        return 1;
+    memset(&wreq, 0, sizeof(wreq));
+    memset(wrsp_out, 0, sizeof(*wrsp_out));
+    wreq.fence_seq64 = srsp_out->fence_seq64;
+    wreq.fence_seq32 = srsp_out->fence_seq32;
+    wreq.timeout_ns = GIULIA_CLI_TIMEOUT_NS;
+
+    out_len = sizeof(*wrsp_out);
+    kr = IOConnectCallStructMethod(conn, GGU_SEL_WAIT_FENCE,
+                                   &wreq, sizeof(wreq), wrsp_out, &out_len);
+    if (kr != KERN_SUCCESS || out_len != sizeof(*wrsp_out) ||
+        wrsp_out->signaled == 0u || wrsp_out->hung != 0u) {
+        fprintf(stderr, "FAIL: WAIT_FENCE kr=0x%x signaled=%u hung=%u done=%llu\n",
+                (unsigned)kr, (unsigned)wrsp_out->signaled, (unsigned)wrsp_out->hung,
+                (unsigned long long)wrsp_out->completed_seq64);
+        return -1;
     }
+    return 0;
+}
+
+static int giulia_cli_check_ready(io_connect_t conn)
+{
+    struct ggu_get_param_rsp p_abi, p_chip, p_gmem, p_va_start, p_va_size, p_page, p_max_bos, p_ready;
 
     if (giulia_cli_get_param(conn, GGU_PARAM_ABI_VERSION, &p_abi) != 0 ||
         giulia_cli_get_param(conn, GGU_PARAM_CHIP_ID, &p_chip) != 0 ||
@@ -158,7 +213,7 @@ int main(void)
         giulia_cli_get_param(conn, GGU_PARAM_PAGE_SIZE, &p_page) != 0 ||
         giulia_cli_get_param(conn, GGU_PARAM_MAX_BOS, &p_max_bos) != 0 ||
         giulia_cli_get_param(conn, GGU_PARAM_RING_READY, &p_ready) != 0) {
-        goto cleanup;
+        return -1;
     }
 
     printf("giulia-gpu-cli: abi=%llu chip=0x%08llx rev=%s gmem=0x%llx va=0x%llx+0x%llx page=%llu max_bos=%llu ready=%llu\n",
@@ -175,12 +230,65 @@ int main(void)
     if (p_abi.value != (uint64_t)GGU_ABI_VERSION || p_chip.value != (uint64_t)GGU_CHIP_ID) {
         fprintf(stderr, "FAIL: unexpected ABI/chip (abi=%llu chip=0x%08llx)\n",
                 (unsigned long long)p_abi.value, (unsigned long long)p_chip.value);
-        goto cleanup;
+        return -1;
     }
     if (p_ready.value == 0u) {
         fprintf(stderr, "FAIL: GPU ring not ready (enable gpu.a750.online first)\n");
-        goto cleanup;
+        return -1;
     }
+    return 0;
+}
+
+static int giulia_cli_cmd_info(io_connect_t conn)
+{
+    struct ggu_get_param_rsp vals[GGU_PARAM_COUNT];
+    uint32_t p;
+
+    for (p = 0u; p < (uint32_t)GGU_PARAM_COUNT; ++p) {
+        if (giulia_cli_get_param(conn, p, &vals[p]) != 0)
+            return 1;
+    }
+
+    printf("giulia-gpu-cli info:\n");
+    printf("  abi_version = %llu\n", (unsigned long long)vals[GGU_PARAM_ABI_VERSION].value);
+    printf("  chip_id     = 0x%08llx\n", (unsigned long long)vals[GGU_PARAM_CHIP_ID].value);
+    printf("  gpu_id      = %llu\n", (unsigned long long)vals[GGU_PARAM_GPU_ID].value);
+    printf("  rev_id      = 0x%08llx (%s)\n",
+           (unsigned long long)vals[GGU_PARAM_REV_ID].value,
+           vals[GGU_PARAM_REV_ID].rev_name);
+    printf("  gmem_base   = 0x%016llx\n", (unsigned long long)vals[GGU_PARAM_GMEM_BASE].value);
+    printf("  gmem_size   = 0x%08llx (%llu bytes)\n",
+           (unsigned long long)vals[GGU_PARAM_GMEM_SIZE].value,
+           (unsigned long long)vals[GGU_PARAM_GMEM_SIZE].value);
+    printf("  va_start    = 0x%016llx\n", (unsigned long long)vals[GGU_PARAM_VA_START].value);
+    printf("  va_size     = 0x%016llx\n", (unsigned long long)vals[GGU_PARAM_VA_SIZE].value);
+    printf("  max_freq_hz = %llu\n", (unsigned long long)vals[GGU_PARAM_MAX_FREQ_HZ].value);
+    printf("  ring_ready  = %llu\n", (unsigned long long)vals[GGU_PARAM_RING_READY].value);
+    printf("  timestamp   = 0x%016llx (%llu ticks)\n",
+           (unsigned long long)vals[GGU_PARAM_TIMESTAMP].value,
+           (unsigned long long)vals[GGU_PARAM_TIMESTAMP].value);
+    printf("  fence_abi   = %llu\n", (unsigned long long)vals[GGU_PARAM_FENCE_ABI].value);
+    printf("  max_bos     = %llu\n", (unsigned long long)vals[GGU_PARAM_MAX_BOS].value);
+    printf("  max_ibs     = %llu\n", (unsigned long long)vals[GGU_PARAM_MAX_IBS].value);
+    printf("  page_size   = %llu\n", (unsigned long long)vals[GGU_PARAM_PAGE_SIZE].value);
+    return 0;
+}
+
+static int giulia_cli_cmd_smoke(io_connect_t conn)
+{
+    struct ggu_gem_new_rsp ib_bo, res_bo;
+    struct ggu_gem_info_rsp res_info;
+    mach_vm_address_t ib_addr = 0u, res_addr = 0u;
+    mach_vm_size_t ib_size = 0u, res_size = 0u;
+    struct ggu_submit_ib_rsp srsp;
+    struct ggu_wait_fence_rsp wrsp;
+    int rc = 1;
+
+    memset(&ib_bo, 0, sizeof(ib_bo));
+    memset(&res_bo, 0, sizeof(res_bo));
+
+    if (giulia_cli_check_ready(conn) != 0)
+        goto cleanup;
 
     if (giulia_cli_gem_new(conn, GIULIA_CLI_BO_BYTES, GGU_BO_WC, &ib_bo) != 0 ||
         giulia_cli_gem_new(conn, GIULIA_CLI_BO_BYTES, GGU_BO_WC, &res_bo) != 0) {
@@ -192,18 +300,8 @@ int main(void)
         goto cleanup;
     }
 
-    kr = IOConnectMapMemory64(conn, ib_bo.handle, mach_task_self(),
-                              &ib_addr, &ib_size, kIOMapAnywhere);
-    if (kr != KERN_SUCCESS || ib_addr == 0u || ib_size < GIULIA_CLI_BO_BYTES) {
-        fprintf(stderr, "FAIL: IOConnectMapMemory64(ib_bo=%u) kr=0x%x size=%llu\n",
-                (unsigned)ib_bo.handle, (unsigned)kr, (unsigned long long)ib_size);
-        goto cleanup;
-    }
-    kr = IOConnectMapMemory64(conn, res_bo.handle, mach_task_self(),
-                              &res_addr, &res_size, kIOMapAnywhere);
-    if (kr != KERN_SUCCESS || res_addr == 0u || res_size < GIULIA_CLI_BO_BYTES) {
-        fprintf(stderr, "FAIL: IOConnectMapMemory64(res_bo=%u) kr=0x%x size=%llu\n",
-                (unsigned)res_bo.handle, (unsigned)kr, (unsigned long long)res_size);
+    if (giulia_cli_map_bo(conn, "ib_bo", ib_bo.handle, GIULIA_CLI_BO_BYTES, &ib_addr, &ib_size) != 0 ||
+        giulia_cli_map_bo(conn, "res_bo", res_bo.handle, GIULIA_CLI_BO_BYTES, &res_addr, &res_size) != 0) {
         goto cleanup;
     }
 
@@ -224,37 +322,8 @@ int main(void)
         }
         giulia_cli_barrier();
 
-        memset(&sreq, 0, sizeof(sreq));
-        memset(&srsp, 0, sizeof(srsp));
-        sreq.nr_ibs = 1u;
-        sreq.flags = GGU_SUBMIT_FLAG_WAIT_IDLE;
-        sreq.ibs[0].iova = ib_bo.iova;
-        sreq.ibs[0].bo_handle = ib_bo.handle;
-        sreq.ibs[0].dwords = pos;
-
-        out_len = sizeof(srsp);
-        kr = IOConnectCallStructMethod(conn, GGU_SEL_SUBMIT_IB,
-                                       &sreq, sizeof(sreq), &srsp, &out_len);
-        if (kr != KERN_SUCCESS || out_len != sizeof(srsp)) {
-            fprintf(stderr, "FAIL: SUBMIT_IB kr=0x%x out=%zu\n", (unsigned)kr, out_len);
+        if (giulia_cli_submit_and_wait(conn, ib_bo.handle, ib_bo.iova, pos, &srsp, &wrsp) != 0)
             goto cleanup;
-        }
-
-        memset(&wreq, 0, sizeof(wreq));
-        memset(&wrsp, 0, sizeof(wrsp));
-        wreq.fence_seq64 = srsp.fence_seq64;
-        wreq.fence_seq32 = srsp.fence_seq32;
-        wreq.timeout_ns = GIULIA_CLI_TIMEOUT_NS;
-
-        out_len = sizeof(wrsp);
-        kr = IOConnectCallStructMethod(conn, GGU_SEL_WAIT_FENCE,
-                                       &wreq, sizeof(wreq), &wrsp, &out_len);
-        if (kr != KERN_SUCCESS || out_len != sizeof(wrsp) || wrsp.signaled == 0u || wrsp.hung != 0u) {
-            fprintf(stderr, "FAIL: WAIT_FENCE kr=0x%x signaled=%u hung=%u done=%llu\n",
-                    (unsigned)kr, (unsigned)wrsp.signaled, (unsigned)wrsp.hung,
-                    (unsigned long long)wrsp.completed_seq64);
-            goto cleanup;
-        }
 
         giulia_cli_barrier();
         w0 = res_words[0];
@@ -280,7 +349,179 @@ cleanup:
         (void)IOConnectUnmapMemory64(conn, ib_bo.handle, mach_task_self(), ib_addr);
     giulia_cli_gem_close(conn, res_bo.handle);
     giulia_cli_gem_close(conn, ib_bo.handle);
-    if (conn != IO_OBJECT_NULL)
-        (void)IOServiceClose(conn);
+    return rc;
+}
+
+static int giulia_cli_cmd_compute(io_connect_t conn)
+{
+    struct ggu_gem_new_rsp ib_bo, sh_bo, src_bo, dst_bo;
+    struct ggu_gem_info_rsp info;
+    mach_vm_address_t ib_addr = 0u, sh_addr = 0u, src_addr = 0u, dst_addr = 0u;
+    mach_vm_size_t ib_size = 0u, sh_size = 0u, src_size = 0u, dst_size = 0u;
+    struct ggu_submit_ib_rsp srsp;
+    struct ggu_wait_fence_rsp wrsp;
+    int rc = 1;
+
+    memset(&ib_bo, 0, sizeof(ib_bo));
+    memset(&sh_bo, 0, sizeof(sh_bo));
+    memset(&src_bo, 0, sizeof(src_bo));
+    memset(&dst_bo, 0, sizeof(dst_bo));
+
+    if (giulia_cli_check_ready(conn) != 0)
+        goto cleanup;
+
+    if (giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &ib_bo) != 0 ||
+        giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &sh_bo) != 0 ||
+        giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &src_bo) != 0 ||
+        giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &dst_bo) != 0) {
+        goto cleanup;
+    }
+
+    if (giulia_cli_gem_info(conn, sh_bo.handle, &info) != 0 ||
+        info.iova != sh_bo.iova || info.size != sh_bo.aligned_size) {
+        fprintf(stderr, "FAIL: GEM_INFO mismatch for sh_bo=%u\n", (unsigned)sh_bo.handle);
+        goto cleanup;
+    }
+    if (giulia_cli_gem_info(conn, dst_bo.handle, &info) != 0 ||
+        info.iova != dst_bo.iova || info.size != dst_bo.aligned_size) {
+        fprintf(stderr, "FAIL: GEM_INFO mismatch for dst_bo=%u\n", (unsigned)dst_bo.handle);
+        goto cleanup;
+    }
+
+    if (giulia_cli_map_bo(conn, "ib_bo", ib_bo.handle, GG_A750_CS_BO_BYTES, &ib_addr, &ib_size) != 0 ||
+        giulia_cli_map_bo(conn, "sh_bo", sh_bo.handle, GG_A750_CS_BO_BYTES, &sh_addr, &sh_size) != 0 ||
+        giulia_cli_map_bo(conn, "src_bo", src_bo.handle, GG_A750_CS_BO_BYTES, &src_addr, &src_size) != 0 ||
+        giulia_cli_map_bo(conn, "dst_bo", dst_bo.handle, GG_A750_CS_BO_BYTES, &dst_addr, &dst_size) != 0) {
+        goto cleanup;
+    }
+
+    {
+        uint32_t *ib_words = GGU_PTR_CAST(uint32_t *, GGU_CAST(uintptr_t, ib_addr));
+        uint32_t *sh_words = GGU_PTR_CAST(uint32_t *, GGU_CAST(uintptr_t, sh_addr));
+        uint32_t *src_words = GGU_PTR_CAST(uint32_t *, GGU_CAST(uintptr_t, src_addr));
+        volatile uint32_t *dst_words = GGU_PTR_CAST(volatile uint32_t *, GGU_CAST(uintptr_t, dst_addr));
+        uint32_t pos = 0u, i;
+        uint32_t mis = GG_A750_CS_CORE_WORDS, first_idx = 0u, first_val = 0u, crc = 0u;
+        uint32_t w0, wN;
+        int ok;
+
+        for (i = 0u; i < GG_A750_CS_CORE_WORDS; ++i) {
+            src_words[i] = gg_a750_compute_core_input(i);
+            dst_words[i] = GG_A750_CS_SENTINEL_CORE;
+        }
+
+        if (gg_a750_compute_build_core_shader(sh_words, GG_A750_CS_SHADER_DWORDS,
+                                              src_bo.iova, dst_bo.iova,
+                                              GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY) != GGU_OK ||
+            gg_a750_compute_build_core_ib1(ib_words, 512u, &pos, sh_bo.iova, 1) != GGU_OK) {
+            fprintf(stderr, "FAIL: ir3 compute shader or IB1 build failed\n");
+            goto cleanup;
+        }
+        giulia_cli_barrier();
+
+        if (giulia_cli_submit_and_wait(conn, ib_bo.handle, ib_bo.iova, pos, &srsp, &wrsp) != 0)
+            goto cleanup;
+
+        giulia_cli_barrier();
+        w0 = dst_words[0];
+        wN = dst_words[GG_A750_CS_CORE_WORDS - 1u];
+        ok = gg_a750_compute_verify_core_vol(dst_words, GG_A750_CS_CORE_WORDS,
+                                             GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY,
+                                             &mis, &first_idx, &first_val, &crc);
+        if (!ok || mis != 0u ||
+            w0 != GIULIA_CLI_COMPUTE_W0 ||
+            wN != GIULIA_CLI_COMPUTE_WN ||
+            crc != GIULIA_CLI_COMPUTE_CRC) {
+            fprintf(stderr,
+                    "FAIL: compute mismatch ok=%d mis=%u first[%u]=0x%08x w0=0x%08x wN=0x%08x crc=0x%08x\n",
+                    ok, (unsigned)mis, (unsigned)first_idx, (unsigned)first_val,
+                    (unsigned)w0, (unsigned)wN, (unsigned)crc);
+            goto cleanup;
+        }
+
+        printf("PASS: compute ib=0x%llx(%u dw) sh=0x%llx src=0x%llx dst=0x%llx fence=%llu wptr=%u elapsed=%uus w0=0x%08x wN=0x%08x crc=0x%08x\n",
+               (unsigned long long)ib_bo.iova, (unsigned)pos,
+               (unsigned long long)sh_bo.iova,
+               (unsigned long long)src_bo.iova,
+               (unsigned long long)dst_bo.iova,
+               (unsigned long long)srsp.fence_seq64, (unsigned)srsp.wptr_after,
+               (unsigned)wrsp.elapsed_us,
+               (unsigned)w0, (unsigned)wN, (unsigned)crc);
+        rc = 0;
+    }
+
+cleanup:
+    if (dst_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, dst_bo.handle, mach_task_self(), dst_addr);
+    if (src_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, src_bo.handle, mach_task_self(), src_addr);
+    if (sh_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, sh_bo.handle, mach_task_self(), sh_addr);
+    if (ib_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, ib_bo.handle, mach_task_self(), ib_addr);
+    giulia_cli_gem_close(conn, dst_bo.handle);
+    giulia_cli_gem_close(conn, src_bo.handle);
+    giulia_cli_gem_close(conn, sh_bo.handle);
+    giulia_cli_gem_close(conn, ib_bo.handle);
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    enum { CMD_SMOKE = 0, CMD_INFO = 1, CMD_COMPUTE = 2 } cmd = CMD_SMOKE;
+    io_service_t svc = IO_OBJECT_NULL;
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr;
+    int rc = 1;
+
+    if (argc == 2) {
+        if (strcmp(argv[1], "smoke") == 0) {
+            cmd = CMD_SMOKE;
+        } else if (strcmp(argv[1], "info") == 0) {
+            cmd = CMD_INFO;
+        } else if (strcmp(argv[1], "compute") == 0) {
+            cmd = CMD_COMPUTE;
+        } else if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 ||
+                   strcmp(argv[1], "help") == 0) {
+            giulia_cli_usage(stdout, argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "FAIL: unknown subcommand '%s'\n", argv[1]);
+            giulia_cli_usage(stderr, argv[0]);
+            return 2;
+        }
+    } else if (argc > 2) {
+        giulia_cli_usage(stderr, argv[0]);
+        return 2;
+    }
+
+    svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GiuliaGPU"));
+    if (svc == IO_OBJECT_NULL) {
+        fprintf(stderr, "FAIL: GiuliaGPU service not found\n");
+        return 1;
+    }
+
+    kr = IOServiceOpen(svc, mach_task_self(), 0u, &conn);
+    (void)IOObjectRelease(svc);
+    svc = IO_OBJECT_NULL;
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
+        fprintf(stderr, "FAIL: IOServiceOpen(GiuliaGPU) kr=0x%x\n", (unsigned)kr);
+        return 1;
+    }
+
+    switch (cmd) {
+    case CMD_INFO:
+        rc = giulia_cli_cmd_info(conn);
+        break;
+    case CMD_COMPUTE:
+        rc = giulia_cli_cmd_compute(conn);
+        break;
+    case CMD_SMOKE:
+    default:
+        rc = giulia_cli_cmd_smoke(conn);
+        break;
+    }
+
+    (void)IOServiceClose(conn);
     return rc;
 }

@@ -1440,12 +1440,6 @@ struct gg_a750_live_state {
 
 static uint32_t gA750LiveEpochSeq = 0u;
 
-static int a750LiveReadTimestamp(void *cookie, uint64_t *ts_out)
-{
-    GiuliaGPU *self = static_cast<GiuliaGPU *>(cookie);
-    return self ? self->uabiReadTimestamp(ts_out) : 1;
-}
-
 bool GiuliaGPU::isLiveOnline() const
 {
     return hardwareReady && gmuActive && smmuActive && !gmuFaulted && !platformPoisoned &&
@@ -1736,8 +1730,8 @@ int GiuliaGPU::a750OnlineCommand()
 
     live->bridge.ring_ops = &live->ringOps;
     live->bridge.last_ao = &live->lastDiag;
-    live->bridge.ts_cookie = this;
-    live->bridge.read_timestamp = a750LiveReadTimestamp;
+    live->bridge.ts_cookie = NULL;
+    live->bridge.read_timestamp = NULL; /* reads 19.2 MHz GMU_ALWAYS_ON_COUNTER directly under liveLock */
 
     live->lpacRouted = res->lpac_sid_routed;
     live->zapMode = res->zap_mode;

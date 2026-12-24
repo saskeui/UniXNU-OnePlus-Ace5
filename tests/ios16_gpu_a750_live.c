@@ -73,6 +73,7 @@ struct sim_live_gpu {
     int      fail_tlb_sync;
     int      fault_active;
     int      rptr_wr_en;
+    int      aon_rollover_once;
 };
 
 static void sim_add_dma(struct sim_live_gpu *s, uint64_t pa, void *cpu, size_t bytes)
@@ -257,6 +258,17 @@ static int sim_r32(void *c, unsigned win, uint32_t off, uint32_t *v)
     if (!p) return 1;
     if (win == GG_A750_RING_WIN_GPU && s->fault_active)
         s->gx_reads_after_fault++;
+    if (win == GG_A750_RING_WIN_GMU && s->aon_rollover_once &&
+        off == (uint32_t)(GG_A750_W_GMU_ALWAYS_ON_COUNTER_L * 4u - GG_A750_GMU_FIRST)) {
+        /* Simulate 32-bit low-word rollover between hi1 and hi2 */
+        uint32_t hi_idx = (uint32_t)(GG_A750_W_GMU_ALWAYS_ON_COUNTER_H * 4u - GG_A750_GMU_FIRST) / 4u;
+        uint32_t lo_idx = off / 4u;
+        s->aon_rollover_once = 0;
+        *v = s->gmu[lo_idx];
+        s->gmu[lo_idx] = 0x00000042u;
+        s->gmu[hi_idx] = s->gmu[hi_idx] + 1u;
+        return 0;
+    }
     *v = *p;
     return 0;
 }
@@ -511,6 +523,42 @@ int main(int argc, char **argv)
     bridge.ring_ops = &ops;
     bridge.last_ao = &diag;
     bridge.ts_cookie = NULL;
+    bridge.read_timestamp = NULL;
+    gg_a750_live_fill_ring_ops(&rops, &bridge);
+
+    /* 2b. Live 19.2 MHz GMU_ALWAYS_ON_COUNTER 64-bit snapshot + hi-lo-hi rollover + dead-bus rejection */
+    {
+        uint32_t lo_idx = (uint32_t)(GG_A750_W_GMU_ALWAYS_ON_COUNTER_L * 4u - GG_A750_GMU_FIRST) / 4u;
+        uint32_t hi_idx = (uint32_t)(GG_A750_W_GMU_ALWAYS_ON_COUNTER_H * 4u - GG_A750_GMU_FIRST) / 4u;
+        struct ggu_get_param_req preq;
+        struct ggu_get_param_rsp prsp;
+        size_t out_used = 0u;
+
+        sim->gmu[lo_idx] = 0x456789abu;
+        sim->gmu[hi_idx] = 0x00000123u;
+        memset(&preq, 0, sizeof(preq));
+        preq.param = GGU_PARAM_TIMESTAMP;
+        assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, NULL, NULL, GGU_SEL_GET_PARAM,
+                               &preq, sizeof(preq), &prsp, sizeof(prsp), &out_used) == GGU_OK);
+        assert(out_used == sizeof(prsp) && prsp.value == UINT64_C(0x00000123456789ab));
+
+        /* Rollover across 0xffffffff boundary retries and returns coherent post-rollover pair */
+        sim->gmu[lo_idx] = 0xfffffff0u;
+        sim->gmu[hi_idx] = 0x00000005u;
+        sim->aon_rollover_once = 1;
+        assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, NULL, NULL, GGU_SEL_GET_PARAM,
+                               &preq, sizeof(preq), &prsp, sizeof(prsp), &out_used) == GGU_OK);
+        assert(prsp.value == UINT64_C(0x0000000600000042));
+
+        /* Dead-bus 0xffffffffffffffff rejected with GGU_ERR_IO */
+        sim->gmu[lo_idx] = 0xffffffffu;
+        sim->gmu[hi_idx] = 0xffffffffu;
+        assert(ggu_uc_dispatch(&dev, &ring, &rops, ctx, NULL, NULL, GGU_SEL_GET_PARAM,
+                               &preq, sizeof(preq), &prsp, sizeof(prsp), &out_used) == GGU_ERR_IO);
+        sim->gmu[lo_idx] = 0u;
+        sim->gmu[hi_idx] = 0u;
+    }
+
     bridge.read_timestamp = sim_ts;
     gg_a750_live_fill_ring_ops(&rops, &bridge);
 

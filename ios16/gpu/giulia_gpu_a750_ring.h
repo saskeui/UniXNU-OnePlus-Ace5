@@ -225,6 +225,8 @@ enum {
     GG_A750_W_GMU_PWR_CNTR_EN           = 0x1f840u,
     GG_A750_W_GMU_PWR_CNTR_SEL_0        = 0x1f841u,
     GG_A750_W_GMU_PWR_CNTR_SEL_1        = 0x1f842u,
+    GG_A750_W_GMU_ALWAYS_ON_COUNTER_L   = 0x1f880u, /* 19.2 MHz always-on counter lo (CX/AO, mirrors CP_ALWAYS_ON_COUNTER) */
+    GG_A750_W_GMU_ALWAYS_ON_COUNTER_H   = 0x1f881u, /* 19.2 MHz always-on counter hi (CX/AO, mirrors CP_ALWAYS_ON_COUNTER) */
     GG_A750_W_GMU_PWR_COL_KEEPALIVE     = 0x1f8c3u,
     GG_A750_W_AO_CGC_MODE_CNTL          = 0x23b09u,
     GG_A750_W_AO_CGC_DELAY_CNTL         = 0x23b0au,
