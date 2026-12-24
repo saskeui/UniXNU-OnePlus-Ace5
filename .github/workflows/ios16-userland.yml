@@ -1,0 +1,44 @@
+name: Ace 5 iOS16 Userland ARM64 CLIs
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Hosted macOS runner with iPhoneOS SDK
+        type: choice
+        required: false
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15-intel
+permissions:
+  contents: read
+jobs:
+  build-userland:
+    if: ${{ github.repository_owner == 'saskeui' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check iPhoneOS SDK & Xcode
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build standalone /var/jb arm64 binaries
+        run: |
+          set -euo pipefail
+          mkdir -p out-userland
+          sh ios16/userland/build-debugd.sh out-debugd
+          sh ios16/userland/build-bt-cli.sh out-bt
+          sh ios16/userland/build-gpu-cli.sh out-gpu
+          sh ios16/userland/build-audio-cli.sh out-audio
+          cp out-debugd/giulia-debugd out-bt/giulia-bt-cli out-gpu/giulia-gpu-cli out-audio/giulia-audio-cli out-userland/
+          ls -la out-userland
+          file out-userland/*
+          otool -L out-userland/*
+          shasum -a 256 out-userland/* | tee out-userland/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace5-ios16-userland-arm64
+          path: out-userland/
+          retention-days: 14
