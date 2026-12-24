@@ -235,6 +235,31 @@ def emit_battery_patch(profile: Path, repo: Path):
     (profile / '0093-giulia-battery.patch').write_text(patch, encoding='utf-8', newline='\n')
 
 
+def emit_xcode26_iorpc_patch(profile: Path):
+    """Backport IORPC::kernelContent for Xcode 26 iig when building XNU 13.5."""
+    hunk = (
+        "@@ -222,6 +222,9 @@\n"
+        " struct IORPC {\n"
+        " \tIORPCMessageMach * message;\n"
+        " \tIORPCMessageMach * reply;\n"
+        " \tuint32_t           sendSize;\n"
+        " \tuint32_t           replySize;\n"
+        "+#if KERNEL\n"
+        "+\tIORPCMessage     * kernelContent;\n"
+        "+#endif /* KERNEL */\n"
+        " };\n"
+    )
+    patch_text = (
+        "--- a/iokit/DriverKit/IORPC.h\n"
+        "+++ b/iokit/DriverKit/IORPC.h\n"
+        + hunk
+        + "--- a/iokit/IOKit/IORPC.h\n"
+        + "+++ b/iokit/IOKit/IORPC.h\n"
+        + hunk
+    )
+    (profile / '0095-giulia-xcode26-iorpc.patch').write_text(patch_text, encoding='utf-8', newline='\n')
+
+
 def emit_sandbox_ext_patch(profile: Path, repo: Path):
     """Emit 0094-giulia-sandbox-ext.patch when 0050-sweet-sandbox-policy.patch is present."""
     if not (profile / '0050-sweet-sandbox-policy.patch').is_file():
@@ -885,6 +910,7 @@ def main():
     emit_cpufreq_patch(a.out, Path(__file__).resolve().parents[1], has_gui=a.gui)
     emit_battery_patch(a.out, Path(__file__).resolve().parents[1])
     emit_sandbox_ext_patch(a.out, Path(__file__).resolve().parents[1])
+    emit_xcode26_iorpc_patch(a.out)
     (a.out/'capture-debug.ps1').write_text(capture)
     for name in ('debug-terminal.cmd', 'debug_terminal.py', 'ios16_screen.py', 'ios16_screen_viewer.html', 'terminal-requirements.txt'):
         shutil.copyfile(Path(__file__).resolve().parents[1]/'scripts'/name, a.out/name)
