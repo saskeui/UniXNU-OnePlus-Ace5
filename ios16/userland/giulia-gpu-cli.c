@@ -9,6 +9,8 @@
  *   compute        : 4-BO 64-thread A750v2 ir3 compute shader dispatch
  *                    (verifies all 64 dwords: w0=0xb750c0de, wN=0xbefefbe4,
  *                    crc=0xc5355dc9)
+ *   bench [iters]  : timed multi-dispatch A750v2 ir3 compute throughput
+ *                    benchmark using live 19.2 MHz ALWAYS_ON_COUNTER ticks
  *
  * Build standalone on macOS for /var/jb on iOS 16:
  *   ./build-gpu-cli.sh /path/to/new-output-dir
@@ -16,7 +18,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <mach/mach.h>
 #include <IOKit/IOKitLib.h>
@@ -34,6 +38,9 @@
 #define GIULIA_CLI_COMPUTE_WN        0xbefefbe4u
 #define GIULIA_CLI_COMPUTE_CRC       0xc5355dc9u
 #define GIULIA_CLI_TIMEOUT_NS        UINT64_C(2000000000)
+#define GIULIA_CLI_BENCH_DEF_ITERS   20u
+#define GIULIA_CLI_BENCH_MAX_ITERS   500u
+#define GIULIA_CLI_AON_HZ            UINT64_C(19200000)
 
 static void giulia_cli_barrier(void)
 {
@@ -48,11 +55,12 @@ static void giulia_cli_usage(FILE *out, const char *argv0)
 {
     const char *prog = (argv0 && argv0[0] != '\0') ? argv0 : "giulia-gpu-cli";
     fprintf(out,
-            "usage: %s [info|smoke|compute]\n"
-            "  info    query all GGU_PARAM_* values and live 19.2 MHz timestamp\n"
-            "  smoke   run 2-BO CP_MEM_WRITE verification (default when omitted)\n"
-            "  compute run 4-BO 64-thread A750v2 ir3 compute shader verification\n",
-            prog);
+            "usage: %s [info|smoke|compute|bench [iters]]\n"
+            "  info          query all GGU_PARAM_* values and live 19.2 MHz timestamp\n"
+            "  smoke         run 2-BO CP_MEM_WRITE verification (default when omitted)\n"
+            "  compute       run 4-BO 64-thread A750v2 ir3 compute shader verification\n"
+            "  bench [iters] run timed multi-dispatch ir3 compute benchmark (1..%u, default %u)\n",
+            prog, (unsigned)GIULIA_CLI_BENCH_MAX_ITERS, (unsigned)GIULIA_CLI_BENCH_DEF_ITERS);
 }
 
 static int giulia_cli_get_param(io_connect_t conn, uint32_t param,
@@ -462,33 +470,206 @@ cleanup:
     return rc;
 }
 
+static uint64_t giulia_cli_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static int giulia_cli_cmd_bench(io_connect_t conn, uint32_t iters)
+{
+    struct ggu_gem_new_rsp ib_bo, sh_bo, src_bo, dst_bo;
+    mach_vm_address_t ib_addr = 0u, sh_addr = 0u, src_addr = 0u, dst_addr = 0u;
+    mach_vm_size_t ib_size = 0u, sh_size = 0u, src_size = 0u, dst_size = 0u;
+    struct ggu_submit_ib_rsp srsp;
+    struct ggu_wait_fence_rsp wrsp;
+    struct ggu_get_param_rsp ts_start, ts_end;
+    int rc = 1;
+
+    memset(&ib_bo, 0, sizeof(ib_bo));
+    memset(&sh_bo, 0, sizeof(sh_bo));
+    memset(&src_bo, 0, sizeof(src_bo));
+    memset(&dst_bo, 0, sizeof(dst_bo));
+
+    if (iters < 1u || iters > GIULIA_CLI_BENCH_MAX_ITERS) {
+        fprintf(stderr, "FAIL: bench iters=%u out of range [1..%u]\n",
+                (unsigned)iters, (unsigned)GIULIA_CLI_BENCH_MAX_ITERS);
+        return 2;
+    }
+
+    if (giulia_cli_check_ready(conn) != 0)
+        goto cleanup;
+
+    if (giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &ib_bo) != 0 ||
+        giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &sh_bo) != 0 ||
+        giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &src_bo) != 0 ||
+        giulia_cli_gem_new(conn, GG_A750_CS_BO_BYTES, GGU_BO_WC, &dst_bo) != 0) {
+        goto cleanup;
+    }
+
+    if (giulia_cli_map_bo(conn, "ib_bo", ib_bo.handle, GG_A750_CS_BO_BYTES, &ib_addr, &ib_size) != 0 ||
+        giulia_cli_map_bo(conn, "sh_bo", sh_bo.handle, GG_A750_CS_BO_BYTES, &sh_addr, &sh_size) != 0 ||
+        giulia_cli_map_bo(conn, "src_bo", src_bo.handle, GG_A750_CS_BO_BYTES, &src_addr, &src_size) != 0 ||
+        giulia_cli_map_bo(conn, "dst_bo", dst_bo.handle, GG_A750_CS_BO_BYTES, &dst_addr, &dst_size) != 0) {
+        goto cleanup;
+    }
+
+    {
+        uint32_t *ib_words = GGU_PTR_CAST(uint32_t *, GGU_CAST(uintptr_t, ib_addr));
+        uint32_t *sh_words = GGU_PTR_CAST(uint32_t *, GGU_CAST(uintptr_t, sh_addr));
+        uint32_t *src_words = GGU_PTR_CAST(uint32_t *, GGU_CAST(uintptr_t, src_addr));
+        volatile uint32_t *dst_words = GGU_PTR_CAST(volatile uint32_t *, GGU_CAST(uintptr_t, dst_addr));
+        uint32_t pos = 0u, i, iter;
+        uint32_t mis = GG_A750_CS_CORE_WORDS, first_idx = 0u, first_val = 0u, crc = 0u;
+        uint32_t min_us = UINT32_MAX, max_us = 0u;
+        uint64_t sum_us = 0u, t0_ns, t1_ns, wall_us, gpu_ticks, gpu_us, dps;
+        uint32_t w0, wN;
+        int ok;
+
+        for (i = 0u; i < GG_A750_CS_CORE_WORDS; ++i) {
+            src_words[i] = gg_a750_compute_core_input(i);
+            dst_words[i] = GG_A750_CS_SENTINEL_CORE;
+        }
+
+        if (gg_a750_compute_build_core_shader(sh_words, GG_A750_CS_SHADER_DWORDS,
+                                              src_bo.iova, dst_bo.iova,
+                                              GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY) != GGU_OK ||
+            gg_a750_compute_build_core_ib1(ib_words, 512u, &pos, sh_bo.iova, 1) != GGU_OK) {
+            fprintf(stderr, "FAIL: bench ir3 compute shader or IB1 build failed\n");
+            goto cleanup;
+        }
+        giulia_cli_barrier();
+
+        /* Warmup dispatch + correctness check */
+        if (giulia_cli_submit_and_wait(conn, ib_bo.handle, ib_bo.iova, pos, &srsp, &wrsp) != 0)
+            goto cleanup;
+        giulia_cli_barrier();
+        ok = gg_a750_compute_verify_core_vol(dst_words, GG_A750_CS_CORE_WORDS,
+                                             GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY,
+                                             &mis, &first_idx, &first_val, &crc);
+        if (!ok || mis != 0u || crc != GIULIA_CLI_COMPUTE_CRC) {
+            fprintf(stderr, "FAIL: bench warmup mismatch mis=%u crc=0x%08x\n",
+                    (unsigned)mis, (unsigned)crc);
+            goto cleanup;
+        }
+
+        if (giulia_cli_get_param(conn, GGU_PARAM_TIMESTAMP, &ts_start) != 0)
+            goto cleanup;
+        t0_ns = giulia_cli_now_ns();
+
+        for (iter = 0u; iter < iters; ++iter) {
+            if (iter + 1u == iters) {
+                for (i = 0u; i < GG_A750_CS_CORE_WORDS; ++i)
+                    dst_words[i] = GG_A750_CS_SENTINEL_CORE;
+                giulia_cli_barrier();
+            }
+            if (giulia_cli_submit_and_wait(conn, ib_bo.handle, ib_bo.iova, pos, &srsp, &wrsp) != 0) {
+                fprintf(stderr, "FAIL: bench iter %u/%u failed\n",
+                        (unsigned)(iter + 1u), (unsigned)iters);
+                goto cleanup;
+            }
+            if (wrsp.elapsed_us < min_us)
+                min_us = wrsp.elapsed_us;
+            if (wrsp.elapsed_us > max_us)
+                max_us = wrsp.elapsed_us;
+            sum_us += (uint64_t)wrsp.elapsed_us;
+        }
+
+        t1_ns = giulia_cli_now_ns();
+        if (giulia_cli_get_param(conn, GGU_PARAM_TIMESTAMP, &ts_end) != 0)
+            goto cleanup;
+        giulia_cli_barrier();
+
+        w0 = dst_words[0];
+        wN = dst_words[GG_A750_CS_CORE_WORDS - 1u];
+        ok = gg_a750_compute_verify_core_vol(dst_words, GG_A750_CS_CORE_WORDS,
+                                             GG_A750_CS_MUL_KEY, GG_A750_CS_XOR_KEY,
+                                             &mis, &first_idx, &first_val, &crc);
+        if (!ok || mis != 0u || w0 != GIULIA_CLI_COMPUTE_W0 ||
+            wN != GIULIA_CLI_COMPUTE_WN || crc != GIULIA_CLI_COMPUTE_CRC) {
+            fprintf(stderr, "FAIL: bench final verify mismatch mis=%u crc=0x%08x\n",
+                    (unsigned)mis, (unsigned)crc);
+            goto cleanup;
+        }
+
+        wall_us = (t1_ns > t0_ns) ? ((t1_ns - t0_ns) / UINT64_C(1000)) : 1u;
+        if (wall_us == 0u)
+            wall_us = 1u;
+        gpu_ticks = (ts_end.value >= ts_start.value) ? (ts_end.value - ts_start.value) : 0u;
+        gpu_us = (gpu_ticks * UINT64_C(1000000)) / GIULIA_CLI_AON_HZ;
+        dps = ((uint64_t)iters * UINT64_C(1000000)) / wall_us;
+
+        printf("PASS: bench iters=%u wall_us=%llu gpu_us=%llu gpu_ticks=%llu "
+               "kern_avg_us=%llu kern_min_us=%u kern_max_us=%u dispatches_per_sec=%llu "
+               "fence=%llu crc=0x%08x\n",
+               (unsigned)iters,
+               (unsigned long long)wall_us,
+               (unsigned long long)gpu_us,
+               (unsigned long long)gpu_ticks,
+               (unsigned long long)(sum_us / (uint64_t)iters),
+               (unsigned)min_us,
+               (unsigned)max_us,
+               (unsigned long long)dps,
+               (unsigned long long)srsp.fence_seq64,
+               (unsigned)crc);
+        rc = 0;
+    }
+
+cleanup:
+    if (dst_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, dst_bo.handle, mach_task_self(), dst_addr);
+    if (src_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, src_bo.handle, mach_task_self(), src_addr);
+    if (sh_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, sh_bo.handle, mach_task_self(), sh_addr);
+    if (ib_addr != 0u)
+        (void)IOConnectUnmapMemory64(conn, ib_bo.handle, mach_task_self(), ib_addr);
+    giulia_cli_gem_close(conn, dst_bo.handle);
+    giulia_cli_gem_close(conn, src_bo.handle);
+    giulia_cli_gem_close(conn, sh_bo.handle);
+    giulia_cli_gem_close(conn, ib_bo.handle);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
-    enum { CMD_SMOKE = 0, CMD_INFO = 1, CMD_COMPUTE = 2 } cmd = CMD_SMOKE;
+    enum { CMD_SMOKE = 0, CMD_INFO = 1, CMD_COMPUTE = 2, CMD_BENCH = 3 } cmd = CMD_SMOKE;
+    uint32_t bench_iters = GIULIA_CLI_BENCH_DEF_ITERS;
     io_service_t svc = IO_OBJECT_NULL;
     io_connect_t conn = IO_OBJECT_NULL;
     kern_return_t kr;
     int rc = 1;
 
-    if (argc == 2) {
-        if (strcmp(argv[1], "smoke") == 0) {
+    if (argc >= 2) {
+        if (strcmp(argv[1], "smoke") == 0 && argc == 2) {
             cmd = CMD_SMOKE;
-        } else if (strcmp(argv[1], "info") == 0) {
+        } else if (strcmp(argv[1], "info") == 0 && argc == 2) {
             cmd = CMD_INFO;
-        } else if (strcmp(argv[1], "compute") == 0) {
+        } else if (strcmp(argv[1], "compute") == 0 && argc == 2) {
             cmd = CMD_COMPUTE;
-        } else if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 ||
-                   strcmp(argv[1], "help") == 0) {
+        } else if (strcmp(argv[1], "bench") == 0 && argc <= 3) {
+            cmd = CMD_BENCH;
+            if (argc == 3) {
+                char *endp = NULL;
+                unsigned long v = strtoul(argv[2], &endp, 10);
+                if (!endp || *endp != '\0' || v < 1ul || v > (unsigned long)GIULIA_CLI_BENCH_MAX_ITERS) {
+                    fprintf(stderr, "FAIL: invalid bench iterations '%s' (1..%u)\n",
+                            argv[2], (unsigned)GIULIA_CLI_BENCH_MAX_ITERS);
+                    return 2;
+                }
+                bench_iters = (uint32_t)v;
+            }
+        } else if ((strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 ||
+                    strcmp(argv[1], "help") == 0) && argc == 2) {
             giulia_cli_usage(stdout, argv[0]);
             return 0;
         } else {
-            fprintf(stderr, "FAIL: unknown subcommand '%s'\n", argv[1]);
+            fprintf(stderr, "FAIL: unknown or invalid subcommand '%s'\n", argv[1]);
             giulia_cli_usage(stderr, argv[0]);
             return 2;
         }
-    } else if (argc > 2) {
-        giulia_cli_usage(stderr, argv[0]);
-        return 2;
     }
 
     svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GiuliaGPU"));
@@ -511,6 +692,9 @@ int main(int argc, char **argv)
         break;
     case CMD_COMPUTE:
         rc = giulia_cli_cmd_compute(conn);
+        break;
+    case CMD_BENCH:
+        rc = giulia_cli_cmd_bench(conn, bench_iters);
         break;
     case CMD_SMOKE:
     default:

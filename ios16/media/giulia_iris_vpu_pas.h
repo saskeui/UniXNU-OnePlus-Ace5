@@ -114,26 +114,27 @@ extern "C" {
 #define GIVP_HFI_DEC_BUF_TOTAL_BYTES    (GIVP_HFI_DEC_BITSTREAM_BYTES + GIVP_HFI_H264_PERSIST_PAGES)
 #define GIVP_HFI_DEC_BUF_ALLOC_BYTES    UINT32_C(0x0007c000)
 /* Full SM8650 Iris v3.3 (num_vpp_pipe=4) 320x240 H.264 IDR -> NV12 IOVA layout.
- * Strictly disjoint from firmware uc_region [0x25800000..0x25900000). */
+ * Strictly disjoint from firmware uc_region [0x25800000..0x25900000).
+ * Sized for up to 20 COMV/DPB/RAW buffers (covers H.264 Level 2.0 MIN_OUT=18). */
 #define GIVP_HFI_NUM_VPP_PIPES_SM8650   UINT32_C(4)
-#define GIVP_HFI_DEC_COMV_POOL_COUNT    UINT32_C(8)
-#define GIVP_HFI_DEC_DPB_POOL_MAX       UINT32_C(8)
-#define GIVP_HFI_DEC_RAW_POOL_MAX       UINT32_C(8)
+#define GIVP_HFI_DEC_COMV_POOL_COUNT    UINT32_C(20)
+#define GIVP_HFI_DEC_DPB_POOL_MAX       UINT32_C(20)
+#define GIVP_HFI_DEC_RAW_POOL_MAX       UINT32_C(20)
 #define GIVP_HFI_DEC_DEFAULT_MIN_OUT    UINT32_C(4)
 #define GIVP_HFI_DEC_SMMU_EXTRA_MAX     UINT32_C(1024)
 #define GIVP_SMMU_HFI_DEC_BS_IOVA       UINT32_C(0x25a00000)
 #define GIVP_SMMU_HFI_DEC_PERSIST_IOVA  UINT32_C(0x25a01000)
-#define GIVP_SMMU_HFI_DEC_COMV_IOVA     UINT32_C(0x25a7b000)
-#define GIVP_SMMU_HFI_DEC_COMV_PAGES    UINT32_C(0x00055000)
 #define GIVP_SMMU_HFI_DEC_NONCOMV_IOVA  UINT32_C(0x25ad0000)
 #define GIVP_SMMU_HFI_DEC_NONCOMV_PAGES UINT32_C(0x00088000)
 #define GIVP_SMMU_HFI_DEC_LINE_IOVA     UINT32_C(0x25b58000)
 #define GIVP_SMMU_HFI_DEC_LINE_PAGES    UINT32_C(0x000a8000)
 #define GIVP_SMMU_HFI_DEC_BIN_IOVA      UINT32_C(0x25c00000)
 #define GIVP_SMMU_HFI_DEC_BIN_PAGES     UINT32_C(0x00564000)
-#define GIVP_SMMU_HFI_DEC_DPB_BASE_IOVA UINT32_C(0x26200000)
+#define GIVP_SMMU_HFI_DEC_COMV_IOVA     UINT32_C(0x26200000)
+#define GIVP_SMMU_HFI_DEC_COMV_PAGES    UINT32_C(0x000d4000)
+#define GIVP_SMMU_HFI_DEC_DPB_BASE_IOVA UINT32_C(0x26400000)
 #define GIVP_SMMU_HFI_DEC_DPB_STRIDE    UINT32_C(0x00026000)
-#define GIVP_SMMU_HFI_DEC_RAW_BASE_IOVA UINT32_C(0x26400000)
+#define GIVP_SMMU_HFI_DEC_RAW_BASE_IOVA UINT32_C(0x26800000)
 #define GIVP_SMMU_HFI_DEC_RAW_STRIDE    UINT32_C(0x00024000)
 #define GIVP_SMMU_ASID_BASE             UINT32_C(0x5600)
 #define GIVP_SMMU_SMR_VALID_BIT         UINT32_C(0x80000000)
@@ -5584,6 +5585,52 @@ static inline int givp_dec_send_out_cfg_and_psc(const struct givp_ops *ops,
     res->out_cfg_rc = 0u;
     givp_sess_emit_rc(log_fn, log_cookie, "step=dec_out_cfg_done", 0u);
 
+    /* 1b. Upstream iris_process_streamon_output(): update COMV_BUF_COUNT (if PSC
+     * min_out differs and fits within our pre-sized COMV pool) and assert STAGE +
+     * PIPE on HFI_PORT_NONE BEFORE SUBSCRIBE_MODE(PSC) + HFI_CMD_START(RAW). */
+    {
+        uint32_t work_stage = (dec_w < UINT32_C(1280) && dec_h < UINT32_C(720))
+            ? GIVP_HFI_STAGE_1 : GIVP_HFI_STAGE_2;
+        uint32_t work_pipe = GIVP_HFI_NUM_VPP_PIPES_SM8650;
+
+        if (res->psc_min_out > 0u && res->psc_min_out != cfg->comv_count
+            && res->psc_min_out <= GIVP_HFI_DEC_COMV_POOL_COUNT) {
+            pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+                tx_buf, (uint32_t)sizeof(tx_buf),
+                ring->next_header_id++, ring->next_packet_id++,
+                cfg->session_id, GIVP_HFI_PORT_BITSTREAM,
+                GIVP_HFI_PROP_COMV_BUF_COUNT, GIVP_HFI_PAYLOAD_U32,
+                res->psc_min_out);
+            if (pkt_bytes == 0u
+                || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
+                return GIVP_ERR_HFI_SESS_PROPS;
+            }
+            ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+        }
+
+        pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+            tx_buf, (uint32_t)sizeof(tx_buf),
+            ring->next_header_id++, ring->next_packet_id++,
+            cfg->session_id, GIVP_HFI_PORT_NONE,
+            GIVP_HFI_PROP_STAGE, GIVP_HFI_PAYLOAD_U32, work_stage);
+        if (pkt_bytes == 0u
+            || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
+            return GIVP_ERR_HFI_SESS_PROPS;
+        }
+        ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+
+        pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+            tx_buf, (uint32_t)sizeof(tx_buf),
+            ring->next_header_id++, ring->next_packet_id++,
+            cfg->session_id, GIVP_HFI_PORT_NONE,
+            GIVP_HFI_PROP_PIPE, GIVP_HFI_PAYLOAD_U32, work_pipe);
+        if (pkt_bytes == 0u
+            || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
+            return GIVP_ERR_HFI_SESS_PROPS;
+        }
+        ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
+    }
+
     /* 2. SUBSCRIBE_MODE(PORT_SETTINGS_CHANGE) on HFI_PORT_RAW. */
     pkt_id = ring->next_packet_id++;
     pkt_bytes = givp_hfi_session_build_subscribe_mode_pkt(
@@ -5675,36 +5722,7 @@ static inline int givp_dec_send_out_cfg_and_psc(const struct givp_ops *ops,
         ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
     }
 
-    /* 4. Re-assert STAGE and PIPE on HFI_PORT_NONE (upstream iris_process_streamon_output). */
-    {
-        uint32_t work_stage = (dec_w < UINT32_C(1280) && dec_h < UINT32_C(720))
-            ? GIVP_HFI_STAGE_1 : GIVP_HFI_STAGE_2;
-        uint32_t work_pipe = GIVP_HFI_NUM_VPP_PIPES_SM8650;
-
-        pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
-            tx_buf, (uint32_t)sizeof(tx_buf),
-            ring->next_header_id++, ring->next_packet_id++,
-            cfg->session_id, GIVP_HFI_PORT_NONE,
-            GIVP_HFI_PROP_STAGE, GIVP_HFI_PAYLOAD_U32, work_stage);
-        if (pkt_bytes == 0u
-            || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
-            return GIVP_ERR_HFI_SESS_PROPS;
-        }
-        ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
-
-        pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
-            tx_buf, (uint32_t)sizeof(tx_buf),
-            ring->next_header_id++, ring->next_packet_id++,
-            cfg->session_id, GIVP_HFI_PORT_NONE,
-            GIVP_HFI_PROP_PIPE, GIVP_HFI_PAYLOAD_U32, work_pipe);
-        if (pkt_bytes == 0u
-            || givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st) != GIVP_OK) {
-            return GIVP_ERR_HFI_SESS_PROPS;
-        }
-        ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
-    }
-
-    /* 5. SUBSCRIBE_MODE(PROPERTY: PICTURE_TYPE, CABAC_SESSION) on HFI_PORT_RAW. */
+    /* 4. SUBSCRIBE_MODE(PROPERTY: PICTURE_TYPE, CABAC_SESSION) on HFI_PORT_RAW. */
     {
         static const uint32_t k_out_props[2] = {
             GIVP_HFI_PROP_PICTURE_TYPE,
@@ -5775,6 +5793,21 @@ static inline int givp_dec_send_input_props(const struct givp_ops *ops,
         ? GIVP_HFI_STAGE_1 : GIVP_HFI_STAGE_2;
 
     st->pas_step = GIVP_STEP_HFI_SESS_PROPS;
+
+    /* 0. HFI_PROP_DEC_DEFAULT_HEADER=0 (upstream iris_hfi_gen2_session_open). */
+    pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
+        tx_buf, (uint32_t)sizeof(tx_buf),
+        ring->next_header_id++, ring->next_packet_id++,
+        cfg->session_id, GIVP_HFI_PORT_BITSTREAM,
+        GIVP_HFI_PROP_DEC_DEFAULT_HDR, GIVP_HFI_PAYLOAD_U32, 0u);
+    if (pkt_bytes == 0u) {
+        return GIVP_ERR_HFI_SESS_PROPS;
+    }
+    rc = givp_hfi_queue_write(ops, ring, GIVP_HFI_QID_CMD, tx_buf, pkt_bytes, st);
+    if (rc != GIVP_OK) {
+        return rc;
+    }
+    ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
 
     /* 1. HFI_PROP_BITSTREAM_RESOLUTION (PORT_BITSTREAM, PAYLOAD_U32) */
     pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
@@ -6509,6 +6542,8 @@ struct givp_smmu_region {
     uint32_t bytes;
 };
 
+#define GIVP_SMMU_EXTRA_SID_MAX         UINT32_C(4)
+
 struct givp_smmu_map_spec {
     uint64_t table_pa;
     uint64_t qtbl_pa;
@@ -6525,6 +6560,9 @@ struct givp_smmu_map_spec {
     uint32_t use_wb_pte;
     uint32_t extra_region_count;
     uint32_t tables_bytes;
+    uint32_t extra_sid_count;
+    uint32_t extra_sids[GIVP_SMMU_EXTRA_SID_MAX];
+    uint32_t reserved_sid_pad;
 };
 
 struct givp_smmu_state {
@@ -6532,6 +6570,7 @@ struct givp_smmu_state {
     uint64_t qtbl_pa;
     uint64_t sfr_pa;
     uint64_t fault_far;
+    uint64_t gfault_far;
     uint32_t idr0;
     uint32_t idr1;
     uint32_t idr2;
@@ -6555,6 +6594,14 @@ struct givp_smmu_state {
     uint32_t fault_fsr;
     uint32_t fault_fsynr0;
     uint32_t fault_fsynr1;
+    uint32_t gfault_fsr;
+    uint32_t gfault_fsynr0;
+    uint32_t gfault_fsynr1;
+    uint32_t extra_sid_attached;
+    uint32_t extra_sids[GIVP_SMMU_EXTRA_SID_MAX];
+    uint32_t extra_slots[GIVP_SMMU_EXTRA_SID_MAX];
+    uint32_t extra_old_smr[GIVP_SMMU_EXTRA_SID_MAX];
+    uint32_t extra_old_s2cr[GIVP_SMMU_EXTRA_SID_MAX];
     uint32_t smmu_writes;
     uint32_t probed;
     uint32_t changed;
@@ -6634,17 +6681,26 @@ static inline void givp_smmu_snapshot_fault(const struct givp_smmu_io *io,
     uint32_t base;
     uint32_t far_lo;
     uint32_t far_hi;
+    uint32_t gfar_lo;
+    uint32_t gfar_hi;
 
     if (!io || !io->read32 || !st || !st->probed || st->cb >= GIVP_SMMU_NUM_CB) {
         return;
     }
     base = givp_smmu_cb_off(st->cb);
-    st->fault_fsr    = givp_smmu_r(io, base + UINT32_C(0x58));
-    far_lo           = givp_smmu_r(io, base + UINT32_C(0x60));
-    far_hi           = givp_smmu_r(io, base + UINT32_C(0x64));
-    st->fault_far    = ((uint64_t)far_hi << 32u) | (uint64_t)far_lo;
-    st->fault_fsynr0 = givp_smmu_r(io, base + UINT32_C(0x68));
-    st->fault_fsynr1 = givp_smmu_r(io, base + UINT32_C(0x6c));
+    st->fault_fsr     = givp_smmu_r(io, base + UINT32_C(0x58));
+    far_lo            = givp_smmu_r(io, base + UINT32_C(0x60));
+    far_hi            = givp_smmu_r(io, base + UINT32_C(0x64));
+    st->fault_far     = ((uint64_t)far_hi << 32u) | (uint64_t)far_lo;
+    st->fault_fsynr0  = givp_smmu_r(io, base + UINT32_C(0x68));
+    st->fault_fsynr1  = givp_smmu_r(io, base + UINT32_C(0x6c));
+    /* Global SMMU fault registers (GR0 +0x40..0x54) capture unmatched StreamIDs. */
+    gfar_lo           = givp_smmu_r(io, UINT32_C(0x40));
+    gfar_hi           = givp_smmu_r(io, UINT32_C(0x44));
+    st->gfault_far    = ((uint64_t)gfar_hi << 32u) | (uint64_t)gfar_lo;
+    st->gfault_fsr    = givp_smmu_r(io, UINT32_C(0x48));
+    st->gfault_fsynr0 = givp_smmu_r(io, UINT32_C(0x50));
+    st->gfault_fsynr1 = givp_smmu_r(io, UINT32_C(0x54));
 }
 
 /* Strictly read-only apps_smmu@15000000 audit for Iris SID 0x1940 (zero writes). */
@@ -7066,6 +7122,18 @@ static inline int givp_smmu_detach(const struct givp_smmu_io *io,
     }
 
     base = givp_smmu_cb_off(st->cb);
+    {
+        uint32_t ei;
+        for (ei = 0u; ei < st->extra_sid_attached; ++ei) {
+            uint32_t eslot = st->extra_slots[ei];
+            givp_smmu_w(io, st, UINT32_C(0xc00) + eslot * 4u, GIVP_SMMU_S2CR_FAULT);
+            if (givp_smmu_r(io, UINT32_C(0xc00) + eslot * 4u) != GIVP_SMMU_S2CR_FAULT) {
+                st->quarantined = 1u;
+                st->error = GIVP_SMMU_ERR_RESTORE;
+                return GIVP_SMMU_ERR_RESTORE;
+            }
+        }
+    }
     givp_smmu_w(io, st, UINT32_C(0xc00) + st->slot * 4u, GIVP_SMMU_S2CR_FAULT);
     if (givp_smmu_r(io, UINT32_C(0xc00) + st->slot * 4u) != GIVP_SMMU_S2CR_FAULT) {
         st->quarantined = 1u;
@@ -7084,6 +7152,21 @@ static inline int givp_smmu_detach(const struct givp_smmu_io *io,
         return GIVP_SMMU_ERR_TLB_TMO;
     }
     /* Restore SMR first so an originally unused slot is invalidated before S2CR. */
+    {
+        uint32_t ei;
+        for (ei = 0u; ei < st->extra_sid_attached; ++ei) {
+            uint32_t eslot = st->extra_slots[ei];
+            givp_smmu_w(io, st, UINT32_C(0x800) + eslot * 4u, st->extra_old_smr[ei]);
+            givp_smmu_w(io, st, UINT32_C(0xc00) + eslot * 4u, st->extra_old_s2cr[ei]);
+            if (givp_smmu_r(io, UINT32_C(0x800) + eslot * 4u) != st->extra_old_smr[ei]
+                || givp_smmu_r(io, UINT32_C(0xc00) + eslot * 4u) != st->extra_old_s2cr[ei]) {
+                st->quarantined = 1u;
+                st->error = GIVP_SMMU_ERR_RESTORE;
+                return GIVP_SMMU_ERR_RESTORE;
+            }
+        }
+        st->extra_sid_attached = 0u;
+    }
     givp_smmu_w(io, st, UINT32_C(0x800) + st->slot * 4u, st->old_smr);
     givp_smmu_w(io, st, UINT32_C(0xc00) + st->slot * 4u, st->old_s2cr);
     if (givp_smmu_r(io, UINT32_C(0x800) + st->slot * 4u) != st->old_smr
@@ -7187,6 +7270,77 @@ static inline int givp_smmu_attach(const struct givp_smmu_io *io,
     if ((st->old_smr & GIVP_SMMU_SMR_VALID_BIT) == 0u) {
         givp_smmu_w(io, st, UINT32_C(0x800) + st->slot * 4u,
                     GIVP_SMMU_SMR_VALID_BIT | (sid & UINT32_C(0x7fff)));
+    }
+
+    /* Optional sibling SIDs sharing the same SMMU context bank (e.g. msm_cam_smmu_icp). */
+    if (spec->extra_sid_count > GIVP_SMMU_EXTRA_SID_MAX) {
+        st->error = GIVP_SMMU_ERR_ARG;
+        (void)givp_smmu_detach(io, st);
+        return GIVP_SMMU_ERR_ARG;
+    }
+    {
+        uint32_t ei;
+        for (ei = 0u; ei < spec->extra_sid_count; ++ei) {
+            uint32_t esid = spec->extra_sids[ei];
+            uint32_t eslot = GIVP_SMMU_NUM_SMR;
+            uint32_t efree = GIVP_SMMU_NUM_SMR;
+            uint32_t ematches = 0u;
+            uint32_t si;
+
+            if (esid == 0u || (esid & ~UINT32_C(0x7fff)) != 0u || esid == sid) {
+                continue;
+            }
+            for (si = 0u; si < GIVP_SMMU_NUM_SMR; ++si) {
+                uint32_t m;
+                uint32_t prev_k;
+                int taken = (si == st->slot) ? 1 : 0;
+                for (prev_k = 0u; prev_k < st->extra_sid_attached; ++prev_k) {
+                    if (st->extra_slots[prev_k] == si) {
+                        taken = 1;
+                    }
+                }
+                m = givp_smmu_r(io, UINT32_C(0x800) + si * 4u);
+                if ((m & GIVP_SMMU_SMR_VALID_BIT) == 0u) {
+                    if (!taken && efree == GIVP_SMMU_NUM_SMR) {
+                        efree = si;
+                    }
+                    continue;
+                }
+                if (givp_smmu_smr_matches(m, esid)) {
+                    if (((m >> 16u) & UINT32_C(0x7fff)) != 0u) {
+                        st->error = GIVP_SMMU_ERR_SHARED_SID;
+                        (void)givp_smmu_detach(io, st);
+                        return GIVP_SMMU_ERR_SHARED_SID;
+                    }
+                    eslot = si;
+                    ++ematches;
+                }
+            }
+            if (ematches > 1u) {
+                st->error = GIVP_SMMU_ERR_SHARED_SID;
+                (void)givp_smmu_detach(io, st);
+                return GIVP_SMMU_ERR_SHARED_SID;
+            }
+            if (eslot == GIVP_SMMU_NUM_SMR) {
+                eslot = efree;
+            }
+            if (eslot == GIVP_SMMU_NUM_SMR) {
+                st->error = GIVP_SMMU_ERR_NO_SLOT;
+                (void)givp_smmu_detach(io, st);
+                return GIVP_SMMU_ERR_NO_SLOT;
+            }
+            st->extra_sids[st->extra_sid_attached] = esid;
+            st->extra_slots[st->extra_sid_attached] = eslot;
+            st->extra_old_smr[st->extra_sid_attached] = givp_smmu_r(io, UINT32_C(0x800) + eslot * 4u);
+            st->extra_old_s2cr[st->extra_sid_attached] = givp_smmu_r(io, UINT32_C(0xc00) + eslot * 4u);
+            ++st->extra_sid_attached;
+            givp_smmu_w(io, st, UINT32_C(0xc00) + eslot * 4u,
+                        GIVP_SMMU_S2CR_TRANS_PRIV | st->cb);
+            if ((st->extra_old_smr[st->extra_sid_attached - 1u] & GIVP_SMMU_SMR_VALID_BIT) == 0u) {
+                givp_smmu_w(io, st, UINT32_C(0x800) + eslot * 4u,
+                            GIVP_SMMU_SMR_VALID_BIT | (esid & UINT32_C(0x7fff)));
+            }
+        }
     }
 
     st->active = 1u;

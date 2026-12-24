@@ -21,6 +21,7 @@ SPECIAL = {
     'giulia_media_sensors_probe.h': 'platform',
     'giulia_iris_vpu_pas.h': 'media',
     'giulia_camera_icp_pas.h': 'camera',
+    'giulia_camera_cci.h': 'camera',
     'giulia_sandbox_ext.h': 'platform',
     'giulia_input_provider.h': 'common',
     'giulia_smmu.h': 'storage',

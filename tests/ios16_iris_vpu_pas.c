@@ -2461,7 +2461,7 @@ static void test_hfi_gen2_h264_decode_probe(void)
           && offsetof(struct givp_hfi_buffer, reserved) == 44u,
           "givp_hfi_buffer exact upstream field offsets");
     CHECK(sizeof(struct givp_smmu_region) == 16u, "givp_smmu_region exact size 16B");
-    CHECK(sizeof(struct givp_smmu_map_spec) == 80u, "givp_smmu_map_spec exact size 80B");
+    CHECK(sizeof(struct givp_smmu_map_spec) == 104u, "givp_smmu_map_spec exact size 104B");
     CHECK(sizeof(struct givp_hfi_decode_cfg) == 152u, "decode_cfg exact size 152B");
     CHECK(sizeof(struct givp_hfi_decode_result) == 388u, "decode_result exact size 388B");
 

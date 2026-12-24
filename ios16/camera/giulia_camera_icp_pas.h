@@ -93,8 +93,13 @@ extern "C" {
 #define GICP_ACE5_UBWC_WRITE_CFG        UINT32_C(0x000161ef)
 
 /* Ace 5 DT `msm_cam_smmu_icp` (apps_smmu@15000000) & HFI IOVA layout
- * (runtime.dts:33267-33355, camera-kernel fw_inc/hfi_reg.h). */
+ * (runtime.dts:33267-33355, camera-kernel fw_inc/hfi_reg.h).
+ * All 5 SIDs share the single `msm_cam_smmu_icp` SMMU context bank. */
 #define GICP_SMMU_SID_ICP               UINT32_C(0x1820)
+#define GICP_SMMU_SID_ICP_EXTRA0        UINT32_C(0x1800)
+#define GICP_SMMU_SID_ICP_EXTRA1        UINT32_C(0x1840)
+#define GICP_SMMU_SID_ICP_EXTRA2        UINT32_C(0x1880)
+#define GICP_SMMU_SID_ICP_EXTRA3        UINT32_C(0x18c0)
 #define GICP_IOVA_FW_UNCACHED_BASE      UINT32_C(0xc0300000)
 #define GICP_IOVA_FW_UNCACHED_BYTES     UINT32_C(0x00400000)
 #define GICP_IOVA_QTBL                  UINT32_C(0xc0300000)
