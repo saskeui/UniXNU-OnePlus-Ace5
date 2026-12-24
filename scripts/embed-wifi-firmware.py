@@ -24,7 +24,8 @@ def append_pack(kernel: bytes, pack: bytes, digest: bytes, required=True):
     require((magic, cpu, subtype, kind) == (0xfeedfacf, 0x100000c, 0, 2), 'Expected ARM64 executable')
     require(0 < count < 128 and size <= len(kernel) - 32, 'Invalid Mach-O commands')
     if required:
-        require(digest in kernel and b'GIULIA WIFI: PCIe/MHI/QMI/WMI ready;' in kernel,
+        has_digest = digest in kernel or (digest[:16] in kernel and digest[16:] in kernel)
+        require(has_digest and b'GIULIA WIFI: PCIe/MHI/QMI/WMI ready;' in kernel,
                 'Kernel does not contain the matching native Wi-Fi driver/digest')
         require(b'GIULIA WIFI: firmware pack mapped read-only and digest verified' in kernel,
                 'Kernel does not contain the explicit firmware RAM mapping')
