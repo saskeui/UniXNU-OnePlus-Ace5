@@ -23,6 +23,12 @@
 /* Frequency ceiling tiers (% of each domain's max LUT frequency). */
 #define GCF_SUSTAINED_PCT         80u
 #define GCF_IDLE_PCT              50u
+#define GCF_ECO_ACTIVE_PCT        60u
+#define GCF_ECO_IDLE_PCT          35u
+#define GCF_BALANCED_ACTIVE_PCT   GCF_SUSTAINED_PCT
+#define GCF_BALANCED_IDLE_PCT     GCF_IDLE_PCT
+#define GCF_PERF_ACTIVE_PCT       100u
+#define GCF_PERF_IDLE_PCT         65u
 #define GCF_THERMAL_WARN_PCT      60u
 #define GCF_THERMAL_CRIT_PCT      40u
 #define GCF_THERMAL_EMERG_PCT     25u
@@ -58,6 +64,13 @@ enum gcf_thermal_level {
     GCF_THERM_WARN   = 1,
     GCF_THERM_CRIT   = 2,
     GCF_THERM_EMERG  = 3,
+};
+
+enum gcf_cpu_profile {
+    GCF_PROFILE_ECO      = 0,
+    GCF_PROFILE_BALANCED = 1,
+    GCF_PROFILE_PERF     = 2,
+    GCF_PROFILE_COUNT    = 3,
 };
 
 struct gcf_domain_desc {
@@ -96,6 +109,48 @@ static inline const char *gcf_thermal_name(unsigned level)
     case GCF_THERM_EMERG:  return "emerg";
     default:               return "unknown";
     }
+}
+
+static inline int gcf_profile_valid(unsigned profile)
+{
+    return profile < (unsigned)GCF_PROFILE_COUNT;
+}
+
+static inline unsigned gcf_profile_clamp(unsigned profile)
+{
+    if (profile >= (unsigned)GCF_PROFILE_COUNT) {
+        return (unsigned)GCF_PROFILE_BALANCED;
+    }
+    return profile;
+}
+
+static inline const char *gcf_profile_name(unsigned profile)
+{
+    switch (profile) {
+    case GCF_PROFILE_ECO:      return "eco";
+    case GCF_PROFILE_BALANCED: return "balanced";
+    case GCF_PROFILE_PERF:     return "perf";
+    default:                   return "unknown";
+    }
+}
+
+/* Return active/idle ceiling percentages for a CPU performance profile.
+ * Out-of-range profiles safely fall back to balanced (80% / 50%). */
+static inline void gcf_profile_ceilings(unsigned profile,
+                                        uint32_t *active_pct,
+                                        uint32_t *idle_pct)
+{
+    uint32_t act = GCF_BALANCED_ACTIVE_PCT;
+    uint32_t idl = GCF_BALANCED_IDLE_PCT;
+    if (profile == (unsigned)GCF_PROFILE_ECO) {
+        act = GCF_ECO_ACTIVE_PCT;
+        idl = GCF_ECO_IDLE_PCT;
+    } else if (profile == (unsigned)GCF_PROFILE_PERF) {
+        act = GCF_PERF_ACTIVE_PCT;
+        idl = GCF_PERF_IDLE_PCT;
+    }
+    if (active_pct) *active_pct = act;
+    if (idle_pct) *idle_pct = idl;
 }
 
 static inline uint32_t gcf_entry_khz(uint32_t entry)
@@ -196,6 +251,7 @@ struct gcf_gov_ctx {
     unsigned state;
     unsigned thermal_level;
     unsigned target_pct;
+    unsigned profile;
     unsigned transitions;
     int initialized;
 };
@@ -204,6 +260,7 @@ struct gcf_gov_decision {
     unsigned state;
     unsigned thermal_level;
     unsigned target_pct;
+    unsigned profile;
     unsigned poll_ms;
     int active;
     int need_boost_wake;
@@ -216,26 +273,43 @@ static inline void gcf_gov_init(struct gcf_gov_ctx *ctx)
     ctx->state = GCF_GOV_ACTIVE;
     ctx->thermal_level = GCF_THERM_NORMAL;
     ctx->target_pct = GCF_SUSTAINED_PCT;
+    ctx->profile = (unsigned)GCF_PROFILE_BALANCED;
     ctx->transitions = 0u;
     ctx->initialized = 0;
 }
 
-/* Evaluate one dynamic governor step. Pure logic, deterministic, zero FP. */
-static inline void gcf_gov_step(struct gcf_gov_ctx *ctx, uint64_t now_ms,
-                                uint64_t last_activity_ms, int display_off,
-                                int32_t peak_dc, int tsens_valid,
-                                struct gcf_gov_decision *out)
+/* Evaluate one dynamic governor step under a requested CPU performance profile.
+ * Pure logic, deterministic, zero FP. TSENS v2 75/85/92 C thermal ceilings
+ * ALWAYS override profile ceilings (thermal safety is never bypassed). */
+static inline void gcf_gov_step_profile(struct gcf_gov_ctx *ctx, uint64_t now_ms,
+                                        uint64_t last_activity_ms, int display_off,
+                                        int32_t peak_dc, int tsens_valid,
+                                        unsigned profile,
+                                        struct gcf_gov_decision *out)
 {
-    if (!ctx || !out) return;
-    unsigned prev_state = ctx->state;
-    unsigned prev_therm = ctx->thermal_level;
-    unsigned therm = gcf_thermal_update(prev_therm, peak_dc, tsens_valid);
-    unsigned therm_cap = gcf_thermal_cap_pct(therm);
+    unsigned prev_state;
+    unsigned prev_therm;
+    unsigned prev_profile;
+    unsigned eff_profile;
+    unsigned therm;
+    unsigned therm_cap;
     unsigned next_state;
     unsigned target_pct;
     unsigned poll_ms;
+    uint32_t act_pct = GCF_BALANCED_ACTIVE_PCT;
+    uint32_t idle_pct = GCF_BALANCED_IDLE_PCT;
     int active = 0;
     int need_boost_wake = 0;
+    int changed;
+
+    if (!ctx || !out) return;
+    prev_state = ctx->state;
+    prev_therm = ctx->thermal_level;
+    prev_profile = ctx->profile;
+    eff_profile = gcf_profile_clamp(profile);
+    gcf_profile_ceilings(eff_profile, &act_pct, &idle_pct);
+    therm = gcf_thermal_update(prev_therm, peak_dc, tsens_valid);
+    therm_cap = gcf_thermal_cap_pct(therm);
 
     if (display_off != 0) {
         next_state = GCF_GOV_DARK;
@@ -244,9 +318,10 @@ static inline void gcf_gov_step(struct gcf_gov_ctx *ctx, uint64_t now_ms,
         active = 0;
         need_boost_wake = 1;
     } else {
+        unsigned base_pct;
         active = (now_ms <= last_activity_ms) ||
             ((now_ms - last_activity_ms) < GCF_IDLE_TIMEOUT_MS);
-        unsigned base_pct = active ? GCF_SUSTAINED_PCT : GCF_IDLE_PCT;
+        base_pct = active ? (unsigned)act_pct : (unsigned)idle_pct;
         if (therm_cap < base_pct) {
             target_pct = therm_cap;
             next_state = GCF_GOV_THERMAL;
@@ -258,22 +333,36 @@ static inline void gcf_gov_step(struct gcf_gov_ctx *ctx, uint64_t now_ms,
         need_boost_wake = active ? 0 : 1;
     }
 
-    int changed = !ctx->initialized || (next_state != prev_state) ||
-        (therm != prev_therm) || (target_pct != ctx->target_pct);
+    changed = !ctx->initialized || (next_state != prev_state) ||
+        (therm != prev_therm) || (target_pct != ctx->target_pct) ||
+        (eff_profile != prev_profile);
     if (ctx->initialized && (next_state != prev_state || therm != prev_therm)) {
         ctx->transitions++;
     }
     ctx->state = next_state;
     ctx->thermal_level = therm;
     ctx->target_pct = target_pct;
+    ctx->profile = eff_profile;
     ctx->initialized = 1;
 
     out->state = next_state;
     out->thermal_level = therm;
     out->target_pct = target_pct;
+    out->profile = eff_profile;
     out->poll_ms = poll_ms;
     out->active = active;
     out->need_boost_wake = need_boost_wake;
     out->changed = changed;
+}
+
+/* Evaluate one dynamic governor step using ctx->profile (default balanced). */
+static inline void gcf_gov_step(struct gcf_gov_ctx *ctx, uint64_t now_ms,
+                                uint64_t last_activity_ms, int display_off,
+                                int32_t peak_dc, int tsens_valid,
+                                struct gcf_gov_decision *out)
+{
+    unsigned prof = ctx ? ctx->profile : (unsigned)GCF_PROFILE_BALANCED;
+    gcf_gov_step_profile(ctx, now_ms, last_activity_ms, display_off,
+                         peak_dc, tsens_valid, prof, out);
 }
 #endif

@@ -13,6 +13,7 @@ extern unsigned int vm_page_inactive_count,vm_page_wire_count;
 extern unsigned long gPhysBase, gPhysSize;
 extern void giulia_ufs_debug(void);
 extern void giulia_power_status(void);
+extern int giulia_power_terminal(const char *cmd);
 extern void giulia_battery_status(void);
 extern void giulia_idle_status(void);
 extern int giulia_idle_terminal(const char *cmd);
@@ -55,6 +56,7 @@ static int giulia_terminal_command(const char *cmd)
 {
     if(!strcmp(cmd,"keys.status")) {giulia_keys_debug();return 1;}
     if(!strcmp(cmd,"power.status")) {giulia_power_status();return 1;}
+    if(giulia_power_terminal(cmd))return 1;
     if(!strcmp(cmd,"battery.status")) {giulia_battery_status();return 1;}
     if(giulia_idle_terminal(cmd))return 1;
     if(!strcmp(cmd,"usb.ncm.status")) {giulia_usb_ncm_status();return 1;}
@@ -134,7 +136,7 @@ static int giulia_terminal_command(const char *cmd)
         printf("GIULIA TERM: keys=keys.status compiled=%u observation=cached-no-MMIO\n",GIULIA_KEYS_INCLUDED);
         printf("GIULIA TERM: slider=slider.status,slider.calibrate,slider.hid,slider.stop compiled=%u requires=giulia_slider1+gh3 default_hid=0\n",GIULIA_KEYS_INCLUDED);
         printf("GIULIA TERM: audio=audio.status,audio.map stage=board-mapping-only hardware_ready=0 playback=0 recording=0\n");
-        printf("GIULIA TERM: power=power.status,battery.status,idle.status cpufreq=0..3(epss+governor) core_idle=0..2(psci-ro+prime-gate) battery=IOPMPowerSource(spmi-ro) thermal=tsens-v2\n");
+        printf("GIULIA TERM: power=power.status,power.profile.eco,power.profile.balanced,power.profile.perf,battery.status,idle.status cpufreq=0..3(epss+governor) profile=eco|balanced|perf core_idle=0..2(psci-ro+prime-gate) battery=IOPMPowerSource(spmi-ro) thermal=tsens-v2\n");
         printf("GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe compiled=%u probe=read-only smem=0x81d00000 ipcc=0x00406000 media_opt_in=giulia_debug=1+giulia_media_probe=1\n",GIULIA_PLATFORM_INCLUDED);
         printf("GIULIA TERM: display=display.dpu.status,display.dpu.flip,display.brightness,display.hz compiled=%u dpu=read-only-clock-gated zerocopy=opt-in(giulia_dpu_zerocopy=1) backlight=AA577-0x51 hz_opt_in=60,120\n",GIULIA_DISPLAY_CTRL_INCLUDED);
     } else return 0;

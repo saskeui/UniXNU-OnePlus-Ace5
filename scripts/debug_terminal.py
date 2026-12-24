@@ -21,7 +21,7 @@ DEVICE_COMMANDS = ('help', 'ping', 'status', 'replay', 'sample', 'features',
                    'haptics.status',
                    'bt.status','bt.probe','bt.start','bt.info','bt.scan','bt.ext_scan','bt.inquiry','bt.shim_test','bt.cdev.enable','bt.cdev.status','bt.cdev.disable','bt.stop',
                    'gpu.status','gpu.observe',
-                   'keys.status','power.status','battery.status','idle.status','idle.ret.probe',
+                   'keys.status','power.status','power.profile.eco','power.profile.balanced','power.profile.perf','battery.status','idle.status','idle.ret.probe',
                    'platform.pas.probe','platform.smem.status','platform.media.status','platform.nfc.probe','platform.vpu.probe','platform.vpu.status','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe',
                    'display.dpu.status','display.dpu.flip',
                    'slider.status','slider.stop',
@@ -114,7 +114,10 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   screen.configure N FPS  maximum edge 160..2780, target FPS 1..30 (USB limited)
   input.status            actual touch/keyboard/button service availability
   keys.status             cached physical key readings, delivery counters and errors
-  power.status            live EPSS domain MHz, governor state, display-off and TSENS v2 C
+  power.status            live EPSS domain MHz, governor state, profile, display-off and TSENS v2 C
+  power.profile.eco       set EPSS CPU profile to eco (60% active / 35% idle; thermal guard enforced)
+  power.profile.balanced  set EPSS CPU profile to balanced (80% active / 50% idle; default)
+  power.profile.perf      set EPSS CPU profile to perf (100% active / 65% idle; thermal guard 75/85/92 C)
   battery.status          read-only PM8550B SPMI v7 / IOPMPowerSource battery & VBUS telemetry
   idle.status             PSCI CPU_SUSPEND probe, screen-off EPSS floor & Prime cluster gating stats
   platform.pas.probe      read-only SM8650 SCM64 PAS_IS_SUPPORTED probe for 9 subsystems (writes=0)
@@ -443,7 +446,7 @@ class Commands:
             return 'Polling stopped.'
         if cmd == 'watch' and len(words) == 3:
             wire_command(words[1])
-            if words[1] in ('replay', 'sample', 'shell','wifi.start','wifi.leave','wifi.join','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uc_smoke','gpu.a750.uc_compute','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe') or words[1].startswith('reg.'):
+            if words[1] in ('replay', 'sample', 'shell','wifi.start','wifi.leave','wifi.join','wifi.scan','wifi.scan_passive','wifi.scan_5g_hdr_only','wifi.scan_5g_cap500','wifi.scan_5g_all','wifi.scan_dual','gpu.observe','gpu.cmddb','gpu.gmu.probe','gpu.a750.start','gpu.a750.ring','gpu.a750.ib1','gpu.a750.online','gpu.a750.offline','gpu.a750.uc_smoke','gpu.a750.uc_compute','platform.pas.probe','platform.nfc.probe','platform.vpu.probe','platform.vpu.pas','platform.vpu.start','platform.vpu.h264','platform.vpu.h264_decode','platform.cam.probe','reboot.fastboot','haptics.buzz','bt.probe','bt.start','bt.info','bt.scan','bt.cdev.enable','bt.cdev.disable','bt.stop','screen.start','screen.stop','audio.amp.probe','audio.adsp.start','audio.adsp.stop','audio.adsp.spf','audio.adsp.tone','audio.adsp.chime','audio.adsp.bridge','audio.adsp.bridge_stop','audio.start','audio.stop','audio.test','slider.stop','modem.start','modem.stop','modem.suspend','modem.resume','modem.mpss.start','modem.mpss.stop','display.dpu.flip','usb.ncm.txtest','usb.ncm.ping','usb.ncm.probe','usb.ncm.ipv4','usb.ncm.renotify','idle.ret.probe','power.profile.eco','power.profile.balanced','power.profile.perf') or words[1].startswith('reg.'):
                 raise ValueError('Use replay/sample/shell/MMIO explicitly, not periodic polling.')
             seconds = float(words[2])
             if not 1 <= seconds <= 86400:

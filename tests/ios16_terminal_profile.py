@@ -15,7 +15,9 @@ with tempfile.TemporaryDirectory() as folder:
     assert 'audio.status audio.map' in source
     assert 'if(!strcmp(cmd,"keys.status")) {giulia_keys_debug();return 1;}' in source
     assert 'if(!strcmp(cmd,"power.status")) {giulia_power_status();return 1;}' in source
+    assert 'if(giulia_power_terminal(cmd))return 1;' in source
     assert 'GIULIA TERM: power=power.status' in source
+    assert 'power.profile.eco power.profile.balanced power.profile.perf' in source
     assert 'if(!strcmp(cmd,"display.dpu.status")) {(void)giulia_display_dpu_status();return 1;}' in source
     assert 'if(!strcmp(cmd,"display.dpu.flip")) {(void)giulia_display_dpu_flip();return 1;}' in source
     assert 'display.dpu.status display.brightness display.hz display.dpu.flip' in source

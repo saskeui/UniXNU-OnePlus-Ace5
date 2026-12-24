@@ -81,12 +81,38 @@ class Terminal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             capture = terminal.Capture(Path(directory))
             try:
-                capture.feed(b'GIULIA POWER: mode=3 state=active thermal=normal\nGIULIA CPUFREQ: gov active->idle\n')
+                capture.feed(b'GIULIA POWER: mode=3 state=active profile=balanced thermal=normal\nGIULIA CPUFREQ: gov active->idle\n')
                 matched = capture.filtered('power')
                 self.assertEqual(len(matched), 2)
                 commands = terminal.Commands(capture, 'fake')
                 self.assertEqual(commands.accept('watch power.status 2'), 'Polling enabled.')
                 self.assertEqual(commands.watch, ('power.status', 2))
+            finally:
+                capture.close()
+
+    def test_power_profile_commands_exact_and_non_watchable(self):
+        for cmd in ('power.profile.eco', 'power.profile.balanced', 'power.profile.perf'):
+            self.assertEqual(terminal.wire_command(cmd), (cmd + '\n').encode('ascii'))
+            self.assertIn(cmd, terminal.HELP)
+            for bad in (cmd + ' now', cmd + ';ping', cmd + '\nping'):
+                with self.assertRaises(ValueError):
+                    terminal.wire_command(bad)
+        for bad in ('power.profile', 'power.profile 2', 'power.profile.turbo', 'power.profile.max'):
+            with self.assertRaises(ValueError):
+                terminal.wire_command(bad)
+        with tempfile.TemporaryDirectory() as directory:
+            capture = terminal.Capture(Path(directory))
+            try:
+                capture.feed(b'GIULIA CPUFREQ: profile balanced->perf\n'
+                             b'GIULIA POWER: profile=perf active_pct=100 idle_pct=65 mode=3\n')
+                self.assertEqual(len(capture.filtered('power')), 2)
+                commands = terminal.Commands(capture, 'fake')
+                for no_watch in ('power.profile.eco', 'power.profile.balanced', 'power.profile.perf'):
+                    with self.assertRaises(ValueError):
+                        commands.accept(f'watch {no_watch} 2')
+                commands.accept('all')
+                for explicit in ('power.profile.eco', 'power.profile.balanced', 'power.profile.perf'):
+                    self.assertNotIn(explicit, commands.queue)
             finally:
                 capture.close()
 

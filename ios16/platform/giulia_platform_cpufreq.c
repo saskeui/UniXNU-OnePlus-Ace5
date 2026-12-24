@@ -15,6 +15,8 @@
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
@@ -40,8 +42,11 @@ static void gcf_register_display_power_state(void (*cb)(int)) { (void)cb; }
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 void giulia_cpufreq_init(void);
 void giulia_cpufreq_boost(void);
+int giulia_cpufreq_set_profile(unsigned profile);
+unsigned giulia_cpufreq_get_profile(void);
 void giulia_power_on_display_state(int display_on);
 void giulia_power_status(void);
+int giulia_power_terminal(const char *cmd);
 int giulia_idle_format_status(char *buf, size_t size);
 void giulia_idle_status(void);
 int giulia_idle_ret_probe(void);
@@ -71,12 +76,14 @@ static struct {
     unsigned state;
     unsigned thermal_level;
     unsigned target_pct;
+    unsigned profile;
     unsigned transitions;
     unsigned boosts;
     unsigned sleeping_wait;
     unsigned sleeping_need_boost;
     uint32_t boost_seq;
     uint32_t display_seq;
+    uint32_t profile_seq;
     uint64_t last_activity_ms;
     uint64_t wake_req_ns;
     unsigned tsens_cache_valid;
@@ -87,7 +94,9 @@ static struct {
     struct gip_state idle;
     struct gcf_domain_rt dom[GCF_DOMAIN_COUNT];
     vm_offset_t tsens_base[GTS_CTRL_COUNT];
-} gcf;
+} gcf = {
+    .profile = GCF_PROFILE_BALANCED,
+};
 
 static int gcf_gov_wait_chan;
 
@@ -355,6 +364,76 @@ static void gcf_apply_pct(unsigned pct, int force)
     }
 }
 
+unsigned giulia_cpufreq_get_profile(void)
+{
+    unsigned p = __atomic_load_n(&gcf.profile, __ATOMIC_ACQUIRE);
+    return gcf_profile_clamp(p);
+}
+
+int giulia_cpufreq_set_profile(unsigned profile)
+{
+    if (!gcf_profile_valid(profile)) {
+        return -1;
+    }
+    unsigned prev = gcf_profile_clamp(__atomic_exchange_n(&gcf.profile, profile, __ATOMIC_ACQ_REL));
+    if (prev != profile) {
+        printf("GIULIA CPUFREQ: profile %s->%s\n",
+            gcf_profile_name(prev), gcf_profile_name(profile));
+    }
+
+    int mode = __atomic_load_n(&gcf.mode, __ATOMIC_ACQUIRE);
+    if (mode == 2) {
+        uint32_t act_pct = GCF_BALANCED_ACTIVE_PCT;
+        gcf_profile_ceilings(profile, &act_pct, NULL);
+        unsigned apply_pct = (unsigned)act_pct;
+        if (gcf.tsens_enabled) {
+            struct gts_snapshot snap;
+            unsigned valid = gts_sample_all(&gcf_tsens_io, &snap);
+            gcf_update_tsens_cache(&snap, valid);
+            if (valid > 0u) {
+                unsigned therm = gcf_thermal_update(
+                    __atomic_load_n(&gcf.thermal_level, __ATOMIC_ACQUIRE),
+                    snap.peak_dc, 1);
+                unsigned tcap = gcf_thermal_cap_pct(therm);
+                __atomic_store_n(&gcf.thermal_level, therm, __ATOMIC_RELEASE);
+                if (tcap < apply_pct) {
+                    apply_pct = tcap;
+                }
+            }
+        }
+        gcf_apply_pct(apply_pct, 0);
+        __atomic_store_n(&gcf.target_pct, apply_pct, __ATOMIC_RELEASE);
+    } else if (mode == 3) {
+        __atomic_fetch_add(&gcf.profile_seq, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&gcf.sleeping_wait, __ATOMIC_SEQ_CST) != 0u) {
+            thread_wakeup((event_t)&gcf_gov_wait_chan);
+        }
+    }
+    return 0;
+}
+
+static int
+sysctl_giulia_cpu_profile(struct sysctl_oid *oidp, void *arg1, int arg2,
+                          struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int val = (int)giulia_cpufreq_get_profile();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) {
+        return err;
+    }
+    if (val < 0 || val >= (int)GCF_PROFILE_COUNT) {
+        return EINVAL;
+    }
+    return giulia_cpufreq_set_profile((unsigned)val) == 0 ? 0 : EINVAL;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, giulia_cpu_profile,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_giulia_cpu_profile, "I",
+    "SM8650 EPSS CPU performance profile (0=eco, 1=balanced, 2=perf)");
+
 void giulia_cpufreq_boost(void)
 {
     if (__atomic_load_n(&gcf.mode, __ATOMIC_ACQUIRE) != 3) {
@@ -411,7 +490,8 @@ void giulia_power_on_display_state(int display_on)
 }
 
 static void gcf_wait_ms(unsigned ms, uint32_t seen_boost_seq,
-                        uint32_t seen_disp_seq, int need_boost_wake)
+                        uint32_t seen_disp_seq, uint32_t seen_prof_seq,
+                        int need_boost_wake)
 {
     uint64_t deadline;
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
@@ -421,6 +501,7 @@ static void gcf_wait_ms(unsigned ms, uint32_t seen_boost_seq,
         __atomic_store_n(&gcf.sleeping_need_boost, 1u, __ATOMIC_SEQ_CST);
     }
     if (__atomic_load_n(&gcf.display_seq, __ATOMIC_SEQ_CST) != seen_disp_seq ||
+        __atomic_load_n(&gcf.profile_seq, __ATOMIC_SEQ_CST) != seen_prof_seq ||
         (need_boost_wake &&
          __atomic_load_n(&gcf.boost_seq, __ATOMIC_SEQ_CST) != seen_boost_seq)) {
         thread_wakeup((event_t)&gcf_gov_wait_chan);
@@ -451,8 +532,10 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
     for (;;) {
         uint32_t seen_seq = __atomic_load_n(&gcf.boost_seq, __ATOMIC_ACQUIRE);
         uint32_t seen_disp = __atomic_load_n(&gcf.display_seq, __ATOMIC_ACQUIRE);
+        uint32_t seen_prof = __atomic_load_n(&gcf.profile_seq, __ATOMIC_ACQUIRE);
         uint64_t now_ms = gcf_now_ms();
         uint64_t last_act = __atomic_load_n(&gcf.last_activity_ms, __ATOMIC_ACQUIRE);
+        unsigned cur_prof = giulia_cpufreq_get_profile();
         int dark = gcf_display_is_off();
 
         gcf_idle_lock();
@@ -471,7 +554,8 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
         }
 
         struct gcf_gov_decision dec;
-        gcf_gov_step(&ctx, now_ms, last_act, dark, cached_peak_dc, cached_tsens_valid, &dec);
+        gcf_gov_step_profile(&ctx, now_ms, last_act, dark, cached_peak_dc,
+            cached_tsens_valid, cur_prof, &dec);
 
         gcf_idle_lock();
         gip_update_prime_gate(&gcf.idle,
@@ -498,21 +582,23 @@ static void gcf_gov_thread(void *arg, wait_result_t result)
 
         if (dec.changed && (dec.state != prev_state || dec.thermal_level != prev_therm)) {
             if (cached_tsens_valid) {
-                printf("GIULIA CPUFREQ: gov %s->%s thermal=%s pct=%u dark=%d peak=%s%d.%dC\n",
+                printf("GIULIA CPUFREQ: gov %s->%s profile=%s thermal=%s pct=%u dark=%d peak=%s%d.%dC\n",
                     gcf_state_name(prev_state), gcf_state_name(dec.state),
+                    gcf_profile_name(dec.profile),
                     gcf_thermal_name(dec.thermal_level), dec.target_pct, dark,
                     gts_temp_sign(cached_peak_dc), gts_temp_whole(cached_peak_dc),
                     gts_temp_frac(cached_peak_dc));
             } else {
-                printf("GIULIA CPUFREQ: gov %s->%s thermal=%s pct=%u dark=%d peak=na\n",
+                printf("GIULIA CPUFREQ: gov %s->%s profile=%s thermal=%s pct=%u dark=%d peak=na\n",
                     gcf_state_name(prev_state), gcf_state_name(dec.state),
+                    gcf_profile_name(dec.profile),
                     gcf_thermal_name(dec.thermal_level), dec.target_pct, dark);
             }
             prev_state = dec.state;
             prev_therm = dec.thermal_level;
         }
 
-        gcf_wait_ms(dec.poll_ms, seen_seq, seen_disp, dec.need_boost_wake);
+        gcf_wait_ms(dec.poll_ms, seen_seq, seen_disp, seen_prof, dec.need_boost_wake);
     }
 }
 
@@ -660,10 +746,11 @@ void giulia_cpufreq_init(void)
 void giulia_power_status(void)
 {
     int mode = __atomic_load_n(&gcf.mode, __ATOMIC_ACQUIRE);
+    unsigned prof = giulia_cpufreq_get_profile();
     int dark = gcf_display_is_off();
     if (mode == 0) {
-        printf("GIULIA POWER: mode=0 state=disabled thermal=normal target_pct=0 display_off=%d cap_mhz=0 transitions=0 boosts=0\n",
-            dark);
+        printf("GIULIA POWER: mode=0 state=disabled profile=%s thermal=normal target_pct=0 display_off=%d cap_mhz=0 transitions=0 boosts=0\n",
+            gcf_profile_name(prof), dark);
         printf("GIULIA POWER: epss=unmapped tsens=unmapped (boot with giulia_cpufreq=1|2|3)\n");
         return;
     }
@@ -674,8 +761,8 @@ void giulia_power_status(void)
     unsigned trans = __atomic_load_n(&gcf.transitions, __ATOMIC_ACQUIRE);
     unsigned boosts = __atomic_load_n(&gcf.boosts, __ATOMIC_ACQUIRE);
 
-    printf("GIULIA POWER: mode=%d state=%s thermal=%s target_pct=%u display_off=%d cap_mhz=%u transitions=%u boosts=%u\n",
-        mode, gcf_state_name(st), gcf_thermal_name(therm), pct, dark,
+    printf("GIULIA POWER: mode=%d state=%s profile=%s thermal=%s target_pct=%u display_off=%d cap_mhz=%u transitions=%u boosts=%u\n",
+        mode, gcf_state_name(st), gcf_profile_name(prof), gcf_thermal_name(therm), pct, dark,
         gcf.cap_mhz, trans, boosts);
 
     for (unsigned d = 0u; d < GCF_DOMAIN_COUNT; d++) {
@@ -911,6 +998,28 @@ int giulia_idle_ret_probe(void)
         printf("%s\n", line);
     }
     return verified;
+}
+
+int giulia_power_terminal(const char *cmd)
+{
+    unsigned next_profile;
+    if (gcf_streq(cmd, "power.profile.eco")) {
+        next_profile = (unsigned)GCF_PROFILE_ECO;
+    } else if (gcf_streq(cmd, "power.profile.balanced")) {
+        next_profile = (unsigned)GCF_PROFILE_BALANCED;
+    } else if (gcf_streq(cmd, "power.profile.perf")) {
+        next_profile = (unsigned)GCF_PROFILE_PERF;
+    } else {
+        return 0;
+    }
+    if (giulia_cpufreq_set_profile(next_profile) == 0) {
+        uint32_t act_pct = 0u, idle_pct = 0u;
+        gcf_profile_ceilings(next_profile, &act_pct, &idle_pct);
+        printf("GIULIA POWER: profile=%s active_pct=%u idle_pct=%u mode=%d\n",
+            gcf_profile_name(next_profile), (unsigned)act_pct, (unsigned)idle_pct,
+            __atomic_load_n(&gcf.mode, __ATOMIC_ACQUIRE));
+    }
+    return 1;
 }
 
 int giulia_idle_terminal(const char *cmd)

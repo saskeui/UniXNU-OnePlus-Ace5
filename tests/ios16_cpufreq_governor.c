@@ -292,6 +292,119 @@ static void test_governor_state_machine_and_hysteresis(void)
     assert(strcmp(gcf_thermal_name(GCF_THERM_NORMAL), "normal") == 0);
     assert(strcmp(gcf_thermal_name(GCF_THERM_WARN), "warn") == 0);
     assert(strcmp(gcf_thermal_name(GCF_THERM_CRIT), "crit") == 0);
+    assert(strcmp(gcf_thermal_name(GCF_THERM_EMERG), "emerg") == 0);
+}
+
+static void test_three_tier_profiles_and_thermal_override(void)
+{
+    struct gcf_gov_ctx ctx;
+    struct gcf_gov_decision dec;
+    uint32_t act_pct = 0u, idle_pct = 0u;
+
+    /* 1. Profile validity, names, clamping, and ceiling table */
+    assert(GCF_PROFILE_ECO == 0 && GCF_PROFILE_BALANCED == 1 &&
+           GCF_PROFILE_PERF == 2 && GCF_PROFILE_COUNT == 3);
+    assert(gcf_profile_valid(GCF_PROFILE_ECO) == 1);
+    assert(gcf_profile_valid(GCF_PROFILE_BALANCED) == 1);
+    assert(gcf_profile_valid(GCF_PROFILE_PERF) == 1);
+    assert(gcf_profile_valid(GCF_PROFILE_COUNT) == 0);
+    assert(gcf_profile_valid(99u) == 0);
+    assert(gcf_profile_valid(~0u) == 0);
+
+    assert(gcf_profile_clamp(GCF_PROFILE_ECO) == GCF_PROFILE_ECO);
+    assert(gcf_profile_clamp(GCF_PROFILE_BALANCED) == GCF_PROFILE_BALANCED);
+    assert(gcf_profile_clamp(GCF_PROFILE_PERF) == GCF_PROFILE_PERF);
+    assert(gcf_profile_clamp(GCF_PROFILE_COUNT) == GCF_PROFILE_BALANCED);
+    assert(gcf_profile_clamp(42u) == GCF_PROFILE_BALANCED);
+
+    assert(strcmp(gcf_profile_name(GCF_PROFILE_ECO), "eco") == 0);
+    assert(strcmp(gcf_profile_name(GCF_PROFILE_BALANCED), "balanced") == 0);
+    assert(strcmp(gcf_profile_name(GCF_PROFILE_PERF), "perf") == 0);
+    assert(strcmp(gcf_profile_name(GCF_PROFILE_COUNT), "unknown") == 0);
+    assert(strcmp(gcf_profile_name(99u), "unknown") == 0);
+
+    gcf_profile_ceilings(GCF_PROFILE_ECO, &act_pct, &idle_pct);
+    assert(act_pct == 60u && idle_pct == 35u);
+    gcf_profile_ceilings(GCF_PROFILE_BALANCED, &act_pct, &idle_pct);
+    assert(act_pct == 80u && idle_pct == 50u);
+    gcf_profile_ceilings(GCF_PROFILE_PERF, &act_pct, &idle_pct);
+    assert(act_pct == 100u && idle_pct == 65u);
+    /* Invalid profile falls back cleanly to balanced (80/50); NULL pointers safe */
+    gcf_profile_ceilings(99u, &act_pct, &idle_pct);
+    assert(act_pct == 80u && idle_pct == 50u);
+    act_pct = 0u; idle_pct = 0u;
+    gcf_profile_ceilings(GCF_PROFILE_PERF, &act_pct, NULL);
+    assert(act_pct == 100u);
+    gcf_profile_ceilings(GCF_PROFILE_ECO, NULL, &idle_pct);
+    assert(idle_pct == 35u);
+    gcf_profile_ceilings(GCF_PROFILE_BALANCED, NULL, NULL);
+
+    /* 2. ECO profile (active 60%, idle 35%) + thermal & dark checks */
+    gcf_gov_init(&ctx);
+    assert(ctx.profile == GCF_PROFILE_BALANCED);
+
+    gcf_gov_step_profile(&ctx, 1000ULL, 1000ULL, 0, 420, 1, GCF_PROFILE_ECO, &dec);
+    assert(dec.profile == GCF_PROFILE_ECO && dec.state == GCF_GOV_ACTIVE && dec.target_pct == 60u && dec.changed == 1);
+    /* Idle under ECO -> 35% */
+    gcf_gov_step_profile(&ctx, 3000ULL, 1000ULL, 0, 420, 1, GCF_PROFILE_ECO, &dec);
+    assert(dec.profile == GCF_PROFILE_ECO && dec.state == GCF_GOV_IDLE && dec.target_pct == 35u);
+    /* WARN 75 C under ECO: 60% active == 60% warn cap (not exceeded), 35% idle < 60% */
+    gcf_gov_step_profile(&ctx, 3100ULL, 3100ULL, 0, 750, 1, GCF_PROFILE_ECO, &dec);
+    assert(dec.thermal_level == GCF_THERM_WARN && dec.state == GCF_GOV_ACTIVE && dec.target_pct == 60u);
+    /* CRIT 85 C under ECO: active capped to 40%, idle stays 35% */
+    gcf_gov_step_profile(&ctx, 3200ULL, 3200ULL, 0, 850, 1, GCF_PROFILE_ECO, &dec);
+    assert(dec.thermal_level == GCF_THERM_CRIT && dec.state == GCF_GOV_THERMAL && dec.target_pct == 40u);
+    gcf_gov_step_profile(&ctx, 5000ULL, 3200ULL, 0, 850, 1, GCF_PROFILE_ECO, &dec);
+    assert(dec.thermal_level == GCF_THERM_CRIT && dec.state == GCF_GOV_IDLE && dec.target_pct == 35u);
+    /* EMERG 92 C under ECO: both active and idle capped to 25% */
+    gcf_gov_step_profile(&ctx, 5100ULL, 3200ULL, 0, 920, 1, GCF_PROFILE_ECO, &dec);
+    assert(dec.thermal_level == GCF_THERM_EMERG && dec.state == GCF_GOV_THERMAL && dec.target_pct == 25u);
+
+    /* 3. PERF profile (active 100%, idle 65%) + strict TSENS v2 75/85/92 C override */
+    gcf_gov_init(&ctx);
+    gcf_gov_step_profile(&ctx, 1000ULL, 1000ULL, 0, 450, 1, GCF_PROFILE_BALANCED, &dec);
+    assert(dec.profile == GCF_PROFILE_BALANCED && dec.target_pct == 80u);
+
+    /* Switching balanced -> perf while active triggers immediate changed=1 -> 100% */
+    gcf_gov_step_profile(&ctx, 1100ULL, 1100ULL, 0, 749, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.profile == GCF_PROFILE_PERF && dec.state == GCF_GOV_ACTIVE &&
+           dec.thermal_level == GCF_THERM_NORMAL && dec.target_pct == 100u && dec.changed == 1);
+    /* Idle under PERF -> 65% */
+    gcf_gov_step_profile(&ctx, 3000ULL, 1100ULL, 0, 749, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.profile == GCF_PROFILE_PERF && dec.state == GCF_GOV_IDLE && dec.target_pct == 65u);
+    /* Display off under PERF -> DARK 0% floor */
+    gcf_gov_step_profile(&ctx, 3100ULL, 3100ULL, 1, 450, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.profile == GCF_PROFILE_PERF && dec.state == GCF_GOV_DARK && dec.target_pct == 0u);
+
+    /* Thermal override of PERF at 75 C (WARN): BOTH active (100%) and idle (65%) MUST cap to 60%! */
+    gcf_gov_step_profile(&ctx, 4000ULL, 4000ULL, 0, 750, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.state == GCF_GOV_THERMAL && dec.thermal_level == GCF_THERM_WARN && dec.target_pct == GCF_THERMAL_WARN_PCT);
+    gcf_gov_step_profile(&ctx, 6000ULL, 4000ULL, 0, 750, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.state == GCF_GOV_THERMAL && dec.thermal_level == GCF_THERM_WARN && dec.target_pct == GCF_THERMAL_WARN_PCT);
+
+    /* Thermal override of PERF at 85 C (CRIT): strictly capped to 40% */
+    gcf_gov_step_profile(&ctx, 6100ULL, 6100ULL, 0, 850, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.state == GCF_GOV_THERMAL && dec.thermal_level == GCF_THERM_CRIT && dec.target_pct == GCF_THERMAL_CRIT_PCT);
+
+    /* Thermal override of PERF at 92 C (EMERG): strictly capped to 25% */
+    gcf_gov_step_profile(&ctx, 6200ULL, 6200ULL, 0, 920, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.state == GCF_GOV_THERMAL && dec.thermal_level == GCF_THERM_EMERG && dec.target_pct == GCF_THERMAL_EMERG_PCT);
+
+    /* Hysteresis recovery back down through 87/80/70 C -> PERF 100% restored only below 70.0 C */
+    gcf_gov_step_profile(&ctx, 6300ULL, 6300ULL, 0, 870, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.thermal_level == GCF_THERM_EMERG && dec.target_pct == 25u);
+    gcf_gov_step_profile(&ctx, 6400ULL, 6400ULL, 0, 869, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.thermal_level == GCF_THERM_CRIT && dec.target_pct == 40u);
+    gcf_gov_step_profile(&ctx, 6500ULL, 6500ULL, 0, 799, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.thermal_level == GCF_THERM_WARN && dec.target_pct == 60u);
+    gcf_gov_step_profile(&ctx, 6600ULL, 6600ULL, 0, 699, 1, GCF_PROFILE_PERF, &dec);
+    assert(dec.thermal_level == GCF_THERM_NORMAL && dec.state == GCF_GOV_ACTIVE && dec.target_pct == 100u);
+
+    /* 4. Out-of-range profile passed directly into governor step clamps safely to balanced */
+    gcf_gov_step_profile(&ctx, 6700ULL, 6700ULL, 0, 450, 1, 7u, &dec);
+    assert(dec.profile == GCF_PROFILE_BALANCED && dec.state == GCF_GOV_ACTIVE && dec.target_pct == 80u);
+    gcf_gov_step_profile(&ctx, 9000ULL, 6700ULL, 0, 450, 1, ~0u, &dec);
+    assert(dec.profile == GCF_PROFILE_BALANCED && dec.state == GCF_GOV_IDLE && dec.target_pct == 50u);
 }
 
 int main(void)
@@ -300,6 +413,7 @@ int main(void)
     test_tsens_scanner_and_failsafe();
     test_sm8650_4domain_row_selection();
     test_governor_state_machine_and_hysteresis();
-    puts("SM8650 Wave 2 EPSS governor + TSENS v2: 4-domain scaling, dark floor, 1.5s idle, thermal hysteresis and fail-safe passed");
+    test_three_tier_profiles_and_thermal_override();
+    puts("SM8650 Wave 24A EPSS 3-tier profiles + governor + TSENS v2: 4-domain scaling, dark floor, 1.5s idle, thermal hysteresis and fail-safe passed");
     return 0;
 }

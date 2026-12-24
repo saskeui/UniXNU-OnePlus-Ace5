@@ -195,6 +195,11 @@ class Wave2PowerPatchAndCLI(unittest.TestCase):
                 self.assertIn('b/bsd/dev/giulia_platform_cpufreq.h', patch)
                 self.assertIn('b/bsd/dev/giulia_platform_cpufreq.c', patch)
                 self.assertIn(f'+#define GIULIA_HAS_DISPLAY_POWER {1 if has_gui else 0}', patch)
+                self.assertIn('+#include <sys/sysctl.h>', patch)
+                self.assertIn('+SYSCTL_PROC(_hw, OID_AUTO, giulia_cpu_profile,', patch)
+                self.assertIn('+int giulia_cpufreq_set_profile(unsigned profile)', patch)
+                self.assertIn('+unsigned giulia_cpufreq_get_profile(void)', patch)
+                self.assertIn('+int giulia_power_terminal(const char *cmd)', patch)
                 # Ensure no floating-point types sneak into kernel sources (-mgeneral-regs-only).
                 import re
                 for rel in ('ios16/platform/giulia_platform_thermal.h',

@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "../ios16/platform/giulia_platform_cpufreq.h"
 
 int main(void)
@@ -27,6 +28,19 @@ int main(void)
 
     /* 80% of 3302.4 MHz = 2641.92 MHz -> picks row 3 (2496 MHz), not 2880 or 3302 */
     assert(gcf_pick_sustained_row(khz, n, 0) == 3);
+    /* Profile ceilings: eco=60/35, balanced=80/50, perf=100/65 */
+    uint32_t act = 0u, idl = 0u;
+    gcf_profile_ceilings(GCF_PROFILE_ECO, &act, &idl);
+    assert(act == 60u && idl == 35u && strcmp(gcf_profile_name(GCF_PROFILE_ECO), "eco") == 0);
+    assert(gcf_pick_row_pct(khz, n, act, 0) == 2); /* 1920 MHz <= 1981.44 MHz */
+    gcf_profile_ceilings(GCF_PROFILE_BALANCED, &act, &idl);
+    assert(act == 80u && idl == 50u && strcmp(gcf_profile_name(GCF_PROFILE_BALANCED), "balanced") == 0);
+    assert(gcf_pick_row_pct(khz, n, act, 0) == 3); /* 2496 MHz */
+    gcf_profile_ceilings(GCF_PROFILE_PERF, &act, &idl);
+    assert(act == 100u && idl == 65u && strcmp(gcf_profile_name(GCF_PROFILE_PERF), "perf") == 0);
+    assert(gcf_pick_row_pct(khz, n, act, 0) == 5); /* 3302.4 MHz full OPP */
+    assert(!gcf_profile_valid(GCF_PROFILE_COUNT));
+    assert(strcmp(gcf_profile_name(GCF_PROFILE_COUNT), "unknown") == 0);
     /* Cap at 2000 MHz -> picks row 2 (1920 MHz) */
     assert(gcf_pick_sustained_row(khz, n, 2000000u) == 2);
     /* Cap below lowest OPP -> falls back to row 0 */
@@ -43,6 +57,6 @@ int main(void)
     }
     assert(combined == 0xffu);
 
-    puts("SM8650 EPSS cpufreq: LUT decode, monotonic termination, 80% sustained cap and 4-domain mask passed");
+    puts("SM8650 EPSS cpufreq: LUT decode, 3-tier profiles, monotonic termination, 80% sustained cap and 4-domain mask passed");
     return 0;
 }
