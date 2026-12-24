@@ -31,6 +31,7 @@
 #include "giulia_scm_pas_probe.h"
 #include "giulia_media_sensors_probe.h"
 #include "../media/giulia_iris_vpu_pas.h"
+#include "../camera/giulia_camera_icp_pas.h"
 #endif
 
 #if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
@@ -884,11 +885,17 @@ static void giulia_platform_vpu_probe_run(void)
         (unsigned)res.iris_aon_lpi);
 }
 
+static uint32_t platformCamWorkerBusy;
+
 /* ---- Wave 10D: Titan 880 Camera Probe (platform.cam.probe) ---- */
 static void giulia_platform_cam_probe_run(void)
 {
     if (!giulia_platform_media_probe_opted_in()) {
         IOLog("GIULIA CAM: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+    if (__atomic_load_n(&platformCamWorkerBusy, __ATOMIC_ACQUIRE) != 0u) {
+        IOLog("GIULIA CAM: probe busy=1 writes=0\n");
         return;
     }
     struct GiuliaMediaRwCtx ctx;
@@ -2169,6 +2176,552 @@ static void giulia_platform_vpu_launch(unsigned full_hfi)
 #endif
 }
 
+/* ---- Wave 24B: Titan 880 Camera ICP v2.1 PAS 33 Bring-Up (platform.cam.status / platform.cam.pas) ---- */
+static struct gicp_state platformCamLastState;
+static uint8_t platformCamEverRan;
+
+struct GiuliaCamFwView {
+    IOMemoryDescriptor *desc;
+    IOMemoryMap *map;
+    const uint8_t *pack;
+    uint64_t phys;
+    size_t bytes;
+    int pack_rc;
+    uint32_t seg_count;
+    uint32_t bss_overlay_count;
+    uint32_t load_bytes;
+    uint32_t mdt_bytes;
+    uint8_t found;
+    uint8_t valid_pack;
+    uint8_t pin_matched;
+};
+
+static void giulia_cam_fw_release(struct GiuliaCamFwView *fw)
+{
+    if (!fw) {
+        return;
+    }
+    OSSafeReleaseNULL(fw->map);
+    OSSafeReleaseNULL(fw->desc);
+    fw->pack = NULL;
+    fw->phys = 0u;
+    fw->bytes = 0u;
+    fw->pack_rc = 0;
+    fw->seg_count = 0u;
+    fw->bss_overlay_count = 0u;
+    fw->load_bytes = 0u;
+    fw->mdt_bytes = 0u;
+    fw->found = 0u;
+    fw->valid_pack = 0u;
+    fw->pin_matched = 0u;
+}
+
+static int giulia_cam_fw_find_and_verify(struct GiuliaCamFwView *fw,
+    struct gicp_mem_policy *policy_out)
+{
+    if (!fw) {
+        return -1;
+    }
+    gicp_memzero(fw, sizeof(*fw));
+    fw->pack_rc = GICP_ERR_PACK;
+    if (policy_out) {
+        gicp_memzero(policy_out, sizeof(*policy_out));
+    }
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+    if (policy_out) {
+        policy_out->xnu_ram_base = (uint64_t)gPhysBase;
+        policy_out->xnu_ram_bytes = (uint64_t)gPhysSize;
+    }
+    const struct mach_header_64 *h = &_mh_execute_header;
+    if (h->magic != MH_MAGIC_64 || !h->ncmds || h->ncmds > 128u || h->sizeofcmds > 0x10000u) {
+        return -1;
+    }
+    const uint8_t *p = (const uint8_t *)(h + 1);
+    size_t left = (size_t)h->sizeofcmds;
+    struct segment_command_64 found;
+    gicp_memzero(&found, sizeof(found));
+    int have = 0;
+    for (uint32_t i = 0u; i < h->ncmds; i++) {
+        struct load_command c;
+        if (left < sizeof(c)) {
+            return -1;
+        }
+        memcpy(&c, p, sizeof(c));
+        if (c.cmdsize < 8u || (c.cmdsize & 7u) != 0u || (size_t)c.cmdsize > left) {
+            return -1;
+        }
+        if (c.cmd == LC_SEGMENT_64) {
+            if (c.cmdsize < sizeof(found)) {
+                return -1;
+            }
+            struct segment_command_64 s;
+            memcpy(&s, p, sizeof(s));
+            if (!strncmp(s.segname, "__CAM_FW", 16)) {
+                if (have || c.cmdsize != sizeof(s) || s.nsects != 0u || s.flags != 0u ||
+                    s.maxprot != 1 || s.initprot != 1) {
+                    return -1;
+                }
+                found = s;
+                have = 1;
+            }
+        }
+        p += c.cmdsize;
+        left -= (size_t)c.cmdsize;
+    }
+    if (left != 0u || !have || found.filesize < (uint64_t)GICP_PACK_HEADER_BYTES ||
+        found.filesize > (uint64_t)GICP_MAX_PACK_BYTES ||
+        (found.filesize & (uint64_t)(GICP_PAGE_BYTES - 1u)) != 0u ||
+        found.vmsize < found.filesize ||
+        found.vmaddr < (uint64_t)gVirtBase ||
+        found.vmaddr - (uint64_t)gVirtBase > (uint64_t)gPhysSize ||
+        found.vmsize > (uint64_t)gPhysSize - (found.vmaddr - (uint64_t)gVirtBase) ||
+        (uint64_t)gPhysBase > UINT64_MAX - (found.vmaddr - (uint64_t)gVirtBase)) {
+        return -1;
+    }
+    fw->found = 1u;
+    fw->phys = (uint64_t)gPhysBase + (found.vmaddr - (uint64_t)gVirtBase);
+    fw->bytes = (size_t)found.filesize;
+    fw->desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)fw->phys, (IOByteCount)fw->bytes, kIODirectionIn);
+    fw->map = fw->desc ? fw->desc->map(kIOMapReadOnly | kIOMapCopybackCache) : NULL;
+    if (!fw->map || fw->map->getVirtualAddress() == 0 ||
+        fw->map->getLength() < (IOByteCount)fw->bytes) {
+        giulia_cam_fw_release(fw);
+        return -1;
+    }
+    fw->pack = (const uint8_t *)(uintptr_t)fw->map->getVirtualAddress();
+
+    struct gicp_pack_plan *plan = (struct gicp_pack_plan *)IOMalloc(sizeof(*plan));
+    if (!plan) {
+        giulia_cam_fw_release(fw);
+        return -1;
+    }
+    uint32_t ov_idx = 0u;
+    int vrc = gicp_validate_pack(fw->pack, fw->bytes, NULL, policy_out, plan, &ov_idx);
+    fw->pack_rc = vrc;
+    if (vrc != GICP_OK) {
+        IOFree(plan, sizeof(*plan));
+        OSSafeReleaseNULL(fw->map);
+        OSSafeReleaseNULL(fw->desc);
+        fw->pack = NULL;
+        return -1;
+    }
+    fw->seg_count = plan->seg_count;
+    fw->bss_overlay_count = plan->bss_overlay_count;
+    fw->load_bytes = plan->load_bytes;
+    fw->mdt_bytes = plan->mdt_bytes;
+    IOFree(plan, sizeof(*plan));
+    fw->valid_pack = 1u;
+
+    unsigned char digest[32];
+    gwh_sha256(fw->pack, fw->bytes, digest);
+    if (fw->bytes == (size_t)GICP_STOCK_PACK_BYTES &&
+        gwh_equal(digest, gicp_stock_pack_sha256)) {
+        fw->pin_matched = 1u;
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+static void giulia_platform_cam_status_run(void)
+{
+    if (__atomic_load_n(&platformCamWorkerBusy, __ATOMIC_ACQUIRE) != 0u) {
+        IOLog("GIULIA CAM: status busy=1 writes=0\n");
+        return;
+    }
+    struct GiuliaCamFwView fw;
+    struct gicp_mem_policy pol;
+    (void)giulia_cam_fw_find_and_verify(&fw, &pol);
+
+    char line[512];
+    if (giulia_camera_icp_format_status(&platformCamLastState, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA CAM: status ran=%u fw_seg=%u pack_ok=%u pin_ok=%u pack_rc=%d fw_bytes=%u pin_bytes=%u segs=%u ovl=%u phase=%s rc=%s hw_ver=0x%x sys=0x%x quar=%u writes=0\n",
+        (unsigned)platformCamEverRan,
+        (unsigned)fw.found, (unsigned)fw.valid_pack, (unsigned)fw.pin_matched,
+        fw.pack_rc, (unsigned)fw.bytes, (unsigned)GICP_STOCK_PACK_BYTES,
+        (unsigned)fw.seg_count, (unsigned)fw.bss_overlay_count,
+        gicp_phase_name(platformCamLastState.phase),
+        gicp_result_name(platformCamLastState.result),
+        (unsigned)platformCamLastState.hw_version,
+        (unsigned)platformCamLastState.sys_status,
+        (unsigned)platformCamLastState.quarantined);
+
+    uint32_t sen_n = 0u;
+    const struct gicp_sensor_desc *sensors = gicp_ace5_sensors(&sen_n);
+    int board_ok = (gicp_validate_board_table() == GICP_OK) ? 1 : 0;
+    if (sensors && sen_n == GICP_ACE5_SENSOR_COUNT) {
+        IOLog("GIULIA CAM: board sensors=%u tz_gpio_ok=%d [0:%s=%s, 1:%s=%s, 2:%s=%s, 3:%s=%s] writes=0\n",
+            (unsigned)sen_n, board_ok,
+            sensors[0].role, sensors[0].part_name,
+            sensors[1].role, sensors[1].part_name,
+            sensors[2].role, sensors[2].part_name,
+            sensors[3].role, sensors[3].part_name);
+    }
+    giulia_cam_fw_release(&fw);
+}
+
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+struct GiuliaCamLiveCtx {
+    struct GiuliaMediaRwCtx rw;
+    struct gmsp_cam_power_lease pwr;
+    struct GiuliaRwAperture icp_csr_ro;
+    IOBufferMemoryDescriptor *mdt_mem;
+    uint64_t last_mdt_pa;
+};
+
+static int giulia_cam_live_authorize(void *cookie, uint32_t op_tag)
+{
+    struct GiuliaCamLiveCtx *c = (struct GiuliaCamLiveCtx *)cookie;
+    (void)op_tag;
+    return (c && c->pwr.active) ? 1 : 0;
+}
+
+static int giulia_cam_live_scm_call(void *cookie, struct ggs_regs *regs)
+{
+    (void)cookie;
+#if defined(__aarch64__) && !defined(GSPP_HOST_TEST)
+    return gspp_aarch64_smc_call(NULL, regs);
+#else
+    (void)regs;
+    return -1;
+#endif
+}
+
+static int giulia_cam_live_delay_us(void *cookie, uint32_t us)
+{
+    return giulia_media_rw_delay_us(cookie, us);
+}
+
+static int giulia_cam_live_mdt_alloc(void *cookie, const uint8_t *mdt, size_t mdt_bytes,
+    uint64_t *out_pa)
+{
+    struct GiuliaCamLiveCtx *c = (struct GiuliaCamLiveCtx *)cookie;
+    if (!c || !mdt || !mdt_bytes || !out_pa || c->mdt_mem) {
+        return -1;
+    }
+    size_t allocBytes = (mdt_bytes + 0x3fffu) & ~(size_t)0x3fffu;
+    if (!allocBytes || allocBytes > 0x100000u) {
+        return -1;
+    }
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
+        kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        allocBytes, 0x4000u);
+    if (!mem) {
+        return -1;
+    }
+    IOByteCount span = 0u;
+    uint64_t pa = (uint64_t)mem->getPhysicalSegment(0u, &span, kIOMemoryMapperNone);
+    uint8_t *cpu = (uint8_t *)mem->getBytesNoCopy();
+    if (!cpu || span < (IOByteCount)allocBytes || (pa & 0x3fffULL) != 0ULL ||
+        pa >= GICP_MAX_DMA_PA_LIMIT || allocBytes > GICP_MAX_DMA_PA_LIMIT - pa) {
+        OSSafeReleaseNULL(mem);
+        return -1;
+    }
+    volatile uint8_t *dst = (volatile uint8_t *)cpu;
+    for (size_t i = 0u; i < mdt_bytes; i++) {
+        dst[i] = mdt[i];
+    }
+    for (size_t i = mdt_bytes; i < allocBytes; i++) {
+        dst[i] = 0u;
+    }
+#if defined(__aarch64__) && !defined(GICP_HOST_TEST)
+    gicp_aarch64_cache_clean_va(cpu, allocBytes);
+#endif
+    c->mdt_mem = mem;
+    c->last_mdt_pa = pa;
+    *out_pa = pa;
+    return 0;
+}
+
+static void giulia_cam_live_mdt_free(void *cookie)
+{
+    struct GiuliaCamLiveCtx *c = (struct GiuliaCamLiveCtx *)cookie;
+    if (c) {
+        OSSafeReleaseNULL(c->mdt_mem);
+    }
+}
+
+static int giulia_cam_live_wc_write_chunk(void *cookie, uint64_t phys_addr,
+    const uint8_t *src, size_t bytes)
+{
+    (void)cookie;
+    if (!bytes || bytes > (size_t)GICP_MAX_COPY_CHUNK_BYTES ||
+        phys_addr < GICP_CARVEOUT_PHYS ||
+        phys_addr - GICP_CARVEOUT_PHYS > (uint64_t)GICP_CARVEOUT_BYTES ||
+        bytes > (size_t)((uint64_t)GICP_CARVEOUT_BYTES - (phys_addr - GICP_CARVEOUT_PHYS))) {
+        return -1;
+    }
+    uint64_t mapPa = phys_addr & ~UINT64_C(0xfff);
+    size_t lead = (size_t)(phys_addr - mapPa);
+    size_t mapBytes = (lead + bytes + 0xfffu) & ~(size_t)0xfffu;
+    if (mapPa < GICP_CARVEOUT_PHYS ||
+        mapBytes > (size_t)((uint64_t)GICP_CARVEOUT_BYTES - (mapPa - GICP_CARVEOUT_PHYS))) {
+        return -1;
+    }
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)mapPa, (IOByteCount)mapBytes, kIODirectionInOut);
+    IOMemoryMap *map = desc ? desc->map(kIOMapWriteCombineCache) : NULL;
+    if (!map || map->getVirtualAddress() == 0 || map->getLength() < (IOByteCount)mapBytes) {
+        OSSafeReleaseNULL(map);
+        OSSafeReleaseNULL(desc);
+        return -1;
+    }
+    uint8_t *base = (uint8_t *)(uintptr_t)map->getVirtualAddress();
+    volatile uint8_t *dst = (volatile uint8_t *)(base + lead);
+    if (src) {
+        for (size_t i = 0u; i < bytes; i++) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (size_t i = 0u; i < bytes; i++) {
+            dst[i] = 0u;
+        }
+    }
+#if defined(__aarch64__) && !defined(GICP_HOST_TEST)
+    gicp_aarch64_cache_clean_va(base, mapBytes);
+#endif
+    OSSafeReleaseNULL(map);
+    OSSafeReleaseNULL(desc);
+    return 0;
+}
+
+static int giulia_cam_live_cache_clean(void *cookie, uint64_t phys_addr,
+    const void *va, size_t bytes)
+{
+    (void)cookie;
+    (void)phys_addr;
+#if defined(__aarch64__) && !defined(GICP_HOST_TEST)
+    if (va && bytes > 0u) {
+        gicp_aarch64_cache_clean_va(va, bytes);
+    } else {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+#else
+    (void)va;
+    (void)bytes;
+#endif
+    return 0;
+}
+
+static uint32_t giulia_cam_live_mmio_read32(void *cookie, uint32_t offset)
+{
+    struct GiuliaCamLiveCtx *c = (struct GiuliaCamLiveCtx *)cookie;
+    if (!c || !c->icp_csr_ro.base || (offset & 3u) != 0u ||
+        c->icp_csr_ro.bytes < 4u || offset > c->icp_csr_ro.bytes - 4u) {
+        return 0xffffffffu;
+    }
+#if defined(__aarch64__) && !defined(GICP_HOST_TEST)
+    return gicp_aarch64_mmio_read32(c->icp_csr_ro.base, offset);
+#else
+    return *(const volatile uint32_t *)(c->icp_csr_ro.base + (uintptr_t)offset);
+#endif
+}
+
+static void giulia_cam_live_mmio_write32(void *cookie, uint32_t offset, uint32_t value)
+{
+    struct GiuliaCamLiveCtx *c = (struct GiuliaCamLiveCtx *)cookie;
+    if (!c || !c->icp_csr_ro.base || !c->icp_csr_ro.writable || (offset & 3u) != 0u ||
+        c->icp_csr_ro.bytes < 4u || offset > c->icp_csr_ro.bytes - 4u) {
+        return;
+    }
+#if defined(__aarch64__) && !defined(GICP_HOST_TEST)
+    gicp_aarch64_mmio_write32(c->icp_csr_ro.base, offset, value);
+#else
+    *(volatile uint32_t *)(c->icp_csr_ro.base + (uintptr_t)offset) = value;
+#endif
+}
+
+static void giulia_platform_cam_pas_run_impl(void)
+{
+    struct GiuliaCamFwView fw;
+    struct gicp_mem_policy pol;
+    if (giulia_cam_fw_find_and_verify(&fw, &pol) != 0 || !fw.valid_pack || !fw.pin_matched) {
+        IOLog("GIULIA CAM: pas rejected fw_seg=%u pack_ok=%u pin_ok=%u pack_rc=%d bytes=%u writes=0\n",
+            (unsigned)fw.found, (unsigned)fw.valid_pack, (unsigned)fw.pin_matched,
+            fw.pack_rc, (unsigned)fw.bytes);
+        giulia_cam_fw_release(&fw);
+        return;
+    }
+
+    struct GiuliaCamLiveCtx *ctx = (struct GiuliaCamLiveCtx *)IOMalloc(sizeof(*ctx));
+    if (!ctx) {
+        IOLog("GIULIA CAM: pas failed=nomem writes=0\n");
+        giulia_cam_fw_release(&fw);
+        return;
+    }
+    gicp_memzero(ctx, sizeof(*ctx));
+    gicp_memzero(&platformCamLastState, sizeof(platformCamLastState));
+    platformCamEverRan = 1u;
+
+    const struct gmsp_live_io pwrIo = {
+        &ctx->rw,
+        giulia_media_rw_read32,
+        giulia_media_rw_write32,
+        giulia_media_rw_delay_us
+    };
+    IOLog("GIULIA CAM: step=pwr_titan\n");
+    IOSleep(40);
+    int pwrRc = gmsp_cam_power_acquire(&pwrIo, &ctx->pwr);
+    if (pwrRc != GMSP_OK) {
+        platformCamLastState.phase = GICP_PHASE_FAILED;
+        platformCamLastState.result = GICP_ERR_PREREQ;
+        platformCamLastState.backend_rc = pwrRc;
+        IOLog("GIULIA CAM: pas titan_power_rc=%d restored=%u\n",
+            pwrRc, (unsigned)(ctx->pwr.restore_failed ? 0u : 1u));
+        giulia_media_rw_ctx_release(&ctx->rw);
+        IOFree(ctx, sizeof(*ctx));
+        giulia_cam_fw_release(&fw);
+        return;
+    }
+    IOLog("GIULIA CAM: step=pwr_titan_ok gdscr=0x%x icp_ahb=0x%x icp_clk=0x%x\n",
+        (unsigned)ctx->pwr.titan_gdscr_on,
+        (unsigned)ctx->pwr.icp_ahb_on,
+        (unsigned)ctx->pwr.icp_clk_on);
+    IOSleep(40);
+
+    if (giulia_rw_aperture_open(&ctx->icp_csr_ro, GICP_CSR_PHYS, GICP_CSR_BYTES, 0u) != 0) {
+        platformCamLastState.phase = GICP_PHASE_FAILED;
+        platformCamLastState.result = GICP_ERR_PREREQ;
+        gmsp_cam_power_release(&pwrIo, &ctx->pwr);
+        giulia_media_rw_ctx_release(&ctx->rw);
+        IOFree(ctx, sizeof(*ctx));
+        giulia_cam_fw_release(&fw);
+        IOLog("GIULIA CAM: pas failed=icp-csr-map restored=1\n");
+        return;
+    }
+
+    const struct gicp_ops camOps = {
+        ctx,
+        giulia_cam_live_authorize,
+        NULL,
+        NULL,
+        giulia_cam_live_scm_call,
+        giulia_cam_live_delay_us,
+        giulia_cam_live_mdt_alloc,
+        giulia_cam_live_mdt_free,
+        giulia_cam_live_wc_write_chunk,
+        giulia_cam_live_cache_clean,
+        giulia_cam_live_mmio_read32,
+        giulia_cam_live_mmio_write32
+    };
+
+    uint32_t hwVerPre = giulia_cam_live_mmio_read32(ctx, GICP_REG_HW_VERSION);
+    uint32_t sysPre = giulia_cam_live_mmio_read32(ctx, GICP_REG_SYS_STATUS);
+    uint32_t dbgPost = 0u;
+    int sdRc = -1;
+
+    IOLog("GIULIA CAM ICP: step=pas33_boot hw_pre=0x%x sys_pre=0x%x\n",
+        (unsigned)hwVerPre, (unsigned)sysPre);
+    IOSleep(40);
+
+    int bootRc = gicp_pas_boot(&camOps, &platformCamLastState,
+        fw.pack, fw.bytes, gicp_stock_pack_sha256, &pol);
+    if (bootRc == GICP_OK) {
+        platformCamLastState.hw_version = giulia_cam_live_mmio_read32(ctx, GICP_REG_HW_VERSION);
+        platformCamLastState.sys_status = giulia_cam_live_mmio_read32(ctx, GICP_REG_SYS_STATUS);
+        platformCamLastState.fw_version = giulia_cam_live_mmio_read32(ctx, GICP_REG_FW_VERSION);
+        platformCamLastState.init_resp = giulia_cam_live_mmio_read32(ctx, GICP_REG_ICP_HOST_INIT_RESP);
+        dbgPost = giulia_cam_live_mmio_read32(ctx, GICP_REG_CSR_DBG_STATUS);
+        platformCamLastState.last_irq_status = giulia_cam_live_mmio_read32(ctx, GICP_REG_OB_IRQ_STATUS);
+        IOLog("GIULIA CAM: step=pas33_ok hw_ver=0x%x(v2_1=%u) sys=0x%x fw=0x%x init_resp=0x%x dbg=0x%x irq=0x%x\n",
+            (unsigned)platformCamLastState.hw_version,
+            (unsigned)(platformCamLastState.hw_version == GICP_HW_VERSION_V2_1 ? 1u : 0u),
+            (unsigned)platformCamLastState.sys_status,
+            (unsigned)platformCamLastState.fw_version,
+            (unsigned)platformCamLastState.init_resp,
+            (unsigned)dbgPost,
+            (unsigned)platformCamLastState.last_irq_status);
+        IOSleep(40);
+
+        IOLog("GIULIA CAM: step=shutdown\n");
+        IOSleep(40);
+        sdRc = gicp_pas_shutdown(&camOps, &platformCamLastState);
+        IOLog("GIULIA CAM: step=shutdown_done rc=%d\n", sdRc);
+        IOSleep(40);
+    } else {
+        platformCamLastState.hw_version = hwVerPre;
+        platformCamLastState.sys_status = sysPre;
+        IOLog("GIULIA CAM: step=pas33_fail rc=%d backend=%d hw_pre=0x%x\n",
+            bootRc, (int)platformCamLastState.backend_rc, (unsigned)hwVerPre);
+        IOSleep(40);
+    }
+
+    giulia_rw_aperture_close(&ctx->icp_csr_ro);
+
+    if (!platformCamLastState.quarantined) {
+        IOLog("GIULIA CAM: step=pwr_release\n");
+        IOSleep(40);
+        gmsp_cam_power_release(&pwrIo, &ctx->pwr);
+        IOLog("GIULIA CAM: step=pwr_release_done restore_ok=%u\n",
+            (unsigned)(ctx->pwr.restore_failed ? 0u : 1u));
+        IOSleep(40);
+        OSSafeReleaseNULL(ctx->mdt_mem);
+    }
+    giulia_media_rw_ctx_release(&ctx->rw);
+
+    const uint64_t *scmX = (platformCamLastState.fail_scm_x[0] != 0u ||
+                            platformCamLastState.fail_scm_x[1] != 0u)
+        ? platformCamLastState.fail_scm_x
+        : platformCamLastState.scm.last_output.x;
+
+    char line[512];
+    if (giulia_camera_icp_format_status(&platformCamLastState, line, sizeof(line)) > 0u) {
+        IOLog("%s\n", line);
+    }
+    IOLog("GIULIA CAM: pas_detail boot_rc=%d sd_rc=%d mdt_pa=0x%llx hw=0x%x->0x%x sys=0x%x dbg=0x%x x=0x%llx,0x%llx wr(gcc=%u,camcc=%u) restored=%u quar=%u\n",
+        bootRc, sdRc,
+        (unsigned long long)ctx->last_mdt_pa,
+        (unsigned)hwVerPre, (unsigned)platformCamLastState.hw_version,
+        (unsigned)platformCamLastState.sys_status,
+        (unsigned)dbgPost,
+        (unsigned long long)scmX[0], (unsigned long long)scmX[1],
+        (unsigned)ctx->pwr.writes_gcc, (unsigned)ctx->pwr.writes_camcc,
+        (unsigned)(ctx->pwr.restore_failed ? 0u : 1u),
+        (unsigned)platformCamLastState.quarantined);
+    IOFree(ctx, sizeof(*ctx));
+    giulia_cam_fw_release(&fw);
+}
+
+static void giulia_platform_cam_worker(void *, wait_result_t)
+{
+    IOSleep(40);
+    giulia_platform_cam_pas_run_impl();
+    __atomic_store_n(&platformCamWorkerBusy, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+#endif
+
+static void giulia_platform_cam_pas_launch(void)
+{
+    if (!giulia_platform_media_probe_opted_in()) {
+        IOLog("GIULIA CAM: pas disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+    if (__atomic_exchange_n(&platformCamWorkerBusy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        IOLog("GIULIA CAM: pas busy=1 writes=0\n");
+        return;
+    }
+    thread_t th = THREAD_NULL;
+    kern_return_t kr = kernel_thread_start(giulia_platform_cam_worker, NULL, &th);
+    if (kr != KERN_SUCCESS) {
+        __atomic_store_n(&platformCamWorkerBusy, 0u, __ATOMIC_RELEASE);
+        IOLog("GIULIA CAM: pas failed=thread-start kr=%d writes=0\n", (int)kr);
+        return;
+    }
+    thread_deallocate(th);
+    IOLog("GIULIA CAM: queued mode=pas\n");
+#else
+    IOLog("GIULIA CAM: pas unavailable in host test mode writes=0\n");
+#endif
+}
+
 extern "C" int giulia_platform_terminal(const char *cmd)
 {
     if (!cmd) {
@@ -2185,11 +2738,13 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     int is_vpu_h264 = !strcmp(cmd, "platform.vpu.h264");
     int is_vpu_h264_dec = !strcmp(cmd, "platform.vpu.h264_decode");
     int is_cam = !strcmp(cmd, "platform.cam.probe");
+    int is_cam_status = !strcmp(cmd, "platform.cam.status");
+    int is_cam_pas = !strcmp(cmd, "platform.cam.pas");
     if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu &&
         !is_vpu_status && !is_vpu_pas && !is_vpu_start && !is_vpu_h264 &&
-        !is_vpu_h264_dec && !is_cam) {
+        !is_vpu_h264_dec && !is_cam && !is_cam_status && !is_cam_pas) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe,platform.cam.status,platform.cam.pas writes=0\n");
             return 1;
         }
         return 0;
@@ -2218,8 +2773,12 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         giulia_platform_vpu_launch(2u);
     } else if (is_vpu_h264_dec) {
         giulia_platform_vpu_launch(3u);
-    } else {
+    } else if (is_cam) {
         giulia_platform_cam_probe_run();
+    } else if (is_cam_status) {
+        giulia_platform_cam_status_run();
+    } else {
+        giulia_platform_cam_pas_launch();
     }
     __atomic_store_n(&platformTerminalBusy, 0u, __ATOMIC_RELEASE);
     return 1;

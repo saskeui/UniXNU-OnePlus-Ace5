@@ -1595,6 +1595,44 @@ struct gmsp_cam_probe_result {
     uint8_t _pad;
 };
 
+struct gmsp_cam_power_lease {
+    uint32_t orig_cam_ahb;
+    uint32_t orig_cam_xo;
+    uint32_t orig_cam_hf_axi;
+    uint32_t orig_cam_sf_axi;
+    uint32_t orig_titan_gdscr;
+    uint32_t orig_cpas_ahb;
+    uint32_t orig_core_ahb;
+    uint32_t orig_icp_ahb;
+    uint32_t orig_icp_clk;
+    uint32_t orig_slow_cmd;
+    uint32_t orig_slow_cfg;
+    uint32_t orig_fast_cmd;
+    uint32_t orig_fast_cfg;
+    uint32_t orig_icp_cmd;
+    uint32_t orig_icp_cfg;
+    uint32_t titan_gdscr_on;
+    uint32_t icp_ahb_on;
+    uint32_t icp_clk_on;
+    uint32_t writes_gcc;
+    uint32_t writes_camcc;
+    uint8_t active;
+    uint8_t voted_cam_ahb;
+    uint8_t voted_cam_xo;
+    uint8_t voted_cam_hf_axi;
+    uint8_t voted_cam_sf_axi;
+    uint8_t titan_uncollapsed;
+    uint8_t changed_slow_rcg;
+    uint8_t changed_fast_rcg;
+    uint8_t changed_icp_rcg;
+    uint8_t voted_cpas_ahb;
+    uint8_t voted_core_ahb;
+    uint8_t voted_icp_ahb;
+    uint8_t voted_icp_clk;
+    uint8_t restore_failed;
+    uint8_t _pad[2];
+};
+
 struct gmsp_vpu_power_lease {
     uint32_t orig_vid_ahb;
     uint32_t orig_vid_xo;
@@ -3599,6 +3637,311 @@ static inline int gmsp_vpu_power_acquire(const struct gmsp_live_io *io,
     (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_GDSCR, &lease->ro_mvs0_gdscr);
     (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_MVS0_CBCR, &lease->ro_mvs0_cbcr);
     (void)gmsp_live_rd32(io, GMSP_SPACE_VIDEOCC, GMSP_VIDEOCC_XO_CBCR, &lease->ro_xo_clk_cbcr);
+    lease->active = 1u;
+    return GMSP_OK;
+}
+
+static inline void gmsp_cam_power_release(const struct gmsp_live_io *io,
+    struct gmsp_cam_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+
+    if (!io || !io->read32 || !io->write32 || !lease) {
+        return;
+    }
+    if (lease->voted_icp_clk) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR,
+                lease->orig_icp_clk, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_icp_clk = 0u;
+    }
+    if (lease->voted_icp_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR,
+                lease->orig_icp_ahb, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_icp_ahb = 0u;
+    }
+    if (lease->changed_icp_rcg) {
+        if (gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CMD_RCGR,
+                GMSP_CAMCC_ICP_CFG_RCGR, lease->orig_icp_cmd, lease->orig_icp_cfg,
+                &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->changed_icp_rcg = 0u;
+    }
+    if (lease->voted_core_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR,
+                lease->orig_core_ahb, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_core_ahb = 0u;
+    }
+    if (lease->voted_cpas_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR,
+                lease->orig_cpas_ahb, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_cpas_ahb = 0u;
+    }
+    if (lease->changed_fast_rcg) {
+        if (gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_FAST_AHB_CMD_RCGR,
+                GMSP_CAMCC_FAST_AHB_CFG_RCGR, lease->orig_fast_cmd, lease->orig_fast_cfg,
+                &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->changed_fast_rcg = 0u;
+    }
+    if (lease->changed_slow_rcg) {
+        if (gmsp_rcg2_restore(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_SLOW_AHB_CMD_RCGR,
+                GMSP_CAMCC_SLOW_AHB_CFG_RCGR, lease->orig_slow_cmd, lease->orig_slow_cfg,
+                &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->changed_slow_rcg = 0u;
+    }
+    if (lease->voted_cam_sf_axi) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR,
+                lease->orig_cam_sf_axi, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_cam_sf_axi = 0u;
+    }
+    if (lease->voted_cam_hf_axi) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR,
+                lease->orig_cam_hf_axi, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_cam_hf_axi = 0u;
+    }
+    if (lease->titan_uncollapsed) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR,
+                lease->orig_titan_gdscr, &lease->writes_camcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        } else {
+            for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+                if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &cur_val) != GMSP_OK ||
+                    (cur_val & GMSP_GDSCR_PWR_ON) == 0u) {
+                    break;
+                }
+                gmsp_live_delay_us(io, 10u);
+            }
+        }
+        lease->titan_uncollapsed = 0u;
+    }
+    if (lease->voted_cam_xo) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR,
+                lease->orig_cam_xo, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_cam_xo = 0u;
+    }
+    if (lease->voted_cam_ahb) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR,
+                lease->orig_cam_ahb, &lease->writes_gcc) != GMSP_OK) {
+            lease->restore_failed = 1u;
+        }
+        lease->voted_cam_ahb = 0u;
+    }
+    lease->active = 0u;
+}
+
+static inline int gmsp_cam_power_acquire(const struct gmsp_live_io *io,
+    struct gmsp_cam_power_lease *lease)
+{
+    uint32_t cur_val = 0u;
+    unsigned i;
+    int rc;
+
+    if (!io || !io->read32 || !io->write32 || !lease) {
+        return GMSP_E_ARG;
+    }
+    gmsp_zero(lease, sizeof(*lease));
+
+    if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, &lease->orig_cam_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR, &lease->orig_cam_xo) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR, &lease->orig_cam_hf_axi) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR, &lease->orig_cam_sf_axi) != GMSP_OK ||
+        lease->orig_cam_ahb == 0xffffffffu || lease->orig_cam_xo == 0xffffffffu ||
+        lease->orig_cam_hf_axi == 0xffffffffu || lease->orig_cam_sf_axi == 0xffffffffu) {
+        return GMSP_E_IO;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_cam_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR,
+                lease->orig_cam_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_cam_ahb = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_cam_xo)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_XO_CBCR,
+                lease->orig_cam_xo | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_cam_xo = 1u;
+    }
+    cur_val = lease->orig_cam_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR, &cur_val) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_axi_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    if (!gmsp_cbcr_axi_is_on(cur_val)) {
+        gmsp_cam_power_release(io, lease);
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &lease->orig_titan_gdscr) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, &lease->orig_cpas_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR, &lease->orig_core_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, &lease->orig_icp_ahb) != GMSP_OK ||
+        gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, &lease->orig_icp_clk) != GMSP_OK ||
+        lease->orig_titan_gdscr == 0xffffffffu) {
+        gmsp_cam_power_release(io, lease);
+        return GMSP_E_IO;
+    }
+
+    cur_val = lease->orig_titan_gdscr;
+    if (!gmsp_gdscr_is_on(lease->orig_titan_gdscr)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR,
+                lease->orig_titan_gdscr & ~GMSP_GDSCR_SW_COLLAPSE, &lease->writes_camcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->titan_uncollapsed = 1u;
+        for (i = 0u; i < GMSP_LIVE_GDSC_POLL_ITERS; i++) {
+            if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR, &cur_val) != GMSP_OK) {
+                gmsp_cam_power_release(io, lease);
+                return GMSP_E_IO;
+            }
+            if (gmsp_gdscr_is_on(cur_val)) {
+                break;
+            }
+            gmsp_live_delay_us(io, 10u);
+        }
+        if (!gmsp_gdscr_is_on(cur_val)) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_GDSC_OFF;
+        }
+    }
+    lease->titan_gdscr_on = cur_val;
+
+    if (!gmsp_cbcr_axi_is_on(lease->orig_cam_hf_axi)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_HF_AXI_CBCR,
+                lease->orig_cam_hf_axi | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_cam_hf_axi = 1u;
+    }
+    if (!gmsp_cbcr_axi_is_on(lease->orig_cam_sf_axi)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_GCC, GMSP_GCC_CAM_SF_AXI_CBCR,
+                lease->orig_cam_sf_axi | GMSP_CBCR_CLK_ENABLE, &lease->writes_gcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_cam_sf_axi = 1u;
+    }
+
+    rc = gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+        GMSP_CAMCC_SLOW_AHB_CMD_RCGR, GMSP_CAMCC_SLOW_AHB_CFG_RCGR,
+        &lease->orig_slow_cmd, &lease->orig_slow_cfg,
+        &lease->changed_slow_rcg, &lease->writes_camcc);
+    if (rc != GMSP_OK) {
+        gmsp_cam_power_release(io, lease);
+        return rc;
+    }
+    rc = gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+        GMSP_CAMCC_FAST_AHB_CMD_RCGR, GMSP_CAMCC_FAST_AHB_CFG_RCGR,
+        &lease->orig_fast_cmd, &lease->orig_fast_cfg,
+        &lease->changed_fast_rcg, &lease->writes_camcc);
+    if (rc != GMSP_OK) {
+        gmsp_cam_power_release(io, lease);
+        return rc;
+    }
+    rc = gmsp_rcg2_enable_xo_if_off(io, GMSP_SPACE_CAMCC,
+        GMSP_CAMCC_ICP_CMD_RCGR, GMSP_CAMCC_ICP_CFG_RCGR,
+        &lease->orig_icp_cmd, &lease->orig_icp_cfg,
+        &lease->changed_icp_rcg, &lease->writes_camcc);
+    if (rc != GMSP_OK) {
+        gmsp_cam_power_release(io, lease);
+        return rc;
+    }
+
+    if (!gmsp_cbcr_is_on(lease->orig_cpas_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR,
+                lease->orig_cpas_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_cpas_ahb = 1u;
+    }
+    if (!gmsp_cbcr_is_on(lease->orig_core_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CORE_AHB_CBCR,
+                lease->orig_core_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_core_ahb = 1u;
+    }
+    cur_val = lease->orig_cpas_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_CPAS_AHB_CBCR, &cur_val) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    if (!gmsp_cbcr_is_on(cur_val)) {
+        gmsp_cam_power_release(io, lease);
+        return GMSP_E_CLOCK_OFF;
+    }
+
+    if (!gmsp_cbcr_is_on(lease->orig_icp_ahb)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR,
+                lease->orig_icp_ahb | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_icp_ahb = 1u;
+    }
+    if (!gmsp_cbcr_is_on(lease->orig_icp_clk)) {
+        if (gmsp_live_wr32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR,
+                lease->orig_icp_clk | GMSP_CBCR_CLK_ENABLE, &lease->writes_camcc) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        lease->voted_icp_clk = 1u;
+    }
+    cur_val = lease->orig_icp_ahb;
+    for (i = 0u; i < GMSP_LIVE_CLK_POLL_ITERS; i++) {
+        if (gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_AHB_CBCR, &cur_val) != GMSP_OK) {
+            gmsp_cam_power_release(io, lease);
+            return GMSP_E_IO;
+        }
+        if (gmsp_cbcr_is_on(cur_val)) {
+            break;
+        }
+        gmsp_live_delay_us(io, 10u);
+    }
+    lease->icp_ahb_on = cur_val;
+    if (!gmsp_cbcr_is_on(cur_val)) {
+        gmsp_cam_power_release(io, lease);
+        return GMSP_E_CLOCK_OFF;
+    }
+    (void)gmsp_live_rd32(io, GMSP_SPACE_CAMCC, GMSP_CAMCC_ICP_CLK_CBCR, &lease->icp_clk_on);
     lease->active = 1u;
     return GMSP_OK;
 }

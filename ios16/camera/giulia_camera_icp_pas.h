@@ -34,6 +34,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef UINT16_C
+#define UINT16_C(x) ((uint16_t)(x##U))
+#endif
+#ifndef UINT32_C
+#define UINT32_C(x) x##U
+#endif
+#ifndef UINT64_C
+#define UINT64_C(x) x##ULL
+#endif
+#ifndef UINT64_MAX
+#define UINT64_MAX (~(uint64_t)0)
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpadded"
@@ -97,7 +110,16 @@ extern "C" {
 #define GICP_PF_QCOM_TYPE_MASK          UINT32_C(0x07000000)
 #define GICP_PF_QCOM_HASH               UINT32_C(0x02000000)
 #define GICP_PF_QCOM_RELOCATABLE        UINT32_C(0x08000000)
-#define GICP_MAX_DMA_PA_LIMIT           (UINT64_C(1) << 36)
+#define GICP_MAX_DMA_PA_LIMIT           (UINT64_C(1) << 40)
+
+/* Verified stock Ace 5 (PKG110) GCFWPK1 digest pin (zero vendor bytes). */
+#define GICP_STOCK_PACK_BYTES           UINT32_C(626688)
+static const uint8_t gicp_stock_pack_sha256[32] = {
+    0x56u, 0xc4u, 0x40u, 0xa8u, 0xfdu, 0xf4u, 0x8du, 0xdfu,
+    0x7eu, 0x94u, 0x43u, 0xbcu, 0xfeu, 0x54u, 0xd5u, 0xafu,
+    0x4cu, 0x34u, 0xfau, 0x41u, 0x8fu, 0x8cu, 0x2fu, 0x53u,
+    0x74u, 0x00u, 0x48u, 0x89u, 0x58u, 0xc0u, 0x02u, 0x6au
+};
 
 /* SCM64 SiP PIL calls. */
 #define GICP_SMC_INFO_AVAIL_FAST        UINT32_C(0xc2000601)
@@ -114,6 +136,8 @@ extern "C" {
 
 /* ICP v2.1 CSR register offsets relative to 0x0ac01000
  * (cam_icp_v2_reg.h, cam_icp_v2_dev.c, fw_inc/hfi_reg.h). */
+#define GICP_REG_HW_VERSION             UINT32_C(0x000)
+#define GICP_REG_SYS_STATUS             UINT32_C(0x00c)
 #define GICP_GP_BASE                    UINT32_C(0x020)
 #define GICP_REG_FW_VERSION             (GICP_GP_BASE + UINT32_C(0x04)) /* GP[1]  = 0x24 */
 #define GICP_REG_HOST_ICP_INIT_REQ      (GICP_GP_BASE + UINT32_C(0x08)) /* GP[2]  = 0x28 */
@@ -465,6 +489,7 @@ struct gicp_state {
     uint64_t zeroed_bytes;
     uint64_t last_secure_result;
     uint64_t last_ping_cookie;
+    uint64_t fail_scm_x[2];
     uint32_t phase;
     uint32_t result;
     uint32_t pas_supported;
@@ -481,6 +506,8 @@ struct gicp_state {
     uint32_t max_chunk_bytes;
     uint32_t cache_clean_calls;
     uint32_t bss_overlay_segs;
+    uint32_t hw_version;
+    uint32_t sys_status;
     uint32_t fw_version;
     uint32_t init_resp;
     uint32_t hfi_ready;
@@ -1580,6 +1607,8 @@ static inline int gicp_pas_boot(const struct gicp_ops *ops,
                            GICP_SCM_INFO_INIT_IMAGE,
                            (uint64_t)GICP_PAS_ID, mdt_pa, 0u);
     if (rc != GICP_OK || st->last_secure_result != 0u) {
+        st->fail_scm_x[0] = st->scm.last_output.x[0];
+        st->fail_scm_x[1] = st->scm.last_output.x[1];
         rc = (rc != GICP_OK) ? rc : GICP_ERR_SCM_SECURE;
         (void)gicp_pas_shutdown(ops, st);
         st->phase = GICP_PHASE_FAILED;
@@ -1594,6 +1623,8 @@ static inline int gicp_pas_boot(const struct gicp_ops *ops,
                            plan.carveout_phys,
                            (uint64_t)plan.load_bytes);
     if (rc != GICP_OK || st->last_secure_result != 0u) {
+        st->fail_scm_x[0] = st->scm.last_output.x[0];
+        st->fail_scm_x[1] = st->scm.last_output.x[1];
         rc = (rc != GICP_OK) ? rc : GICP_ERR_SCM_SECURE;
         (void)gicp_pas_shutdown(ops, st);
         st->phase = GICP_PHASE_FAILED;
@@ -1618,6 +1649,8 @@ static inline int gicp_pas_boot(const struct gicp_ops *ops,
                            GICP_SCM_INFO_ONE_VAL,
                            (uint64_t)GICP_PAS_ID, 0u, 0u);
     if (rc != GICP_OK || st->last_secure_result != 0u) {
+        st->fail_scm_x[0] = st->scm.last_output.x[0];
+        st->fail_scm_x[1] = st->scm.last_output.x[1];
         rc = (rc != GICP_OK) ? rc : GICP_ERR_SCM_SECURE;
         (void)gicp_pas_shutdown(ops, st);
         st->phase = GICP_PHASE_FAILED;

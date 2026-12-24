@@ -784,8 +784,32 @@ static void test_rollback_and_quarantine(void)
     memset(&st, 0, sizeof(st));
     rc = gicp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL);
     CHECK(rc == GICP_ERR_SCM_SECURE && st.quarantined == 1u, "failed shutdown quarantines");
+    CHECK(st.fail_scm_x[1] == 1u, "failing TZ secure result preserved in fail_scm_x");
     CHECK(gicp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL) == GICP_ERR_QUARANTINED,
           "quarantined state blocks retry");
+
+    /* 5. Ace 5 real 36-bit DRAM PA accepted (< 40-bit limit); >= 40-bit PA rejected. */
+    init_test_ring(&ring, qtbl, cmdq, msgq, dbgq, sfr);
+    mock_icp_init(&hw, NULL, &ring, UINT32_C(0x00600000));
+    hw.mdt_pa_to_return = UINT64_C(0x8c7104000);
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    CHECK(gicp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL) == GICP_OK,
+          "36-bit Ace 5 DRAM PA accepted for PAS 33 MDT");
+    CHECK(gicp_pas_shutdown(&ops, &st) == GICP_OK, "36-bit PA clean shutdown");
+
+    init_test_ring(&ring, qtbl, cmdq, msgq, dbgq, sfr);
+    mock_icp_init(&hw, NULL, &ring, UINT32_C(0x00600000));
+    hw.mdt_pa_to_return = UINT64_C(0x10000000000);
+    ops = make_mock_ops(&hw);
+    memset(&st, 0, sizeof(st));
+    CHECK(gicp_pas_boot(&ops, &st, pack, pack_len, pack_sha, NULL) == GICP_ERR_METADATA
+          && hw.mdt_free_calls == 1,
+          "40-bit overflow PA rejected before SCM");
+
+    CHECK(GICP_STOCK_PACK_BYTES == 626688u && gicp_stock_pack_sha256[0] == 0x56u
+          && gicp_stock_pack_sha256[31] == 0x6au,
+          "pinned stock Ace 5 GCFWPK1 digest constants intact");
 
     free(pack); free(qtbl); free(cmdq); free(msgq); free(dbgq); free(sfr);
 }

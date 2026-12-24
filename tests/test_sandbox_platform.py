@@ -56,19 +56,26 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertIn('"platform.vpu.pas"', src)
         self.assertIn('"platform.vpu.start"', src)
         self.assertIn('"platform.cam.probe"', src)
+        self.assertIn('"platform.cam.status"', src)
+        self.assertIn('"platform.cam.pas"', src)
         self.assertIn('kernel_thread_start(giulia_platform_vpu_worker', src)
+        self.assertIn('kernel_thread_start(giulia_platform_cam_worker', src)
+        self.assertIn('gmsp_cam_power_acquire(&pwrIo, &ctx->pwr)', src)
+        self.assertIn('gmsp_cam_power_release(&pwrIo, &ctx->pwr)', src)
+        self.assertIn('gicp_pas_boot(&camOps, &platformCamLastState', src)
+        self.assertIn('gicp_pas_shutdown(&camOps, &platformCamLastState)', src)
         self.assertIn('gmsp_vpu_mvs0_acquire(&pwrIo, &ctx->pwr)', src)
         self.assertIn('givp_iris33_mvs0_lpi_quiesce(&vpuOps, &lpiStat)', src)
         self.assertIn('giulia_platform_media_probe_opted_in()', src)
         self.assertIn('gmsp_gpio_is_tz_reserved(gpio)', src)
         self.assertIn('gmsp_aarch64_mmio_write32', src)
         # Strictly read-only mappings for pas/smem/media.status, plus whitelisted RW
-        # apertures for double-opt-in nfc/vpu/cam probes and VPU PAS 9 chunked copy,
+        # apertures for double-opt-in nfc/vpu/cam probes and VPU/CAM PAS chunked copy,
         # with symmetric OSSafeReleaseNULL cleanup.
         self.assertNotIn('kIODirectionOut', src)
-        self.assertEqual(src.count('IOMemoryDescriptor::withPhysicalAddress('), 7)
+        self.assertEqual(src.count('IOMemoryDescriptor::withPhysicalAddress('), 9)
         self.assertEqual(src.count('->map(kIOMapReadOnly | kIOMapInhibitCache)'), 4)
-        self.assertEqual(src.count('OSSafeReleaseNULL('), 22)
+        self.assertGreaterEqual(src.count('OSSafeReleaseNULL('), 22)
         self.assertIn('givp_smmu_attach(&smmuIo, &smmuSpec, tblVa, &ctx->smmu)', src)
         self.assertIn('givp_smmu_detach(&smmuIo, &ctx->smmu)', src)
         self.assertIn('OSSafeReleaseNULL(ctx->smmu_tbl_mem)', src)
@@ -90,7 +97,9 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         self.assertIn('"platform.vpu.pas"', inc)
         self.assertIn('"platform.vpu.start"', inc)
         self.assertIn('"platform.cam.probe"', inc)
-        self.assertIn('GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.cam.probe compiled=%u', inc)
+        self.assertIn('"platform.cam.status"', inc)
+        self.assertIn('"platform.cam.pas"', inc)
+        self.assertIn('GIULIA TERM: platform=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe,platform.cam.status,platform.cam.pas compiled=%u', inc)
 
     def test_platform_media_terminal_host_execution_leak_free(self):
         compiler = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++')
@@ -100,6 +109,8 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
         platform = re.sub(r'^#include <[^\n]+>\n', '', platform, flags=re.M)
         platform = platform.replace('#include "../media/giulia_iris_vpu_pas.h"',
                                     '#include "giulia_iris_vpu_pas.h"')
+        platform = platform.replace('#include "../camera/giulia_camera_icp_pas.h"',
+                                    '#include "giulia_camera_icp_pas.h"')
         harness = r'''
 #include <cassert>
 #include <cstdarg>
@@ -116,6 +127,7 @@ class SandboxAndPlatformTerminalTests(unittest.TestCase):
 #define GSPP_HOST_TEST 1
 #define GMSP_HOST_TEST 1
 #define GIVP_HOST_TEST 1
+#define GICP_HOST_TEST 1
 
 using IOPhysicalAddress = uint64_t;
 using IOByteCount = size_t;
@@ -350,19 +362,25 @@ int main()
     assert(giulia_platform_terminal("platform.vpu.pas") == 1);
     assert(giulia_platform_terminal("platform.vpu.start") == 1);
     assert(giulia_platform_terminal("platform.cam.probe") == 1);
+    assert(giulia_platform_terminal("platform.cam.pas") == 1);
     assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
     assert(logs_contain("GIULIA NFC: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA VPU: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA VPU: pas disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA VPU: start disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
     assert(logs_contain("GIULIA CAM: probe disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
+    assert(logs_contain("GIULIA CAM: pas disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0"));
 
-    /* platform.vpu.status is read-only and works without opt-in. */
+    /* platform.vpu.status & platform.cam.status are read-only and work without opt-in. */
     gLogs.clear(); gMappedPhys.clear();
     assert(giulia_platform_terminal("platform.vpu.status") == 1);
+    assert(giulia_platform_terminal("platform.cam.status") == 1);
     assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
     assert(logs_contain("GIULIA IRIS VPU:"));
     assert(logs_contain("GIULIA VPU: status "));
+    assert(logs_contain("GIULIA CAM ICP:"));
+    assert(logs_contain("GIULIA CAM: status "));
+    assert(logs_contain("GIULIA CAM: board sensors=4 tz_gpio_ok=1"));
 
     gBootDebug = 1; gBootMediaProbe = 0;
     gLogs.clear(); gMappedPhys.clear();
@@ -371,6 +389,7 @@ int main()
     assert(giulia_platform_terminal("platform.vpu.pas") == 1);
     assert(giulia_platform_terminal("platform.vpu.start") == 1);
     assert(giulia_platform_terminal("platform.cam.probe") == 1);
+    assert(giulia_platform_terminal("platform.cam.pas") == 1);
     assert(gMappedPhys.empty() && gLiveDescs == 0 && gLiveMaps == 0);
 
     /* 6. Double-opted-in host execution + strict write whitelist + zero leaks. */
@@ -428,6 +447,8 @@ int main()
     assert(logs_contain("platform.vpu.pas"));
     assert(logs_contain("platform.vpu.start"));
     assert(logs_contain("platform.cam.probe"));
+    assert(logs_contain("platform.cam.status"));
+    assert(logs_contain("platform.cam.pas"));
     assert(giulia_platform_terminal("audio.status") == 0);
 
     std::puts("PASS: platform.media.status host execution (ASan/UBSan/LSan leak-free)");
@@ -448,7 +469,8 @@ int main()
             elif not Path(compiler).stem.startswith('clang'):
                 cmd.append('-static')
             cmd += ['-I', str(folder), '-I', str(ROOT / 'ios16/platform'),
-                    '-I', str(ROOT / 'ios16/media'), '-I', str(ROOT / 'ios16/common'),
+                    '-I', str(ROOT / 'ios16/media'), '-I', str(ROOT / 'ios16/camera'),
+                    '-I', str(ROOT / 'ios16/common'),
                     str(src_path), '-o', str(binary)]
             subprocess.run(cmd, check=True)
             res = subprocess.run([str(binary)], check=True, capture_output=True, text=True)

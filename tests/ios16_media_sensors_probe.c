@@ -1197,7 +1197,30 @@ static void test_cam_live_probe(void)
     assert(strstr(buf, "cci0(ok=1,ver=0x10080000)") != NULL);
     assert(strstr(buf, ",hw=0,tlmm=0) restored=1") != NULL);
 
-    /* 3. Struct size bounds check (<= 16384 B). */
+    /* 3. Camera power lease acquire + release round-trip (platform.cam.pas). */
+    {
+        struct gmsp_cam_power_lease lease;
+        seed_live_ace5_cold_state(&m);
+        m.cam_titan_allow_pwron = 1;
+        assert(gmsp_cam_power_acquire(&io, &lease) == GMSP_OK);
+        assert(lease.active == 1u && lease.titan_uncollapsed == 1u);
+        assert((lease.titan_gdscr_on & GMSP_GDSCR_PWR_ON) != 0u);
+        assert((lease.icp_ahb_on & GMSP_CBCR_CLK_OFF) == 0u);
+        assert(m.writes_cam_hw == 0u);
+        gmsp_cam_power_release(&io, &lease);
+        assert(lease.active == 0u && lease.titan_uncollapsed == 0u && lease.restore_failed == 0u);
+        assert(mock_live_get(&m, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR) == 0x80000003u);
+        assert((mock_live_get(&m, GMSP_SPACE_CAMCC, GMSP_CAMCC_TITAN_TOP_GDSCR) & GMSP_GDSCR_SW_COLLAPSE) != 0u);
+
+        /* Fails closed and rolls back GCC clocks when TITAN_TOP PWR_ON never asserts. */
+        seed_live_ace5_cold_state(&m);
+        m.cam_titan_allow_pwron = 0;
+        assert(gmsp_cam_power_acquire(&io, &lease) == GMSP_E_GDSC_OFF);
+        assert(lease.active == 0u && lease.titan_uncollapsed == 0u && lease.restore_failed == 0u);
+        assert(mock_live_get(&m, GMSP_SPACE_GCC, GMSP_GCC_CAM_AHB_CBCR) == 0x80000003u);
+    }
+
+    /* 4. Struct size bounds check (<= 16384 B). */
     assert(sizeof(res) <= 16384u && sizeof(struct gmsp_nfc_probe_result) <= 16384u);
     assert(giulia_media_cam_format_probe(NULL, buf, sizeof(buf)) > 0u);
 }
