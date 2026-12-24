@@ -52,7 +52,7 @@ static void session(int device,const struct giulia_shell_state *initial,const ch
         close(device);
         signal(SIGPIPE,SIG_DFL);signal(SIGTERM,SIG_DFL);signal(SIGINT,SIG_DFL);
         setenv("TERM","xterm-256color",1);
-        setenv("PATH","/usr/local/giulia/bin:/usr/bin:/bin:/usr/sbin:/sbin",1);
+        setenv("PATH","/var/jb/usr/local/bin:/var/jb/usr/bin:/var/jb/bin:/usr/local/giulia/bin:/usr/bin:/bin:/usr/sbin:/sbin",1);
         setenv("HOME","/var/root",1);
         if(chdir("/var/root")) (void)chdir("/");
         execl(shell,shell,"-i",(char *)NULL);

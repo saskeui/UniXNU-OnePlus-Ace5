@@ -33,12 +33,12 @@ static int giulia_platform_terminal(const char *cmd)
        !strcmp(cmd,"platform.vpu.h264") || !strcmp(cmd,"platform.vpu.h264_decode") ||
        !strcmp(cmd,"platform.cam.probe") || !strcmp(cmd,"platform.cam.status") ||
        !strcmp(cmd,"platform.cam.pas") || !strcmp(cmd,"platform.cam.hfi") ||
-       !strcmp(cmd,"platform.cam.cci_probe")) {
+       !strcmp(cmd,"platform.cam.cci_probe") || !strcmp(cmd,"platform.cam.sensors")) {
         printf("GIULIA PLATFORM: command=%s compiled=0 service=unavailable stage=not-compiled writes=0\n",cmd);
         return 1;
     }
     if(!strncmp(cmd,"platform.",9)) {
-        printf("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe,platform.cam.status,platform.cam.pas,platform.cam.hfi,platform.cam.cci_probe writes=0\n");
+        printf("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe,platform.cam.status,platform.cam.pas,platform.cam.hfi,platform.cam.cci_probe,platform.cam.sensors writes=0\n");
         return 1;
     }
     return 0;

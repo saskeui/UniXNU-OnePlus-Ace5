@@ -133,6 +133,7 @@ HELP = '''Device commands (new kernel needed except help/ping/status/replay/samp
   platform.cam.pas        opt-in async SM8650 Titan 880 Camera ICP v2.1 PAS 33 cold-boot/CSR/shutdown test (giulia_debug=1 giulia_media_probe=1)
   platform.cam.hfi        opt-in async SM8650 Titan 880 Camera ICP v2.1 SMMU+PAS 33+HFI SYS_INIT/UBWC/PING/PC_PREP bring-up (giulia_debug=1 giulia_media_probe=1)
   platform.cam.cci_probe  opt-in SM8650 Titan 880 Camera CCI0/1/2 (0x0ac15000..0x0ac17000) HW_VERSION & reset probe (giulia_debug=1 giulia_media_probe=1)
+  platform.cam.sensors    read-only Ace 5 4-camera table & SM8650 cmd-db RPMh VRM address audit (writes=0)
   display.dpu.status      read-only SM8650 GCC/DISPCC/MDSS DPU 10.0 & 100 ms INTF1 Hz probe
   display.dpu.flip        opt-in single-frame 3-slot DPU SSPP/CTL flip test & counter stats
   display.brightness 0..100  set AA577 OLED backlight DBV (0x51 hi lo, 0..0x0dbb)

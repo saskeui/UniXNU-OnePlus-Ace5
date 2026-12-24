@@ -33,7 +33,9 @@ jobs:
           sh ios16/userland/build-gpu-cli.sh out-gpu
           sh ios16/userland/build-audio-cli.sh out-audio
           sh ios16/userland/build-ctl.sh out-ctl
-          cp out-debugd/giulia-debugd out-bt/giulia-bt-cli out-gpu/giulia-gpu-cli out-audio/giulia-audio-cli out-ctl/giulia-ctl out-userland/
+          sh ios16/userland/build-vpu-cli.sh out-vpu
+          sh ios16/userland/build-vt.sh out-vt
+          cp out-debugd/giulia-debugd out-bt/giulia-bt-cli out-gpu/giulia-gpu-cli out-audio/giulia-audio-cli out-ctl/giulia-ctl out-vpu/giulia-vpu-cli out-vt/libgiulia-vt.dylib out-userland/
           ls -la out-userland
           file out-userland/*
           otool -L out-userland/*

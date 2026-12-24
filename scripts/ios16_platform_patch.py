@@ -3,7 +3,7 @@ import difflib
 from ios16_sources import source_path, kernel_source
 
 PATCH = '0088-giulia-platform-runtime.patch'
-UNITS = ('GiuliaPlatformResources.cpp', 'GiuliaPlatformQmp.cpp')
+UNITS = ('GiuliaPlatformResources.cpp', 'GiuliaPlatformQmp.cpp', 'GiuliaVPU.cpp')
 
 
 def platform_patch(out, root):
@@ -15,7 +15,9 @@ def platform_patch(out, root):
              + ' iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp\n')
     names = (*UNITS, 'giulia_platform_resources.h', 'giulia_platform_power.h',
              'giulia_scm.h', 'giulia_scm_pas_probe.h', 'giulia_media_sensors_probe.h',
-             'giulia_iris_vpu_pas.h', 'giulia_camera_icp_pas.h', 'giulia_camera_cci.h',
+             'giulia_iris_vpu_pas.h', 'giulia_iris_vpu_hevc.h',
+             'giulia_vpu_uabi.h', 'giulia_vpu_userclient.h',
+             'giulia_camera_icp_pas.h', 'giulia_camera_cci.h', 'giulia_camera_sensors.h',
              'giulia_sha256.h', 'giulia_platform_qmp.h')
     sources = {name: source_path(root, name).read_text() for name in names}
     sources['giulia_platform_power_report.h'] = (root /

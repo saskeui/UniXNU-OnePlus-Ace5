@@ -1610,7 +1610,13 @@ static errno_t gn_ioctl(ifnet_t interface,unsigned long command,void *data) {
             IOLockLock(r->lock);r->idle_clean=0;r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
             gn_forget_profile(r);gwn_clear(&r->tx_queue,sizeof(r->tx_queue));IOLockUnlock(r->lock);
             err=ifnet_set_flags(interface,0,IFF_RUNNING);
-        } else err=0;
+        } else {
+            IOLockLock(r->lock);
+            unsigned run=r->ready && r->powered && r->network_available && r->dp.authorized &&
+                !r->disconnect_pending && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE);
+            IOLockUnlock(r->lock);
+            err=run?ifnet_set_flags(interface,IFF_RUNNING,IFF_RUNNING):0;
+        }
     }
     unsigned seq=__atomic_fetch_add(&r->ioctl_log_count,1u,__ATOMIC_RELAXED);
     if(seq<8)IOLog("GIULIA WIFI IOCTL: seq=%u cmd=0x%lx flags=0x%x err=%d\n",

@@ -967,6 +967,31 @@ static inline void givp_aarch64_cache_clean_va(const void *va, size_t bytes)
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
+
+static inline void givp_aarch64_cache_inval_va(const void *va, size_t bytes)
+{
+    uint64_t ctr;
+    uintptr_t line_bytes;
+    uintptr_t cur;
+    uintptr_t end;
+
+    if (!va || bytes == 0u) {
+        return;
+    }
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    line_bytes = (uintptr_t)4u << ((ctr >> 16u) & UINT64_C(0xf));
+    if (line_bytes < 16u || line_bytes > 256u) {
+        line_bytes = 64u;
+    }
+    cur = ((uintptr_t)va) & ~(line_bytes - 1u);
+    end = (uintptr_t)va + bytes;
+    __asm__ volatile("dsb ish" ::: "memory");
+    while (cur < end) {
+        __asm__ volatile("dc civac, %0" :: "r"(cur) : "memory");
+        cur += line_bytes;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 #endif
 
 /* ==========================================================================
@@ -5341,9 +5366,11 @@ static inline int givp_dec_ingest_msg(const uint8_t *rx_buf, uint32_t rx_bytes,
                         ++res->in_buf_done;
                     } else if (b_type == GIVP_HFI_BUF_RAW) {
                         ++res->out_buf_done;
-                        res->out_buf_done_idx   = b_idx;
-                        res->out_buf_done_bytes = b_dsz;
-                        res->out_buf_done_flags = b_flags;
+                        if (b_dsz > 0u || res->out_buf_done_bytes == 0u) {
+                            res->out_buf_done_idx   = b_idx;
+                            res->out_buf_done_bytes = b_dsz;
+                            res->out_buf_done_flags = b_flags;
+                        }
                     }
                 }
             } else if (p_type == GIVP_HFI_PROP_BITSTREAM_RES && p_sz >= 36u) {
@@ -6304,8 +6331,9 @@ static inline int givp_hfi_decode_h264_probe(const struct givp_ops *ops,
             givp_sess_emit_rc(log_fn, log_cookie, "step=dec_raw_done", res->raw_rc);
         }
 
-        /* If PSC_LAST already arrived, resume DRC on both ports before draining. */
-        if (overall_rc == GIVP_OK && res->psc_last && !drc_resumed) {
+        /* Resume DRC after SETTINGS_CHANGE (initial PSC or mid-stream PSC_LAST)
+         * on both ports before draining so Iris v3.3 unpauses and writes NV12 output. */
+        if (overall_rc == GIVP_OK && (res->psc_last || res->seq_chg > 0u) && !drc_resumed) {
             uint32_t rports[2] = { GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PORT_RAW };
             uint32_t rp;
             for (rp = 0u; rp < 2u; ++rp) {
