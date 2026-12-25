@@ -2462,7 +2462,7 @@ static void test_hfi_gen2_h264_decode_probe(void)
           "givp_hfi_buffer exact upstream field offsets");
     CHECK(sizeof(struct givp_smmu_region) == 16u, "givp_smmu_region exact size 16B");
     CHECK(sizeof(struct givp_smmu_map_spec) == 104u, "givp_smmu_map_spec exact size 104B");
-    CHECK(sizeof(struct givp_hfi_decode_cfg) == 152u, "decode_cfg exact size 152B");
+    CHECK(sizeof(struct givp_hfi_decode_cfg) == 160u, "decode_cfg exact size 160B");
     CHECK(sizeof(struct givp_hfi_decode_result) == 388u, "decode_result exact size 388B");
 
     /* 1b. Exact SM8650 Iris v3.3 (num_vpp_pipe=4) 320x240 H.264 buffer size formulas. */

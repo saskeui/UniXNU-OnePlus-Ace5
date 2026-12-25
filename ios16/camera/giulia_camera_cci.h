@@ -16,6 +16,12 @@
 #include <stddef.h>
 
 #ifdef __cplusplus
+#define GCCI_CAST(T, x) static_cast<T>(x)
+#else
+#define GCCI_CAST(T, x) ((T)(x))
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -91,6 +97,10 @@ extern "C" {
 #define GCCI_IRQ0_M1_RD_DONE           0x00001000u
 #define GCCI_IRQ0_M1_Q0_REPORT         0x00010000u
 #define GCCI_IRQ0_M1_ERROR             0x60ee6000u
+#define GCCI_IRQ0_M0_ALL               0x1a000ff7u
+#define GCCI_IRQ0_M1_ALL               0x64ff7000u
+#define GCCI_IRQ1_M0_ALL               0x000f0000u
+#define GCCI_IRQ1_M1_ALL               0x00f00000u
 
 /* CCI hardware FIFO command opcodes (low 4 bits of LOAD_DATA word) */
 #define GCCI_CMD_SET_PARAM             0x1u
@@ -179,6 +189,15 @@ struct gcci_probe_result {
     uint32_t m1_status;
 };
 
+struct gcci_sensor_probe_res {
+    uint16_t chip_id;
+    uint16_t eeprom_head;
+    uint32_t irq0_sensor;
+    uint32_t irq0_eeprom;
+    int32_t  sensor_rc;
+    int32_t  eeprom_rc;
+};
+
 static inline uint64_t gcci_ctrl_phys_base(uint32_t ctrl_idx)
 {
     switch (ctrl_idx) {
@@ -196,33 +215,78 @@ static inline void gcci_clear_all_irqs(const struct gcci_io *io)
     io->wr32(io->ctx, GCCI_REG_IRQ_GLOBAL_CLEAR, 1u);
 }
 
-static inline int gcci_reset_all(const struct gcci_io *io, uint32_t timeout_us,
-                                 uint32_t *irq0_out)
+static inline void gcci_clear_master_irqs(const struct gcci_io *io, uint32_t master)
+{
+    if (!io || !io->wr32 || master > 1u)
+        return;
+    io->wr32(io->ctx, GCCI_REG_IRQ_CLEAR_0,
+             (master == 0u) ? GCCI_IRQ0_M0_ALL : GCCI_IRQ0_M1_ALL);
+    io->wr32(io->ctx, GCCI_REG_IRQ_CLEAR_1,
+             (master == 0u) ? GCCI_IRQ1_M0_ALL : GCCI_IRQ1_M1_ALL);
+    io->wr32(io->ctx, GCCI_REG_IRQ_GLOBAL_CLEAR, 1u);
+}
+
+static inline int gcci_reset_mask(const struct gcci_io *io,
+                                  uint32_t reset_mask,
+                                  uint32_t irq0_clear_mask,
+                                  uint32_t irq1_clear_mask,
+                                  uint32_t timeout_us,
+                                  uint32_t *irq0_out)
 {
     uint32_t waited = 0u;
     uint32_t st = 0u;
+    uint32_t step;
 
     if (!io || !io->rd32 || !io->wr32 || !io->udelay)
         return GCCI_ERR_INVAL;
 
-    gcci_clear_all_irqs(io);
-    io->wr32(io->ctx, GCCI_REG_RESET_CMD, GCCI_RESET_CMD_ALL);
+    io->wr32(io->ctx, GCCI_REG_IRQ_CLEAR_0,
+             irq0_clear_mask | GCCI_IRQ0_RST_DONE_ACK);
+    io->wr32(io->ctx, GCCI_REG_IRQ_CLEAR_1, irq1_clear_mask);
+    io->wr32(io->ctx, GCCI_REG_IRQ_GLOBAL_CLEAR, 1u);
+    io->wr32(io->ctx, GCCI_REG_RESET_CMD, reset_mask);
 
-    while (waited <= timeout_us) {
+    for (;;) {
         st = io->rd32(io->ctx, GCCI_REG_IRQ_STATUS_0);
         if ((st & GCCI_IRQ0_RST_DONE_ACK) != 0u) {
             if (irq0_out)
                 *irq0_out = st;
-            gcci_clear_all_irqs(io);
+            io->wr32(io->ctx, GCCI_REG_IRQ_CLEAR_0,
+                     irq0_clear_mask | GCCI_IRQ0_RST_DONE_ACK);
+            io->wr32(io->ctx, GCCI_REG_IRQ_CLEAR_1, irq1_clear_mask);
+            io->wr32(io->ctx, GCCI_REG_IRQ_GLOBAL_CLEAR, 1u);
             return GCCI_OK;
         }
-        io->udelay(io->ctx, 50u);
-        waited += 50u;
+        if (waited >= timeout_us)
+            break;
+        step = ((timeout_us - waited) < 50u) ? (timeout_us - waited) : 50u;
+        io->udelay(io->ctx, step);
+        waited += step;
     }
 
     if (irq0_out)
         *irq0_out = st;
     return GCCI_ERR_TIMEOUT;
+}
+
+static inline int gcci_reset_all(const struct gcci_io *io, uint32_t timeout_us,
+                                 uint32_t *irq0_out)
+{
+    return gcci_reset_mask(io, GCCI_RESET_CMD_ALL, 0xffffffffu, 0xffffffffu,
+                           timeout_us, irq0_out);
+}
+
+static inline int gcci_reset_master(const struct gcci_io *io, uint32_t master,
+                                    uint32_t timeout_us, uint32_t *irq0_out)
+{
+    if (master > 1u)
+        return GCCI_ERR_INVAL;
+    return gcci_reset_mask(
+        io,
+        (master == 0u) ? GCCI_RESET_CMD_M0 : GCCI_RESET_CMD_M1,
+        (master == 0u) ? GCCI_IRQ0_M0_ALL : GCCI_IRQ0_M1_ALL,
+        (master == 0u) ? GCCI_IRQ1_M0_ALL : GCCI_IRQ1_M1_ALL,
+        timeout_us, irq0_out);
 }
 
 static inline int gcci_configure_timing(const struct gcci_io *io, uint32_t master,
@@ -232,14 +296,14 @@ static inline int gcci_configure_timing(const struct gcci_io *io, uint32_t maste
     if (!io || !io->wr32 || !p || master > 1u)
         return GCCI_ERR_INVAL;
     base = (master == 0u) ? GCCI_REG_M0_SCL_CTL : GCCI_REG_M1_SCL_CTL;
-    io->wr32(io->ctx, base + 0x00u, ((uint32_t)p->hw_thigh << 16) | (uint32_t)p->hw_tlow);
-    io->wr32(io->ctx, base + 0x04u, ((uint32_t)p->hw_tsu_sto << 16) | (uint32_t)p->hw_tsu_sta);
-    io->wr32(io->ctx, base + 0x08u, ((uint32_t)p->hw_thd_dat << 16) | (uint32_t)p->hw_thd_sta);
-    io->wr32(io->ctx, base + 0x0cu, (uint32_t)p->hw_tbuf);
+    io->wr32(io->ctx, base + 0x00u, (GCCI_CAST(uint32_t, p->hw_thigh) << 16) | GCCI_CAST(uint32_t, p->hw_tlow));
+    io->wr32(io->ctx, base + 0x04u, (GCCI_CAST(uint32_t, p->hw_tsu_sto) << 16) | GCCI_CAST(uint32_t, p->hw_tsu_sta));
+    io->wr32(io->ctx, base + 0x08u, (GCCI_CAST(uint32_t, p->hw_thd_dat) << 16) | GCCI_CAST(uint32_t, p->hw_thd_sta));
+    io->wr32(io->ctx, base + 0x0cu, GCCI_CAST(uint32_t, p->hw_tbuf));
     io->wr32(io->ctx, base + 0x10u,
-             ((uint32_t)p->hw_scl_stretch_en << 8) |
-             ((uint32_t)p->hw_trdhld << 4) |
-             (uint32_t)p->hw_tsp);
+             (GCCI_CAST(uint32_t, p->hw_scl_stretch_en) << 8) |
+             (GCCI_CAST(uint32_t, p->hw_trdhld) << 4) |
+             GCCI_CAST(uint32_t, p->hw_tsp));
     return GCCI_OK;
 }
 
@@ -264,7 +328,7 @@ static inline int gcci_probe_controller(const struct gcci_io *io,
 
     rc = gcci_reset_all(io, reset_timeout_us, &irq0);
     out->reset_irq0 = irq0;
-    out->reset_rc = (int32_t)rc;
+    out->reset_rc = GCCI_CAST(int32_t, rc);
     out->m0_status = io->rd32(io->ctx, GCCI_REG_M0_STATUS);
     out->m1_status = io->rd32(io->ctx, GCCI_REG_M1_STATUS);
     return rc;
@@ -280,11 +344,11 @@ static inline int gcci_i2c_read_reg16(const struct gcci_io *io, uint32_t master,
                                       uint32_t timeout_us, uint32_t *irq0_out)
 {
     uint32_t qoff, load_reg, rd_data_reg, rd_done_mask, err_mask, start_bit;
-    uint32_t waited = 0u, st = 0u, word = 0u, mask;
+    uint32_t waited = 0u, st = 0u, word = 0u, mask, cur_cnt, step;
 
     if (!io || !io->rd32 || !io->wr32 || !io->udelay || !word_out)
         return GCCI_ERR_INVAL;
-    if (master > 1u || sid7 > 0x7fu || nbytes == 0u || nbytes > 4u)
+    if (master > 1u || sid7 == 0u || sid7 > 0x7fu || nbytes == 0u || nbytes > 4u)
         return GCCI_ERR_INVAL;
 
     *word_out = 0u;
@@ -296,30 +360,33 @@ static inline int gcci_i2c_read_reg16(const struct gcci_io *io, uint32_t master,
     err_mask = (master == 0u) ? GCCI_IRQ0_M0_ERROR : GCCI_IRQ0_M1_ERROR;
     start_bit = (master == 0u) ? (1u << 0) : (1u << 2);
 
-    gcci_clear_all_irqs(io);
+    gcci_clear_master_irqs(io, master);
 
     /* 1. LOCK + SET_PARAM (sid7 << 4, retries=1 << 16, id_map=0 << 18) */
     io->wr32(io->ctx, load_reg, GCCI_CMD_LOCK);
     io->wr32(io->ctx, load_reg,
-             GCCI_CMD_SET_PARAM | ((uint32_t)sid7 << 4) | (1u << 16));
+             GCCI_CMD_SET_PARAM | (GCCI_CAST(uint32_t, sid7) << 4) | (1u << 16));
     /* 2. WRITE_DISABLE_P_BIT with 2-byte big-endian register address (len=2 in bits 7:4) */
     io->wr32(io->ctx, load_reg,
              GCCI_CMD_WRITE_DISABLE_P_BIT | (2u << 4) |
-             (((uint32_t)(reg_addr >> 8) & 0xffu) << 8) |
-             (((uint32_t)(reg_addr & 0xffu)) << 16));
+             ((GCCI_CAST(uint32_t, reg_addr >> 8) & 0xffu) << 8) |
+             ((GCCI_CAST(uint32_t, reg_addr) & 0xffu) << 16));
     /* 3. READ nbytes + UNLOCK */
     io->wr32(io->ctx, load_reg, GCCI_CMD_I2C_READ | (nbytes << 4));
     io->wr32(io->ctx, load_reg, GCCI_CMD_UNLOCK);
 
-    /* Kick queue */
+    /* Program EXEC_WORD_CNT from CUR_WORD_CNT (5 words loaded) and kick queue */
+    cur_cnt = io->rd32(io->ctx, GCCI_REG_M0_Q0_CUR_WORD_CNT + qoff);
+    io->wr32(io->ctx, GCCI_REG_M0_Q0_EXEC_WORD_CNT + qoff,
+             (cur_cnt != 0u) ? cur_cnt : 5u);
     io->wr32(io->ctx, GCCI_REG_QUEUE_START, start_bit);
 
-    while (waited <= timeout_us) {
+    for (;;) {
         st = io->rd32(io->ctx, GCCI_REG_IRQ_STATUS_0);
         if ((st & err_mask) != 0u) {
             if (irq0_out)
                 *irq0_out = st;
-            gcci_clear_all_irqs(io);
+            gcci_clear_master_irqs(io, master);
             return GCCI_ERR_NACK;
         }
         if ((st & rd_done_mask) != 0u) {
@@ -327,16 +394,112 @@ static inline int gcci_i2c_read_reg16(const struct gcci_io *io, uint32_t master,
             *word_out = word;
             if (irq0_out)
                 *irq0_out = st;
-            gcci_clear_all_irqs(io);
+            gcci_clear_master_irqs(io, master);
             return GCCI_OK;
         }
-        io->udelay(io->ctx, 50u);
-        waited += 50u;
+        if (waited >= timeout_us)
+            break;
+        step = ((timeout_us - waited) < 50u) ? (timeout_us - waited) : 50u;
+        io->udelay(io->ctx, step);
+        waited += step;
     }
 
     if (irq0_out)
         *irq0_out = st;
     return GCCI_ERR_TIMEOUT;
+}
+
+/* Configure 100 kHz safe timing on master, execute a bounded 16-bit register
+ * address / 2-byte big-endian read, reset master queue on NACK/timeout, and
+ * decode the big-endian uint16_t result.
+ */
+static inline int gcci_probe_i2c_reg16_be(const struct gcci_io *io,
+                                          uint32_t master, uint8_t sid7,
+                                          uint16_t reg16, uint32_t poll_us,
+                                          uint16_t *val16_out,
+                                          uint32_t *irq0_out)
+{
+    struct gcci_clk_params pstd;
+    uint32_t raw_word = 0u;
+    uint32_t irq0 = 0u;
+    uint32_t rst_irq0 = 0u;
+    int rc;
+
+    if (!io || !io->rd32 || !io->wr32 || !io->udelay || !val16_out)
+        return GCCI_ERR_INVAL;
+    *val16_out = 0u;
+    if (irq0_out)
+        *irq0_out = 0u;
+    if (master > 1u || sid7 == 0u || sid7 > 0x7fu)
+        return GCCI_ERR_INVAL;
+
+    pstd = gcci_ace5_timing_std_100k();
+    rc = gcci_configure_timing(io, master, &pstd);
+    if (rc != GCCI_OK)
+        return rc;
+
+    gcci_clear_master_irqs(io, master);
+
+    rc = gcci_i2c_read_reg16(io, master, sid7, reg16, 2u, &raw_word,
+                             poll_us, &irq0);
+    if (irq0_out)
+        *irq0_out = irq0;
+    if (rc != GCCI_OK) {
+        /* Reset master queue so NACK/bus-error never leaves CCI wedged. */
+        (void)gcci_reset_master(io, master, poll_us, &rst_irq0);
+        return rc;
+    }
+
+    *val16_out = GCCI_CAST(uint16_t,
+                           ((raw_word & 0xffu) << 8) |
+                           ((raw_word >> 8) & 0xffu));
+    return GCCI_OK;
+}
+
+/* Read-only sensor Chip-ID + optional EEPROM header (0x0000) prober.
+ * Safe when sensor/EEPROM rails are unpowered: NACKs return negative rc and
+ * reset the master queue without leaving CCI stuck.
+ */
+static inline int gcci_probe_sensor_and_eeprom(const struct gcci_io *io,
+                                               uint32_t master,
+                                               uint8_t sensor_sid7,
+                                               uint16_t chip_id_reg,
+                                               uint8_t eeprom_sid7,
+                                               uint32_t poll_us,
+                                               struct gcci_sensor_probe_res *out)
+{
+    int sensor_rc;
+    int eeprom_rc = GCCI_OK;
+
+    if (!out)
+        return GCCI_ERR_INVAL;
+
+    out->chip_id = 0u;
+    out->eeprom_head = 0u;
+    out->irq0_sensor = 0u;
+    out->irq0_eeprom = 0u;
+    out->sensor_rc = GCCI_ERR_INVAL;
+    out->eeprom_rc = GCCI_ERR_INVAL;
+
+    if (!io || !io->rd32 || !io->wr32 || !io->udelay)
+        return GCCI_ERR_INVAL;
+    if (master > 1u || sensor_sid7 == 0u || sensor_sid7 > 0x7fu ||
+        eeprom_sid7 > 0x7fu)
+        return GCCI_ERR_INVAL;
+
+    sensor_rc = gcci_probe_i2c_reg16_be(io, master, sensor_sid7, chip_id_reg,
+                                        poll_us, &out->chip_id,
+                                        &out->irq0_sensor);
+    out->sensor_rc = GCCI_CAST(int32_t, sensor_rc);
+
+    if (eeprom_sid7 != 0u) {
+        eeprom_rc = gcci_probe_i2c_reg16_be(io, master, eeprom_sid7, 0x0000u,
+                                            poll_us, &out->eeprom_head,
+                                            &out->irq0_eeprom);
+    }
+    out->eeprom_rc = GCCI_CAST(int32_t, eeprom_rc);
+
+    return (sensor_rc != GCCI_OK) ? sensor_rc : eeprom_rc;
 }
 
 #ifdef __cplusplus

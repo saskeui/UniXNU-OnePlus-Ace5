@@ -28,6 +28,7 @@ static const char *const k_giulia_services[] = {
     "GiuliaDisplay",
     "GiuliaTouch",
     "GiuliaGPU",
+    "GiuliaVPU",
     "GiuliaAudio",
     "GiuliaBluetooth",
     "GiuliaWifi",

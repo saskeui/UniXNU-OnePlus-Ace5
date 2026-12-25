@@ -31,6 +31,7 @@
 #include "giulia_scm_pas_probe.h"
 #include "giulia_media_sensors_probe.h"
 #include "../media/giulia_iris_vpu_pas.h"
+#include "../media/giulia_iris_vpu_hevc.h"
 #include "../camera/giulia_camera_icp_pas.h"
 #include "../camera/giulia_camera_cci.h"
 #include "../camera/giulia_camera_sensors.h"
@@ -1430,8 +1431,11 @@ static void giulia_vpu_session_log_cb(void *cookie, const char *line)
 
 static void giulia_platform_vpu_run_impl(unsigned full_hfi)
 {
-    const char *mode = (full_hfi == 3u) ? "h264_decode"
-        : ((full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas"));
+    const int isDec = (full_hfi == 3u || full_hfi == 4u) ? 1 : 0;
+    const int isHevc = (full_hfi == 4u) ? 1 : 0;
+    const char *mode = isHevc ? "hevc_decode"
+        : ((full_hfi == 3u) ? "h264_decode"
+            : ((full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas")));
     struct GiuliaVpuFwView fw;
     struct givp_mem_policy pol;
     if (giulia_vpu_fw_find_and_verify(&fw, &pol) != 0 || !fw.valid_pack || !fw.pin_matched) {
@@ -1562,7 +1566,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
         kIODirectionInOut | kIOMemoryHostPhysicallyContiguous |
         kIOMemoryMapperNone | kIOMapWriteCombineCache,
         0x4000u, 0x4000u);
-    const size_t smmuTblBytes = (full_hfi == 3u)
+    const size_t smmuTblBytes = isDec
         ? (size_t)GIVP_SMMU_DEC_TABLES_BYTES : (size_t)GIVP_SMMU_TABLES_BYTES;
     ctx->smmu_tbl_bytes = (uint32_t)smmuTblBytes;
     ctx->smmu_tbl_mem = IOBufferMemoryDescriptor::inTaskWithOptions(
@@ -1576,7 +1580,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
     uint32_t decRawCount = 0u;
     int decBufsOk = 0;
     givp_memzero(decRawVa, sizeof(decRawVa));
-    if (full_hfi == 3u) {
+    if (isDec) {
         const size_t extraBytes = (size_t)GIVP_HFI_DEC_SMMU_EXTRA_MAX
             * sizeof(struct givp_smmu_region);
         ctx->smmu_extra = (struct givp_smmu_region *)IOMalloc(extraBytes);
@@ -1585,23 +1589,28 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
             uint8_t *tmpVa = NULL;
             const uint32_t dpbStride = givp_hfi_dpb_qc08c_bytes(320u, 240u);
             const uint32_t rawStride = givp_hfi_raw_nv12_bytes(320u, 240u);
+            const uint8_t *bsData = isHevc ? givp_hfi_dec_hevc_idr_320x240 : givp_hfi_dec_h264_idr_320x240;
+            const uint32_t bsBytes = isHevc ? GIVP_HFI_DEC_HEVC_IDR_320X240_BYTES : GIVP_HFI_DEC_H264_IDR_320X240_BYTES;
+            const uint32_t comvPages = isHevc ? UINT32_C(0x00180000) : GIVP_SMMU_HFI_DEC_COMV_PAGES;
+            const uint32_t nonComvIova = isHevc ? UINT32_C(0x27000000) : GIVP_SMMU_HFI_DEC_NONCOMV_IOVA;
+            const uint32_t nonComvPages = isHevc ? UINT32_C(0x00180000) : GIVP_SMMU_HFI_DEC_NONCOMV_PAGES;
             int aRc = 0;
             aRc |= giulia_vpu_alloc_dec_buf(
                 &ctx->dec_bs_mem, &tmpVa, GIVP_HFI_DEC_BITSTREAM_BYTES,
                 GIVP_SMMU_HFI_DEC_BS_IOVA,
-                givp_hfi_dec_h264_idr_320x240, GIVP_HFI_DEC_H264_IDR_320X240_BYTES,
+                bsData, bsBytes,
                 ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
             aRc |= giulia_vpu_alloc_dec_buf(
                 &ctx->dec_persist_mem, &tmpVa, GIVP_HFI_H264_PERSIST_PAGES,
                 GIVP_SMMU_HFI_DEC_PERSIST_IOVA, NULL, 0u,
                 ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
             aRc |= giulia_vpu_alloc_dec_buf(
-                &ctx->dec_comv_mem, &tmpVa, GIVP_SMMU_HFI_DEC_COMV_PAGES,
+                &ctx->dec_comv_mem, &tmpVa, comvPages,
                 GIVP_SMMU_HFI_DEC_COMV_IOVA, NULL, 0u,
                 ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
             aRc |= giulia_vpu_alloc_dec_buf(
-                &ctx->dec_non_comv_mem, &tmpVa, GIVP_SMMU_HFI_DEC_NONCOMV_PAGES,
-                GIVP_SMMU_HFI_DEC_NONCOMV_IOVA, NULL, 0u,
+                &ctx->dec_non_comv_mem, &tmpVa, nonComvPages,
+                nonComvIova, NULL, 0u,
                 ctx->smmu_extra, GIVP_HFI_DEC_SMMU_EXTRA_MAX, &ctx->smmu_extra_count);
             aRc |= giulia_vpu_alloc_dec_buf(
                 &ctx->dec_line_mem, &tmpVa, GIVP_SMMU_HFI_DEC_LINE_PAGES,
@@ -1694,7 +1703,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
          * OnePlusOSS msm_vidc_iris33.c:239-243 & venus_hfi_queue.c:656-704. */
         smmuSpec.sfr_bytes  = GIVP_HFI_SFR_BYTES + GIVP_HFI_MMAP_BYTES;
         smmuSpec.tables_bytes = ctx->smmu_tbl_bytes;
-        if (full_hfi == 3u && decBufsOk && ctx->smmu_extra && ctx->smmu_extra_count > 0u) {
+        if (isDec && decBufsOk && ctx->smmu_extra && ctx->smmu_extra_count > 0u) {
             smmuSpec.extra_regions = ctx->smmu_extra;
             smmuSpec.extra_region_count = ctx->smmu_extra_count;
         }
@@ -1719,7 +1728,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
     }
     IOLog("GIULIA VPU: step=smmu_done ok=%d rc=%d cb=%u slot=%u esids=%u\n",
         smmuOk, smmuRc, (unsigned)ctx->smmu.cb, (unsigned)ctx->smmu.slot,
-        (unsigned)ctx->smmu.extra_sid_count);
+        (unsigned)ctx->smmu.extra_sid_attached);
     IOSleep(40);
 
     /* Phase 1: Always execute PAS 9 cold-boot & TrustZone authentication, even if
@@ -1930,7 +1939,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                         (void)giulia_iris_vpu_format_session_result(&sres, sbuf, sizeof(sbuf));
                         IOLog("GIULIA VPU: %s\n", sbuf);
                         IOSleep(40);
-                    } else if (full_hfi == 3u) {
+                    } else if (isDec) {
                         if (decBufsOk) {
                             struct givp_hfi_decode_cfg dcfg;
                             struct givp_hfi_decode_result dres;
@@ -1943,7 +1952,7 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                             dcfg.persist_iova     = (uint64_t)GIVP_SMMU_HFI_DEC_PERSIST_IOVA;
                             dcfg.bin_iova         = (uint64_t)GIVP_SMMU_HFI_DEC_BIN_IOVA;
                             dcfg.comv_iova        = (uint64_t)GIVP_SMMU_HFI_DEC_COMV_IOVA;
-                            dcfg.non_comv_iova    = (uint64_t)GIVP_SMMU_HFI_DEC_NONCOMV_IOVA;
+                            dcfg.non_comv_iova    = isHevc ? UINT64_C(0x27000000) : (uint64_t)GIVP_SMMU_HFI_DEC_NONCOMV_IOVA;
                             dcfg.line_iova        = (uint64_t)GIVP_SMMU_HFI_DEC_LINE_IOVA;
                             dcfg.dpb_base_iova    = (uint64_t)GIVP_SMMU_HFI_DEC_DPB_BASE_IOVA;
                             dcfg.raw_base_iova    = (uint64_t)GIVP_SMMU_HFI_DEC_RAW_BASE_IOVA;
@@ -1951,14 +1960,15 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                             dcfg.width            = 320u;
                             dcfg.height           = 240u;
                             dcfg.color_format     = GIVP_HFI_COLOR_FMT_NV12;
+                            dcfg.codec            = isHevc ? GIVP_HFI_CODEC_DECODE_HEVC : GIVP_HFI_CODEC_DECODE_AVC;
                             dcfg.input_buf_bytes  = GIVP_HFI_DEC_BITSTREAM_BYTES;
-                            dcfg.input_data_bytes = GIVP_HFI_DEC_H264_IDR_320X240_BYTES;
-                            dcfg.persist_bytes    = givp_hfi_h264_persist_bytes();
-                            dcfg.bin_bytes        = givp_hfi_h264_bin_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
-                            dcfg.comv_bytes       = givp_hfi_h264_comv_bytes(320u, 240u, GIVP_HFI_DEC_COMV_POOL_COUNT);
+                            dcfg.input_data_bytes = isHevc ? GIVP_HFI_DEC_HEVC_IDR_320X240_BYTES : GIVP_HFI_DEC_H264_IDR_320X240_BYTES;
+                            dcfg.persist_bytes    = isHevc ? givp_hevc_persist_bytes(0u) : givp_hfi_h264_persist_bytes();
+                            dcfg.bin_bytes        = isHevc ? givp_hevc_bin_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650) : givp_hfi_h264_bin_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
+                            dcfg.comv_bytes       = isHevc ? givp_hevc_comv_bytes(320u, 240u, GIVP_HFI_DEC_COMV_POOL_COUNT) : givp_hfi_h264_comv_bytes(320u, 240u, GIVP_HFI_DEC_COMV_POOL_COUNT);
                             dcfg.comv_count       = GIVP_HFI_DEC_COMV_POOL_COUNT;
-                            dcfg.non_comv_bytes   = givp_hfi_h264_non_comv_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
-                            dcfg.line_bytes       = givp_hfi_h264_line_bytes(320u, 240u, 1u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
+                            dcfg.non_comv_bytes   = isHevc ? givp_hevc_non_comv_bytes(320u, 240u) : givp_hfi_h264_non_comv_bytes(320u, 240u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
+                            dcfg.line_bytes       = isHevc ? givp_hevc_line_bytes(320u, 240u, 0u, GIVP_HFI_NUM_VPP_PIPES_SM8650) : givp_hfi_h264_line_bytes(320u, 240u, 1u, GIVP_HFI_NUM_VPP_PIPES_SM8650);
                             dcfg.dpb_stride_bytes = dpbStride;
                             dcfg.dpb_pool_count   = decDpbCount;
                             dcfg.raw_stride_bytes = rawStride;
@@ -1969,16 +1979,17 @@ static void giulia_platform_vpu_run_impl(unsigned full_hfi)
                             dcfg.output_polls     = 2500u;
                             dcfg.stop_polls       = 1000u;
                             dcfg.close_polls      = 2000u;
-                            IOLog("GIULIA VPU: step=dec_buf bs=0x%x/%u persist=0x%x/%u bin=0x%x/%u comv=0x%x/%u noncomv=0x%x/%u line=0x%x/%u dpb=0x%x/%u raw=0x%x/%u\n",
+                            IOLog("GIULIA VPU: step=dec_buf codec=%u bs=0x%x/%u persist=0x%x/%u bin=0x%x/%u comv=0x%x/%u noncomv=0x%x/%u line=0x%x/%u dpb=0x%x/%u raw=0x%x/%u\n",
+                                (unsigned)dcfg.codec,
                                 (unsigned)GIVP_SMMU_HFI_DEC_BS_IOVA,
-                                (unsigned)GIVP_HFI_DEC_H264_IDR_320X240_BYTES,
+                                (unsigned)dcfg.input_data_bytes,
                                 (unsigned)GIVP_SMMU_HFI_DEC_PERSIST_IOVA,
                                 (unsigned)dcfg.persist_bytes,
                                 (unsigned)GIVP_SMMU_HFI_DEC_BIN_IOVA,
                                 (unsigned)dcfg.bin_bytes,
                                 (unsigned)GIVP_SMMU_HFI_DEC_COMV_IOVA,
                                 (unsigned)dcfg.comv_bytes,
-                                (unsigned)GIVP_SMMU_HFI_DEC_NONCOMV_IOVA,
+                                (unsigned)dcfg.non_comv_iova,
                                 (unsigned)dcfg.non_comv_bytes,
                                 (unsigned)GIVP_SMMU_HFI_DEC_LINE_IOVA,
                                 (unsigned)dcfg.line_bytes,
@@ -2189,8 +2200,9 @@ static void giulia_platform_vpu_worker(void *arg, wait_result_t)
 
 static void giulia_platform_vpu_launch(unsigned full_hfi)
 {
-    const char *mode = (full_hfi == 3u) ? "h264_decode"
-        : ((full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas"));
+    const char *mode = (full_hfi == 4u) ? "hevc_decode"
+        : ((full_hfi == 3u) ? "h264_decode"
+            : ((full_hfi == 2u) ? "h264" : (full_hfi ? "start" : "pas")));
     if (!giulia_platform_media_probe_opted_in()) {
         IOLog("GIULIA VPU: %s disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n", mode);
         return;
@@ -3186,6 +3198,123 @@ static void giulia_platform_cam_cci_probe_run(void)
         (unsigned)(restored_all && !pwr.restore_failed ? 1u : 0u));
 }
 
+static void giulia_platform_cam_sensor_probe_run(void)
+{
+    if (!giulia_platform_media_probe_opted_in()) {
+        IOLog("GIULIA CAM SENSOR_PROBE: disabled; requires giulia_debug=1 giulia_media_probe=1 writes=0\n");
+        return;
+    }
+    struct GiuliaMediaRwCtx rw;
+    struct gmsp_cam_power_lease pwr;
+    givp_memzero(&rw, sizeof(rw));
+    givp_memzero(&pwr, sizeof(pwr));
+    const struct gmsp_live_io pwrIo = {
+        &rw,
+        giulia_media_rw_read32,
+        giulia_media_rw_write32,
+        giulia_media_rw_delay_us
+    };
+    int pwrRc = gmsp_cam_power_acquire(&pwrIo, &pwr);
+    if (pwrRc != GMSP_OK) {
+        IOLog("GIULIA CAM SENSOR_PROBE: power_acquire_rc=%d restored=%u\n",
+            pwrRc, (unsigned)(pwr.restore_failed ? 0u : 1u));
+        giulia_media_rw_ctx_release(&rw);
+        return;
+    }
+
+    static const uint32_t cci_cmd_rcgr[GCCI_MAX_CTRL] = {
+        GCCI_CAMCC_CCI0_CMD_RCGR, GCCI_CAMCC_CCI1_CMD_RCGR, GCCI_CAMCC_CCI2_CMD_RCGR
+    };
+    static const uint32_t cci_cfg_rcgr[GCCI_MAX_CTRL] = {
+        GCCI_CAMCC_CCI0_CFG_RCGR, GCCI_CAMCC_CCI1_CFG_RCGR, GCCI_CAMCC_CCI2_CFG_RCGR
+    };
+    static const uint32_t cci_cbcr[GCCI_MAX_CTRL] = {
+        GCCI_CAMCC_CCI0_CBCR, GCCI_CAMCC_CCI1_CBCR, GCCI_CAMCC_CCI2_CBCR
+    };
+    unsigned restored_all = 1u;
+
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        uint32_t orig_cmd = 0u, orig_cfg = 0u, orig_cbcr = 0u, cur_cbcr = 0u;
+        uint8_t chg_rcg = 0u;
+        unsigned voted_cbcr = 0u;
+        unsigned clk_on = 0u;
+
+        if (gmsp_live_rd32(&pwrIo, GMSP_SPACE_CAMCC, cci_cbcr[ci], &orig_cbcr) == GMSP_OK &&
+            gmsp_rcg2_enable_xo_if_off(&pwrIo, GMSP_SPACE_CAMCC,
+                cci_cmd_rcgr[ci], cci_cfg_rcgr[ci],
+                &orig_cmd, &orig_cfg, &chg_rcg, &pwr.writes_camcc) == GMSP_OK) {
+            if (!gmsp_cbcr_is_on(orig_cbcr)) {
+                if (gmsp_live_wr32(&pwrIo, GMSP_SPACE_CAMCC, cci_cbcr[ci],
+                        orig_cbcr | GMSP_CBCR_CLK_ENABLE, &pwr.writes_camcc) == GMSP_OK) {
+                    voted_cbcr = 1u;
+                }
+            }
+            cur_cbcr = orig_cbcr;
+            for (unsigned pi = 0u; pi < GMSP_LIVE_CLK_POLL_ITERS; ++pi) {
+                if (gmsp_live_rd32(&pwrIo, GMSP_SPACE_CAMCC, cci_cbcr[ci], &cur_cbcr) != GMSP_OK) {
+                    break;
+                }
+                if (gmsp_cbcr_is_on(cur_cbcr)) {
+                    clk_on = 1u;
+                    break;
+                }
+                gmsp_live_delay_us(&pwrIo, 10u);
+            }
+            if (clk_on) {
+                struct GiuliaRwAperture ap;
+                givp_memzero(&ap, sizeof(ap));
+                if (giulia_rw_aperture_open(&ap, gcci_ctrl_phys_base(ci), GCCI_MMIO_SIZE, 1u) == 0) {
+                    const struct gcci_io cio = {
+                        &ap, giulia_cam_cci_rd32, giulia_cam_cci_wr32, giulia_cam_cci_udelay
+                    };
+                    struct gcci_probe_result cpr;
+                    givp_memzero(&cpr, sizeof(cpr));
+                    (void)gcci_probe_controller(&cio, 5000u, &cpr);
+                    for (uint32_t si = 0u; si < GCAM_SENSOR_COUNT; ++si) {
+                        const struct gcam_sensor_desc *s = gcam_sensor_get(si);
+                        if (!s || s->bus_type != GCAM_BUS_TYPE_CCI || s->bus_index != ci) {
+                            continue;
+                        }
+                        struct gcci_sensor_probe_res spr;
+                        givp_memzero(&spr, sizeof(spr));
+                        (void)gcci_probe_sensor_and_eeprom(&cio, s->cci_master,
+                            s->sensor_sid7, s->chip_id_reg, s->eeprom_sid7,
+                            5000u, &spr);
+                        IOLog("GIULIA CAM SENSOR_PROBE: [%u] %s cci%u/m%u sid=0x%02x reg=0x%04x rc=%d id=0x%04x(exp=0x%04x) irq0=0x%x eep_sid=0x%02x eep_rc=%d eep=0x%04x eep_irq0=0x%x\n",
+                            (unsigned)si, s->name, (unsigned)ci, (unsigned)s->cci_master,
+                            (unsigned)s->sensor_sid7, (unsigned)s->chip_id_reg,
+                            (int)spr.sensor_rc, (unsigned)spr.chip_id,
+                            (unsigned)s->expected_chip_id, (unsigned)spr.irq0_sensor,
+                            (unsigned)s->eeprom_sid7, (int)spr.eeprom_rc,
+                            (unsigned)spr.eeprom_head, (unsigned)spr.irq0_eeprom);
+                        IOSleep(20);
+                    }
+                    giulia_rw_aperture_close(&ap);
+                }
+            }
+        }
+        if (voted_cbcr) {
+            if (gmsp_live_wr32(&pwrIo, GMSP_SPACE_CAMCC, cci_cbcr[ci],
+                    orig_cbcr, &pwr.writes_camcc) != GMSP_OK) {
+                restored_all = 0u;
+            }
+        }
+        if (chg_rcg) {
+            if (gmsp_rcg2_restore(&pwrIo, GMSP_SPACE_CAMCC,
+                    cci_cmd_rcgr[ci], cci_cfg_rcgr[ci],
+                    orig_cmd, orig_cfg, &pwr.writes_camcc) != GMSP_OK) {
+                restored_all = 0u;
+            }
+        }
+    }
+
+    gmsp_cam_power_release(&pwrIo, &pwr);
+    giulia_media_rw_ctx_release(&rw);
+    IOLog("GIULIA CAM SENSOR_PROBE: done wr(gcc=%u,camcc=%u) restored=%u\n",
+        (unsigned)pwr.writes_gcc, (unsigned)pwr.writes_camcc,
+        (unsigned)(restored_all && !pwr.restore_failed ? 1u : 0u));
+}
+
 static void giulia_platform_cam_sensors_run(void)
 {
     int validRc = gcam_validate_ace5_sensor_table();
@@ -3289,18 +3418,21 @@ extern "C" int giulia_platform_terminal(const char *cmd)
     int is_vpu_start = !strcmp(cmd, "platform.vpu.start");
     int is_vpu_h264 = !strcmp(cmd, "platform.vpu.h264");
     int is_vpu_h264_dec = !strcmp(cmd, "platform.vpu.h264_decode");
+    int is_vpu_hevc_dec = !strcmp(cmd, "platform.vpu.hevc_decode");
     int is_cam = !strcmp(cmd, "platform.cam.probe");
     int is_cam_status = !strcmp(cmd, "platform.cam.status");
     int is_cam_pas = !strcmp(cmd, "platform.cam.pas");
     int is_cam_hfi = !strcmp(cmd, "platform.cam.hfi");
     int is_cam_cci = !strcmp(cmd, "platform.cam.cci_probe");
     int is_cam_sensors = !strcmp(cmd, "platform.cam.sensors");
+    int is_cam_sensor_probe = !strcmp(cmd, "platform.cam.sensor_probe");
     if (!is_pas && !is_smem && !is_media && !is_nfc && !is_vpu &&
         !is_vpu_status && !is_vpu_pas && !is_vpu_start && !is_vpu_h264 &&
-        !is_vpu_h264_dec && !is_cam && !is_cam_status && !is_cam_pas &&
-        !is_cam_hfi && !is_cam_cci && !is_cam_sensors) {
+        !is_vpu_h264_dec && !is_vpu_hevc_dec && !is_cam && !is_cam_status &&
+        !is_cam_pas && !is_cam_hfi && !is_cam_cci && !is_cam_sensors &&
+        !is_cam_sensor_probe) {
         if (!strncmp(cmd, "platform.", 9)) {
-            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.cam.probe,platform.cam.status,platform.cam.pas,platform.cam.hfi,platform.cam.cci_probe,platform.cam.sensors writes=0\n");
+            IOLog("GIULIA PLATFORM: rejected=invalid-command commands=platform.pas.probe,platform.smem.status,platform.media.status,platform.nfc.probe,platform.vpu.probe,platform.vpu.status,platform.vpu.pas,platform.vpu.start,platform.vpu.h264,platform.vpu.h264_decode,platform.vpu.hevc_decode,platform.cam.probe,platform.cam.status,platform.cam.pas,platform.cam.hfi,platform.cam.cci_probe,platform.cam.sensors,platform.cam.sensor_probe writes=0\n");
             return 1;
         }
         return 0;
@@ -3329,6 +3461,8 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         giulia_platform_vpu_launch(2u);
     } else if (is_vpu_h264_dec) {
         giulia_platform_vpu_launch(3u);
+    } else if (is_vpu_hevc_dec) {
+        giulia_platform_vpu_launch(4u);
     } else if (is_cam) {
         giulia_platform_cam_probe_run();
     } else if (is_cam_status) {
@@ -3348,6 +3482,12 @@ extern "C" int giulia_platform_terminal(const char *cmd)
         IOLog("GIULIA CAM SENSORS: table_ok=%u count=%u writes=0\n",
             (unsigned)(gcam_validate_ace5_sensor_table() == 0 ? 1u : 0u),
             (unsigned)GCAM_SENSOR_COUNT);
+#endif
+    } else if (is_cam_sensor_probe) {
+#if defined(KERNEL) && !defined(GIULIA_PLATFORM_TERMINAL_HOST_TEST)
+        giulia_platform_cam_sensor_probe_run();
+#else
+        IOLog("GIULIA CAM SENSOR_PROBE: unavailable in host test mode writes=0\n");
 #endif
     } else {
         giulia_platform_cam_pas_launch(1u);

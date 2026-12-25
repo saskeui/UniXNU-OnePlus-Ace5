@@ -704,7 +704,7 @@ struct givp_hfi_buffer {
     uint32_t reserved[5];
 };
 
-/* Explicitly padded decode probe config (152 bytes, 8-byte aligned). */
+/* Explicitly padded decode probe config (160 bytes, 8-byte aligned). */
 struct givp_hfi_decode_cfg {
     uint64_t input_iova;
     uint64_t persist_iova;
@@ -736,6 +736,8 @@ struct givp_hfi_decode_cfg {
     uint32_t output_polls;
     uint32_t stop_polls;
     uint32_t close_polls;
+    uint32_t codec;          /* 0 -> GIVP_HFI_CODEC_DECODE_AVC; or GIVP_HFI_CODEC_DECODE_HEVC */
+    uint32_t _pad_codec;
 };
 
 /* Decode probe telemetry & SFR capture (384 bytes, 4-byte aligned). */
@@ -5875,15 +5877,16 @@ static inline int givp_dec_send_input_props(const struct givp_ops *ops,
     }
     ops->mmio_write32(ops->cookie, GIVP_REG_CPU_IC_SOFTINT, GIVP_SOFTINT_H2A_BIT);
 
-    /* 3..13: remaining 7 input config params + 4 decoder fw_caps (.set). */
+    /* 3..13: remaining input config params + 4 decoder fw_caps (.set). */
     {
+        const uint32_t is_hevc = (cfg->codec == GIVP_HFI_CODEC_DECODE_HEVC) ? 1u : 0u;
         const struct prop_u32_item items[11] = {
             { GIVP_HFI_PROP_LUMA_CHROMA_BD,  GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_BIT_DEPTH_8 },
             { GIVP_HFI_PROP_CODED_FRAMES,    GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_FRAME_MBS_ONLY_FLAG },
             { GIVP_HFI_PROP_BUF_FW_MIN_OUT,  GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       min_out },
             { GIVP_HFI_PROP_PIC_ORDER_CNT,   GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       0u },
-            { GIVP_HFI_PROP_PROFILE,         GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32_ENUM,  GIVP_HFI_H264_PROFILE_HIGH },
-            { GIVP_HFI_PROP_LEVEL,           GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32_ENUM,  GIVP_HFI_H264_LEVEL_6_1 },
+            { GIVP_HFI_PROP_PROFILE,         GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32_ENUM,  is_hevc ? UINT32_C(1) : GIVP_HFI_H264_PROFILE_HIGH },
+            { GIVP_HFI_PROP_LEVEL,           GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32_ENUM,  is_hevc ? UINT32_C(10) : GIVP_HFI_H264_LEVEL_6_1 },
             { GIVP_HFI_PROP_SIG_COLOR_INFO,  GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_32_PACKED, GIVP_HFI_COLOR_INFO_UNSPEC },
             { GIVP_HFI_PROP_BUF_HOST_MAX_CNT,GIVP_HFI_PORT_BITSTREAM, GIVP_HFI_PAYLOAD_U32,       GIVP_HFI_DEFAULT_HOST_MAX_CNT },
             { GIVP_HFI_PROP_STAGE,           GIVP_HFI_PORT_NONE,      GIVP_HFI_PAYLOAD_U32,       work_stage },
@@ -5892,6 +5895,9 @@ static inline int givp_dec_send_input_props(const struct givp_ops *ops,
         };
 
         for (i = 0u; i < 11u; ++i) {
+            if (is_hevc && items[i].prop == GIVP_HFI_PROP_PIC_ORDER_CNT) {
+                continue;
+            }
             pkt_bytes = givp_hfi_session_build_u32_prop_pkt(
                 tx_buf, (uint32_t)sizeof(tx_buf),
                 ring->next_header_id++, ring->next_packet_id++,
@@ -6003,6 +6009,9 @@ static inline int givp_hfi_decode_h264_probe(const struct givp_ops *ops,
         cfg.close_polls = GIVP_DEFAULT_SESS_POLLS;
     }
 
+    if (cfg.codec == 0u) {
+        cfg.codec = GIVP_HFI_CODEC_DECODE_AVC;
+    }
     res = out ? out : &local_res;
     givp_memzero(res, sizeof(*res));
     givp_memzero(&sres, sizeof(sres));
@@ -6015,7 +6024,7 @@ static inline int givp_hfi_decode_h264_probe(const struct givp_ops *ops,
         log_fn(log_cookie, "step=dec_open_send");
     }
     rc = givp_hfi_session_open(ops, ring, st, cfg.session_id,
-                               GIVP_HFI_CODEC_DECODE_AVC, cfg.open_polls, &sres);
+                               cfg.codec, cfg.open_polls, &sres);
     res->open_rc = (uint32_t)rc;
     res->open_acked = sres.open_acked;
     if (sres.fw_session_id != 0u) {
